@@ -28,6 +28,16 @@ pub(crate) const fn registers() -> Result<Registers, srng_hw::Error> {
     Registers::new(Space::Device, 0x00a3_4d3c, 0x00a3_70b8)
 }
 
+/// Hardware idle-list SRNG control, also used by retained reset.
+/// # Errors
+/// Invalid register geometry.
+pub const fn control_register() -> Result<srng_hw::Register, srng_hw::Error> {
+    match registers() {
+        Ok(registers) => Ok(registers.control()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Invalid idle-list geometry or initialization state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

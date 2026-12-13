@@ -551,6 +551,149 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
     fn recovered(&mut self, completed: Completed, members: &Members<'_, P>) -> Result;
 }
 
+/// Native host-only datapath composition. The original firmware performs
+/// the LMAC reset between PreReset and PostResetStart; its pending paired
+/// stage holds that protocol until the host ACK. Unlike terminal shutdown,
+/// this never requires or grants an interconnect retirement fence.
+/// Additional direct-switch and diagnostic TX monitor owners require their
+/// own retained recovery implementation before this composition is used.
+pub(crate) struct NativeHost;
+
+impl NativeHost {
+    fn no_external<P: htc::Protocol>(hif: &Hif<P>) -> Result {
+        let state = hif.0.state.lock();
+        if state.stage != HifStage::Runtime || state.closed || !state.controller.group_open() {
+            return Err(ENODEV);
+        }
+        let dp = state.datapath.as_ref().ok_or(ENODEV)?;
+        let runtime = dp.runtime.as_ref().ok_or(ENODEV)?;
+        if runtime.has_ppe() || dp.tx_monitor.is_some() {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn preflight<P: htc::Protocol>(hifs: &[Hif<P>; 2]) -> Result {
+        for hif in hifs {
+            Self::no_external(hif)?;
+        }
+        Ok(())
+    }
+
+    // Both firmware requests stay pending until both host members finish.
+    // This is the same-boot firmware producer contract, not a proof of
+    // arbitrary bus-master isolation. Never synthesize the request or ACK.
+    #[inline(never)]
+    fn held<P: htc::Protocol>(members: &Members<'_, P>, permit: &StagePermit) -> Result {
+        use wireless_ath12k::htt::umac_recovery::State;
+        Self::preflight(members.hifs)?;
+        members.powered(|| {
+            for setup in [permit.setup(), permit.peer()] {
+                let hif = &members.hifs[members.index(setup)?];
+                let observation =
+                    hif.with_recovery_mailbox(setup, |mailbox| mailbox.observe(setup))?;
+                if observation.state() != State::Pending(permit.stage()) {
+                    return Err(EBUSY);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+// SAFETY: the native-only composition retains firmware-managed LMAC
+// storage and uses the original paired reset requests. The existing
+// HostBackend owns every native TX/RX/REO ring and producer reconciliation.
+// This backend is selected explicitly for physical qualification; it must
+// not be used as terminal DMA retirement or for an external engine.
+unsafe impl<P: htc::Protocol> HostStages<P> for NativeHost {
+    fn pre_reset(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+        _: &DatapathPause,
+    ) -> Result<HostProgress<()>> {
+        Self::held(members, permit)?;
+        Ok(HostProgress::Complete(()))
+    }
+
+    fn exclude(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+        pause: &DatapathPause,
+        ready: u64,
+    ) -> Result<HostProgress<()>> {
+        self.verify_excluded(permit, members, pause, ready)?;
+        // Observe the actual host ring idle bits before transferring any
+        // published packet, not only later during ring reconstruction.
+        let hif = members.stage(permit)?[0];
+        let idle = members.powered(|| {
+            let state = hif.0.state.lock();
+            let inventory = state
+                .datapath
+                .as_ref()
+                .and_then(|dp| dp.umac.as_ref())
+                .ok_or(ENODEV)?;
+            hif.0
+                .resources
+                .with(|armed| inventory.reset_rings_idle(armed.fixed_mapping()?))
+        })?;
+        if !idle {
+            return Ok(HostProgress::WakeAt(now_ns()?.saturating_add(100_000)));
+        }
+        Ok(HostProgress::Complete(()))
+    }
+
+    fn verify_excluded(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+        _: &DatapathPause,
+        ready: u64,
+    ) -> Result {
+        if permit.stage() != Stage::PostResetStart || now_ns()? < ready {
+            return Err(EBUSY);
+        }
+        Self::held(members, permit)
+    }
+
+    fn reconcile(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+        _: &DatapathPause,
+        _: u64,
+    ) -> Result<HostProgress<()>> {
+        Self::held(members, permit)?;
+        Ok(HostProgress::Complete(()))
+    }
+
+    fn repopulate(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+        _: &DatapathPause,
+    ) -> Result<HostProgress<()>> {
+        Self::held(members, permit)?;
+        Ok(HostProgress::Complete(()))
+    }
+
+    fn complete(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+        _: &DatapathPause,
+    ) -> Result<HostProgress<()>> {
+        Self::held(members, permit)?;
+        Ok(HostProgress::Complete(()))
+    }
+
+    fn recovered(&mut self, _: Completed, members: &Members<'_, P>) -> Result {
+        Self::preflight(members.hifs)
+    }
+}
+
 #[derive(Default)]
 struct PhysicalState {
     pause: Option<KBox<DatapathPause>>,

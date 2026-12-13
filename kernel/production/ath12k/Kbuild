@@ -63,6 +63,15 @@ endif
 endif
 endif
 
+# Live same-boot UMAC qualification uses the real runtime, not the
+# terminal powered diagnostic. Select only on the matching IPC/kernel ABI.
+ifeq ($(WIRELESS_REDOX_LIVE_UMAC_RECOVERY),1)
+ifeq ($(WIRELESS_REDOX_POWERED_DIAGNOSTIC),1)
+$(error live UMAC recovery cannot be combined with terminal powered diagnostic)
+endif
+RUSTFLAGS_module.o += --cfg=wireless_redox_live_umac_recovery
+endif
+
 # Instantiate the actual native frontend without supplying a fake fence.
 ifeq ($(WIRELESS_REDOX_COMPOSITION_CHECK),1)
 RUSTFLAGS_module.o += --cfg=wireless_redox_composition_check

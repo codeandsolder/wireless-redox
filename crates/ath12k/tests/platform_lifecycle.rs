@@ -593,6 +593,44 @@ mod bound {
     }
 
     #[test]
+    fn same_boot_recovery_borrows_original_owners_until_shutdown() -> Result<(), String> {
+        let inv = check(inventory(A, B))?;
+        let log = Log::default();
+        let mut owner = group(inv, &log)?;
+        assert!(
+            owner
+                .with_live(|_, _, _| panic!("private runtime exposed"))
+                .is_err()
+        );
+        owner
+            .retain_until_power_loss()
+            .map_err(|error| format!("{error:?}"))?;
+        check(owner.start_once(&Admission::new()))?;
+        let original = check(owner.with_live(|inventory, devices, shared| {
+            assert_eq!(inventory, &inv);
+            assert_eq!(shared.inventory(), &inv);
+            devices
+                .each_ref()
+                .map(|device| device.as_ref().map(|d| (d.boot(), core::ptr::from_ref(d))))
+        }))?;
+        for _ in 0..3 {
+            let current = check(owner.with_live(|_, devices, _| {
+                devices
+                    .each_ref()
+                    .map(|device| device.as_ref().map(|d| (d.boot(), core::ptr::from_ref(d))))
+            }))?;
+            assert_eq!(current, original);
+        }
+        let _ = check(owner.advance())?;
+        assert!(
+            owner
+                .with_live(|_, _, _| panic!("closing runtime exposed"))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn binding_removal_stops_every_subsequent_startup_action() -> Result<(), String> {
         let inv = check(inventory(A, B))?;
         let expected = [

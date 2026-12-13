@@ -409,6 +409,9 @@ impl<P: htc::Protocol> Owner<P> {
         if state.stage != Stage::Runtime || state.closed || !state.controller.group_open() {
             return Err(ENODEV);
         }
+        if state.recovery.is_some() {
+            return Err(EBUSY);
+        }
         let State {
             storage, datapath, ..
         } = &mut **state;

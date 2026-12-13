@@ -18,6 +18,13 @@ const PREFETCH: u32 = 0x40;
 /// Original `dp_reinit_rings` settling interval after all ring disables.
 pub const SETTLE_NS: u64 = 2_000_000;
 
+/// The original ring is disabled and its hardware idle status is asserted.
+/// Unavailable MMIO sentinels must never count as idle.
+#[must_use = "check actual hardware idle before reconciling published owners"]
+pub const fn disabled_idle(misc: u32) -> bool {
+    !matches!(misc, u32::MAX | 0xdead_c0de) && misc & (ENABLE | IDLE) == IDLE
+}
+
 /// Physical access on the original powered epoch and its monotonic clock.
 pub trait RecoveryIo: Io {
     /// Identity of the retained register mapping.
@@ -286,7 +293,7 @@ impl Ring {
         }
         let registers = self.plan.parameters.registers;
         let misc = Self::read(io, registers.register(MISC))?;
-        if misc & (ENABLE | IDLE) != IDLE
+        if !disabled_idle(misc)
             || (prefetch.is_some() && Self::read(io, registers.register(PREFETCH))? != 0)
         {
             return Err(Error::NotIdle);
@@ -295,7 +302,7 @@ impl Ring {
         before(io)?;
         self.clock(permit, io)?;
         let misc = Self::read(io, registers.register(MISC))?;
-        if misc & (ENABLE | IDLE) != IDLE
+        if !disabled_idle(misc)
             || (prefetch.is_some() && Self::read(io, registers.register(PREFETCH))? != 0)
         {
             return Err(Error::NotIdle);

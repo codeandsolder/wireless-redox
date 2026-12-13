@@ -1208,6 +1208,32 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
         self.recovery.advance(&mut self.ops)
     }
 
+    /// Borrow the original runtime owners without moving or replacing any
+    /// DMA resource. Same-boot recovery uses this path, not terminal restart.
+    /// The caller serializes the operation with shutdown and binding removal.
+    ///
+    /// # Errors
+    /// The original startup has not completed or shutdown has begun.
+    pub fn with_live<R>(
+        &mut self,
+        operation: impl FnOnce(&Inventory, &[Option<D>; MAX_DEVICES], &G) -> R,
+    ) -> Result<R, Error> {
+        if !self.startup_completed
+            || self.phase() != Phase::Shutdown(Shutdown::CloseAdmission)
+            || self.ops.closed
+            || self.ops.producers_joined
+            || self.live_diagnostic_consumed
+            || self.diagnostic_consumed
+        {
+            return Err(Error::StartupConsumed);
+        }
+        Ok(operation(
+            &self.ops.inventory,
+            &self.ops.devices,
+            &self.ops.shared,
+        ))
+    }
+
     /// Issue the exact successor and borrow the original retired shared
     /// owner. A caller can retain its peer generation authority without
     /// moving the entire old recovery graph onto a kernel stack.

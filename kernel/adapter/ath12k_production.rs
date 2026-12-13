@@ -109,6 +109,21 @@ pub(crate) unsafe trait Frontend: Send + 'static {
     type Platform: recovery::Platform + Send + 'static;
     type Upper: recovery::GroupUpper + Send + 'static;
     type Persistent: Send + 'static;
+    type Live: Send + 'static;
+    /// Enable the original paired runtime recovery on a qualified image.
+    const LIVE_RECOVERY: bool;
+    fn prepare_live(
+        group: &mut Group<Self>,
+        wake: Arc<dyn super::wlfw_group::Kick>,
+    ) -> Result<Option<Self::Live>>
+    where
+        Self: Sized;
+    fn activate_live(group: &mut Group<Self>, live: &mut Self::Live) -> Result
+    where
+        Self: Sized;
+    fn advance_live(group: &mut Group<Self>, live: &mut Self::Live) -> Result<Option<u64>>
+    where
+        Self: Sized;
 
     /// A separately admitted diagnostic image never retires exposed DMA.
     const COLD_BOOT_ONLY: bool;
@@ -169,6 +184,8 @@ struct State<F: Frontend> {
     group: Option<KBox<Group<F>>>,
     persistent: Option<F::Persistent>,
     retirement_attempted: bool,
+    live_attempted: bool,
+    live: Option<F::Live>,
 }
 
 impl<F: Frontend> State<F> {
@@ -195,6 +212,7 @@ impl<F: Frontend> State<F> {
 
     fn retire(&mut self) -> Result {
         self.retirement_attempted = true;
+        self.live = None;
         self.bindings.close();
         if self.bindings.phase() != BindingPhase::Closing {
             return Ok(());
@@ -314,6 +332,7 @@ impl<F: Frontend> State<F> {
             .map_err(|_| EIO)?;
         self.pending = pending;
         self.retirement_attempted = false;
+        self.live_attempted = false;
         Ok(*proof.next())
     }
 }
@@ -327,12 +346,15 @@ struct Worker<F: Frontend> {
     state: Mutex<State<F>>,
     #[pin]
     work: DelayedWork<Self>,
+    #[pin]
+    live_timer: DelayedWork<Self, 1>,
     // Retains executable text even on a failed non-fallible unbind.
     _module: ModulePin,
 }
 
 kernel::impl_has_delayed_work! {
     impl{F: Frontend} HasDelayedWork<Worker<F>> for Worker<F> { self.work }
+    impl{F: Frontend} HasDelayedWork<Worker<F>, 1> for Worker<F> { self.live_timer }
 }
 
 struct Signal<F: Frontend>(Arc<Worker<F>>);
@@ -344,8 +366,8 @@ impl<F: Frontend> FaultSignal for Signal<F> {
             && gate.admission.is_open()
             && let Some(progress) = gate.progress.as_mut()
             && progress.ready(boot).is_ok()
-            && F::COLD_BOOT_ONLY
-            && <F::Platform as recovery::Platform>::POWERED_DIAGNOSTIC
+            && (F::LIVE_RECOVERY
+                || (F::COLD_BOOT_ONLY && <F::Platform as recovery::Platform>::POWERED_DIAGNOSTIC))
             && progress.complete()
         {
             // The process-context worker selects the deliberate park only
@@ -379,6 +401,31 @@ impl<F: Frontend> Signal<F> {
     }
 }
 
+// IRQ, CE completion and producer-join notifications use the original
+// serialized group work. A separate deadline timer cannot replace a
+// concurrently queued immediate notification. Old boots cannot wake a
+// successor through an old mailbox registration.
+struct LiveWake<F: Frontend> {
+    worker: Arc<Worker<F>>,
+    boot: BootIdentity,
+}
+
+impl<F: Frontend> super::wlfw_group::Kick for LiveWake<F> {
+    fn kick(&self) {
+        let gate = self.worker.gate.lock();
+        if gate.queue_open
+            && gate.admission.is_open()
+            && gate
+                .progress
+                .as_ref()
+                .is_some_and(|p| p.contains(self.boot))
+        {
+            let _ =
+                workqueue::system().enqueue_delayed::<Arc<Worker<F>>, 0>(self.worker.clone(), 0);
+        }
+    }
+}
+
 impl<F: Frontend> Worker<F> {
     fn new(id: u8, topology: Topology) -> Result<Arc<Self>> {
         let module = ModulePin::acquire()?;
@@ -398,8 +445,11 @@ impl<F: Frontend> Worker<F> {
                     group: None,
                     persistent: None,
                     retirement_attempted: false,
+                    live_attempted: false,
+                    live: None,
                 }, "ath12k-platform-group"),
                 work <- kernel::new_delayed_work!("ath12k-platform-group-work"),
+                live_timer <- kernel::new_delayed_work!("ath12k-live-umac-deadline"),
                 _module: module,
             }),
             GFP_KERNEL,
@@ -461,6 +511,7 @@ impl<F: Frontend> Worker<F> {
         }
         // No new work can queue. Never hold a state or registry mutex
         // across the synchronous join.
+        flush(&self.live_timer);
         flush(&self.work);
     }
 
@@ -493,6 +544,59 @@ impl<F: Frontend> Worker<F> {
             state.bound[slot] = None;
         }
         state.bindings.reapable()
+    }
+
+    #[inline(never)]
+    fn live_pass(this: &Arc<Self>, state: &mut State<F>) -> Result {
+        use kernel::time::{ClockSource, Monotonic, msecs_to_jiffies};
+        let ready = {
+            let gate = this.gate.lock();
+            gate.queue_open
+                && gate.admission.is_open()
+                && !gate.invalidated()
+                && gate.progress.as_ref().is_some_and(BootProgress::complete)
+        };
+        if !F::LIVE_RECOVERY || !ready || state.bindings.phase() != BindingPhase::Running {
+            return Ok(());
+        }
+        let group = state.group.as_mut().ok_or(EINVAL)?;
+        if !state.live_attempted {
+            state.live_attempted = true;
+            let boot = group
+                .with_live(|inventory, _, _| inventory.boots().iter().flatten().next().copied())
+                .map_err(|_| EBUSY)?
+                .ok_or(EINVAL)?;
+            let wake: Arc<dyn super::wlfw_group::Kick> = Arc::new(
+                LiveWake {
+                    worker: this.clone(),
+                    boot,
+                },
+                GFP_KERNEL,
+            )?;
+            state.live = F::prepare_live(group, wake)?;
+            if let Some(live) = state.live.as_mut() {
+                F::activate_live(group, live)?;
+            }
+        }
+        let Some(live) = state.live.as_mut() else {
+            return Ok(());
+        };
+        if let Some(next) = F::advance_live(group, live)? {
+            let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+            let gate = this.gate.lock();
+            if gate.queue_open && gate.admission.is_open() && !gate.invalidated() {
+                if next <= now {
+                    let _ = workqueue::system().enqueue_delayed::<Arc<Self>, 0>(this.clone(), 0);
+                } else {
+                    let millis = next.saturating_sub(now).div_ceil(1_000_000);
+                    super::irq_lock::reschedule::<Self, 1>(
+                        this.clone(),
+                        msecs_to_jiffies(u32::try_from(millis).unwrap_or(u32::MAX)),
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -560,6 +664,10 @@ impl<F: Frontend> WorkItem for Worker<F> {
             pr_err!("ath12k native startup failed: {:?}\n", error);
             let mut gate = this.gate.lock();
             gate.halt();
+        }
+        if let Err(error) = Self::live_pass(&this, &mut state) {
+            pr_err!("Wave7 original live recovery failed: {:?}\n", error);
+            this.gate.lock().halt();
         }
         let retire = {
             let mut gate = this.gate.lock();
@@ -646,6 +754,17 @@ impl<F: Frontend> WorkItem for Worker<F> {
             }
         }
         state.group = None;
+    }
+}
+
+impl<F: Frontend> WorkItem<1> for Worker<F> {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        let gate = this.gate.lock();
+        if gate.queue_open && gate.admission.is_open() && !gate.invalidated() {
+            let _ = workqueue::system().enqueue_delayed::<Arc<Self>, 0>(this.clone(), 0);
+        }
     }
 }
 

@@ -2970,6 +2970,28 @@ impl UmacInventory {
         self.workers.initialized()
     }
 
+    /// Check all original host ring idle controls before packet reconciliation.
+    /// The idle list is part of the same host reset inventory. No aggregate
+    /// idle request or terminal fabric fence is implied.
+    pub(crate) fn reset_rings_idle(&self, mapping: &Mapping) -> Result<bool> {
+        let initialized = self.initialized();
+        if mapping.boot != initialized.init().boot()
+            || mapping.verify_fixed_windows()? != initialized.init().chip()
+        {
+            return Err(EINVAL);
+        }
+        for parameters in initialized.rings() {
+            let control = parameters.map_err(|_| EINVAL)?.registers.control();
+            if !srng_hw::restore::disabled_idle(mapping.read_register(control)?) {
+                return Ok(false);
+            }
+        }
+        let control = wireless_ath12k::dp_idle::control_register().map_err(|_| EINVAL)?;
+        Ok(srng_hw::restore::disabled_idle(
+            mapping.read_register(control)?,
+        ))
+    }
+
     /// Verify the original common cookie translation and REO routing
     /// settings after firmware reconstruction, under powered exclusion.
     #[inline(never)]

@@ -233,6 +233,12 @@ impl<P: htc::Protocol> Owner<P> {
         {
             return Ok(false);
         }
+        // Both admission and private mailbox installation share the HIF
+        // lock with TX-monitor creation. Do not race another DMA owner.
+        let dp = state.datapath.as_ref().ok_or(EINVAL)?;
+        if dp.tx_monitor.is_some() || dp.runtime.as_ref().ok_or(EINVAL)?.has_ppe() {
+            return Err(EBUSY.into());
+        }
         let interrupts = state.interrupts.as_ref().ok_or(EINVAL)?;
         let private = self
             .0

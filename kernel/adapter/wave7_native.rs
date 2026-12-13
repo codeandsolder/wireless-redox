@@ -1096,7 +1096,24 @@ unsafe impl<B: Backend> ath12k_production::Frontend for Native<B> {
     type Platform = B;
     type Upper = NativeUpper;
     type Persistent = Persistent;
+    type Live = recovery::LivePair<Protocol>;
+    const LIVE_RECOVERY: bool = cfg!(wireless_redox_live_umac_recovery);
     const COLD_BOOT_ONLY: bool = B::COLD_BOOT_ONLY;
+
+    fn prepare_live(
+        group: &mut NativeGroup<B>,
+        wake: Arc<dyn super::wlfw_group::Kick>,
+    ) -> Result<Option<Self::Live>> {
+        recovery::LivePair::prepare(group, wake)
+    }
+
+    fn activate_live(group: &mut NativeGroup<B>, live: &mut Self::Live) -> Result {
+        live.activate(group)
+    }
+
+    fn advance_live(group: &mut NativeGroup<B>, live: &mut Self::Live) -> Result<Option<u64>> {
+        live.advance(group)
+    }
 
     fn qualify_topology(topology: &wireless_ath12k::platform_group::Topology) -> Result {
         if topology.wave7_pair() {

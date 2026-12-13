@@ -1712,6 +1712,11 @@ impl<P: super::htc::Protocol> Runtime<P> {
         Ok(())
     }
 
+    /// Whether this actual runtime contains an external direct-switch owner.
+    pub(super) fn has_ppe(&self) -> bool {
+        self.pending.ppe.is_some()
+    }
+
     /// Original PPE process-context runtime; all callers use the HIF's
     /// existing serialization and current powered mapping.
     pub(super) fn ppe(&mut self) -> Option<&mut ppe_runtime::Node> {

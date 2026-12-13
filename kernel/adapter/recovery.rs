@@ -820,6 +820,120 @@ impl<U> Drop for Shared<U> {
 
 pub(crate) type Group<B, P, U> = OwnedRecovery<Device<B, P>, Shared<U>>;
 
+/// Live recovery borrows the exact original processor owners on every pass.
+/// The pair holds its original HIFs, but never a second remoteproc reference.
+pub(crate) struct LivePair<P: htc::Protocol> {
+    owner: KBox<hif_start::umac_pair::Owner<P>>,
+    host: hif_start::umac_pair::NativeHost,
+}
+
+fn live_firmware<B: Platform, P: htc::Protocol>(
+    devices: &[Option<Device<B, P>>; MAX_DEVICES],
+) -> Result<[&DeviceState<B, P>; 2]> {
+    use wireless_ath12k::ce_hw::Chip;
+    let mut members = devices.iter().flatten();
+    let first = &*members.next().ok_or(EINVAL)?.0;
+    let second = &*members.next().ok_or(EINVAL)?.0;
+    if members.next().is_some() {
+        return Err(EINVAL);
+    }
+    let [ahb, hybrid] = if first.resources.as_ref().ok_or(EINVAL)?.chip() == Chip::Ipq5332 {
+        [first, second]
+    } else {
+        [second, first]
+    };
+    if ahb.resources.as_ref().ok_or(EINVAL)?.chip() != Chip::Ipq5332
+        || hybrid.resources.as_ref().ok_or(EINVAL)?.chip() != Chip::Qcn6432
+        || !ahb.firmware.same_root(&hybrid.firmware)
+    {
+        return Err(EINVAL);
+    }
+    Ok([ahb, hybrid])
+}
+
+impl<P: hif_start::umac_pair::RecoveryProtocol> LivePair<P> {
+    /// The original binding worker owns this instance before activation.
+    #[inline(never)]
+    pub(crate) fn prepare<B: Platform, U: GroupUpper>(
+        group: &mut Group<B, P, U>,
+        wake: Arc<dyn wlfw_group::Kick>,
+    ) -> Result<Option<Self>> {
+        group
+            .with_live(|_, devices, shared| {
+                use core::num::NonZeroU64;
+                let [ahb, hybrid] = live_firmware(devices)?;
+                let hifs = [
+                    ahb.parts.hif.as_ref().ok_or(EINVAL)?.clone(),
+                    hybrid.parts.hif.as_ref().ok_or(EINVAL)?.clone(),
+                ];
+                // No PPE/diagnostic TX monitor reconstruction is supplied by
+                // this native composition. Do not publish a reset mailbox for
+                // a graph with one of those additional owners installed.
+                hif_start::umac_pair::NativeHost::preflight(&hifs)?;
+                let owner = hif_start::umac_pair::Owner::prepare(
+                    hifs,
+                    &shared.resources.wlfw,
+                    wake,
+                    // Both deployed images default to a 200 ms stage timeout.
+                    NonZeroU64::new(150_000_000).ok_or(EINVAL)?,
+                    NonZeroU64::new(1_000_000).ok_or(EINVAL)?,
+                )
+                .map_err(live_error)?;
+                Ok(owner.map(|owner| Self {
+                    owner,
+                    host: hif_start::umac_pair::NativeHost,
+                }))
+            })
+            .map_err(|_| EBUSY)?
+    }
+
+    #[inline(never)]
+    pub(crate) fn activate<B: Platform, U: GroupUpper>(
+        &mut self,
+        group: &mut Group<B, P, U>,
+    ) -> Result {
+        group
+            .with_live(|_, devices, _| {
+                let [ahb, hybrid] = live_firmware(devices)?;
+                // SAFETY: this is the original binding worker; activation is
+                // explicitly selected on an image with qualified IPC routes.
+                unsafe { self.owner.activate([&ahb.firmware, &hybrid.firmware]) }
+                    .map_err(live_error)
+            })
+            .map_err(|_| EBUSY)?
+    }
+
+    #[inline(never)]
+    pub(crate) fn advance<B: Platform, U: GroupUpper>(
+        &mut self,
+        group: &mut Group<B, P, U>,
+    ) -> Result<Option<u64>> {
+        group
+            .with_live(|_, devices, _| {
+                let [ahb, hybrid] = live_firmware(devices)?;
+                let progress = self
+                    .owner
+                    .advance([&ahb.firmware, &hybrid.firmware], &mut self.host)
+                    .map_err(live_error)?;
+                use hif_start::umac_pair::Event;
+                use wireless_ath12k::htt::umac_recovery::PairProgress;
+                if !matches!(
+                    progress.event,
+                    Event::SetupPending | Event::Recovery(PairProgress::Pending)
+                ) {
+                    pr_info!("Wave7 live UMAC recovery: {:?}\n", progress.event);
+                }
+                Ok(progress.next_ns)
+            })
+            .map_err(|_| EBUSY)?
+    }
+}
+
+fn live_error(reason: hif_start::umac_pair::Failure) -> Error {
+    pr_err!("Wave7 live UMAC recovery failed: {:?}\n", reason);
+    EIO
+}
+
 /// Bind the concrete Linux owners to the sole group recovery cursor.
 /// Failed preflight leaves every original resource in its input slot.
 pub(crate) fn bind<B: Platform, P: htc::Protocol, U: GroupUpper>(
