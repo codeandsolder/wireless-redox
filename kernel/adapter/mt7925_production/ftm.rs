@@ -25,7 +25,7 @@ use wireless_mt7925::{
     mmio::Registers,
     regulatory::{Access, Permit, Phy},
     regulatory_gate::Ticket,
-    session::Epoch,
+    session::{Epoch, FtmTicket},
 };
 
 use crate::{
@@ -71,6 +71,7 @@ pub(crate) struct Session {
     epoch: Epoch,
     permit: Permit,
     revision: Ticket,
+    command: FtmTicket,
     phase: Phase,
     serial: NonZeroU64,
     snapshot: Option<Snapshot>,
@@ -81,48 +82,21 @@ pub(crate) struct Session {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Phase {
-    Unpublished,
+    Reserved,
     Preparing,
     Prepared,
     Routed,
     Restored,
+    Released,
 }
 
 impl Session {
-    /// The caller has negotiated the ordinary 20 MHz FTM exchange with
-    /// this firmware and holds the original channel/peer and producer gate.
-    /// No scan, power transition or another route can replace it.
-    pub(crate) fn begin<P: Frontend>(
-        live: &mut Live<'_, P>,
-        permit: Permit,
-        scope: ingress::Session,
-    ) -> Result<Self> {
-        let mut session = Self::allocate::<P>(live, permit, scope)?;
-        session.activate_route::<P>(live)?;
-        Ok(session)
-    }
-
-    /// Reserve the same exact upcoming ordinary HT20 exchange before any
-    /// negotiation or report. This API requires independent, continuous
-    /// exclusion of every competing MCU/PHY producer, not just an idle
-    /// register sample or the native control lock. The upper management
-    /// owner must hold that authority until verified restore or recovery.
-    pub(crate) fn reserve_preload<P: Frontend>(
-        live: &mut Live<'_, P>,
-        permit: Permit,
-        scope: ingress::Session,
-        polls: NonZeroU32,
-    ) -> Result<Self> {
-        let mut session = Self::allocate::<P>(live, permit, scope)?;
-        operation::<P, _>(live, |owner, registers| {
-            owner.reserve_preload(registers, session.epoch, session.serial, 0, 0, polls)
-        })?
-        .map_err(|_| EIO)?;
-        session.phase = Phase::Preparing;
-        Ok(session)
-    }
-
-    fn allocate<P: Frontend>(
+    /// Reserve one upcoming ordinary HT20 exchange before negotiation.
+    /// The original command service excludes new ordinary MCU commands.
+    /// The upper management owner independently excludes existing and
+    /// autonomous firmware producers, other RF/data admission and RX races.
+    /// This handle is retained through teardown even on preparation error.
+    pub(crate) fn reserve<P: Frontend>(
         live: &mut Live<'_, P>,
         permit: Permit,
         scope: ingress::Session,
@@ -150,19 +124,45 @@ impl Session {
             slots.push(Slot::default(), GFP_KERNEL)?;
         }
         let capture = Table::new(scope, slots).ok_or(EINVAL)?;
-        let session = Self {
+        // Acquire the command gate only after fallible allocation and
+        // validation. No route or coefficient write has occurred here.
+        if !live.context.host_gate().current(revision) || !live.context.regulatory().current(permit)
+        {
+            return Err(EBUSY);
+        }
+        let command = live.engine.reserve_ftm(epoch, serial)?;
+        Ok(Self {
             epoch,
             permit,
             revision,
-            phase: Phase::Unpublished,
+            command,
+            phase: Phase::Reserved,
             serial,
             snapshot: None,
             transaction: None,
             capture,
             admitted: None,
-        };
-        session.validate::<P>(live, true)?;
-        Ok(session)
+        })
+    }
+
+    /// Reserve the original idle PHY for this already-retained exchange.
+    /// No firmware negotiation has started. On error the caller retains
+    /// this handle; an uncertain physical operation requires recovery.
+    pub(crate) fn start_preload<P: Frontend>(
+        &mut self,
+        live: &mut Live<'_, P>,
+        polls: NonZeroU32,
+    ) -> Result {
+        self.validate::<P>(live, true)?;
+        if self.phase != Phase::Reserved {
+            return Err(EBUSY);
+        }
+        operation::<P, _>(live, |owner, registers| {
+            owner.reserve_preload(registers, self.epoch, self.serial, 0, 0, polls)
+        })?
+        .map_err(|_| EIO)?;
+        self.phase = Phase::Preparing;
+        Ok(())
     }
 
     /// Run one bounded idle upload batch. A completed batch journal stays
@@ -184,11 +184,11 @@ impl Session {
         Ok(complete)
     }
 
-    /// Transfer the exact prepared reservation into the negotiated route.
+    /// Transfer the cold or preinitialized reservation into the negotiated route.
     /// The caller has independently retained producer exclusion throughout
     /// negotiation and excludes the RX admission cutoff transition.
     pub(crate) fn activate<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result {
-        if self.phase != Phase::Prepared {
+        if !matches!(self.phase, Phase::Reserved | Phase::Prepared) {
             return Err(EBUSY);
         }
         self.activate_route::<P>(live)
@@ -212,6 +212,9 @@ impl Session {
     fn validate<P: Frontend>(&self, live: &Live<'_, P>, measurement: bool) -> Result {
         if live.inventory.epoch() != self.epoch || !live.context.ready_for(self.epoch) {
             return Err(ENODEV);
+        }
+        if !live.engine.ftm_current(self.command) {
+            return Err(EBUSY);
         }
         if measurement
             && (!live.context.host_gate().current(self.revision)
@@ -349,7 +352,9 @@ impl Session {
     /// coefficient. The upper owner must first tear down any unactivated
     /// negotiation and retain the original idle authority for cancellation.
     /// RF revocation forbids measurement but must not prevent exact cleanup.
-    /// Returns true only after verified release; repeat pending cancellation.
+    /// Returns true after the physical route is restored or no route was
+    /// published; repeat pending cancellation. Command admission remains
+    /// reserved until explicit release after the upper producer teardown.
     /// On uncertainty retain the physical owner for device recovery.
     pub(crate) fn restore<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result<bool> {
         self.capture.discontinue();
@@ -367,8 +372,12 @@ impl Session {
                 return Ok(complete);
             }
             Phase::Routed => {}
+            Phase::Reserved => {
+                self.phase = Phase::Restored;
+                return Ok(true);
+            }
             Phase::Restored => return Ok(true),
-            Phase::Unpublished => return Err(EINVAL),
+            Phase::Released => return Err(EINVAL),
         }
         if let Some(transaction) = self.transaction.as_deref_mut() {
             operation::<P, _>(live, |owner, registers| {
@@ -391,5 +400,19 @@ impl Session {
         .map_err(|_| EIO)?;
         self.phase = Phase::Restored;
         Ok(true)
+    }
+
+    /// Reopen ordinary MCU publication only after the physical restore and
+    /// the upper owner's verified firmware/management producer teardown.
+    /// A restored route, a completed MCU ACK or idle DMA alone does not
+    /// satisfy that teardown requirement.
+    pub(crate) fn release<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result {
+        self.validate::<P>(live, false)?;
+        if self.phase != Phase::Restored || live.context.control.ftm_active() {
+            return Err(EBUSY);
+        }
+        live.engine.release_ftm(self.command)?;
+        self.phase = Phase::Released;
+        Ok(())
     }
 }

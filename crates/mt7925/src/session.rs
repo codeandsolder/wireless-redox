@@ -14,6 +14,132 @@ pub struct Epoch {
     pub generation: NonZeroU64,
 }
 
+/// Host admission ticket for one FTM exchange. Not an MCU command,
+/// wire token, DMA fence, or proof of autonomous firmware exclusion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FtmTicket {
+    epoch: Epoch,
+    serial: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Admission {
+    Ordinary,
+    Suspended,
+    Ftm(FtmTicket),
+    Closed,
+}
+
+/// Single host command publication gate, serialized by the existing
+/// command owner. FTM reservation and HIF suspension cannot overlap.
+/// Closing is terminal for this boot; no retained ticket can reopen it.
+///
+/// This gate excludes new ordinary host commands only. An idle MCU
+/// transaction, including a no-reply command, is not a hardware fence.
+/// The caller independently excludes outstanding and autonomous firmware
+/// producers and holds the RF/management admission boundary.
+#[derive(Debug)]
+pub struct CommandAdmission {
+    epoch: Epoch,
+    state: Admission,
+    last_ftm: u64,
+}
+
+impl CommandAdmission {
+    /// Initialize ordinary admission for the original boot.
+    #[must_use = "retain one gate under the original command lock"]
+    pub const fn new(epoch: Epoch) -> Self {
+        Self {
+            epoch,
+            state: Admission::Ordinary,
+            last_ftm: 0,
+        }
+    }
+
+    /// Whether ordinary host commands can publish.
+    #[must_use = "check admission while retaining command serialization"]
+    pub const fn ordinary(&self) -> bool {
+        matches!(self.state, Admission::Ordinary)
+    }
+
+    /// Whether the original HIF suspension owns admission.
+    #[must_use = "only the suspended HIF owner may resume"]
+    pub const fn suspended(&self) -> bool {
+        matches!(self.state, Admission::Suspended)
+    }
+
+    /// Transfer ordinary admission to HIF suspension.
+    ///
+    /// # Errors
+    /// An FTM reservation, previous suspension or permanent close.
+    pub const fn suspend(&mut self) -> Result<(), Error> {
+        if !self.ordinary() {
+            return Err(Error::Busy);
+        }
+        self.state = Admission::Suspended;
+        Ok(())
+    }
+
+    /// Reopen only an original HIF suspension after its verified recovery.
+    ///
+    /// # Errors
+    /// No suspended admission owner.
+    pub const fn resume(&mut self) -> Result<(), Error> {
+        if !self.suspended() {
+            return Err(Error::WrongTicket);
+        }
+        self.state = Admission::Ordinary;
+        Ok(())
+    }
+
+    /// Retain the host command gate before negotiation. The command service
+    /// must also check that the original transaction owner is idle under
+    /// the same lock. No command is published by this method.
+    ///
+    /// # Errors
+    /// Foreign boot, stale exchange serial or unavailable admission.
+    pub fn reserve_ftm(&mut self, epoch: Epoch, serial: NonZeroU64) -> Result<FtmTicket, Error> {
+        if epoch != self.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        if !self.ordinary() {
+            return Err(Error::Busy);
+        }
+        if serial.get() <= self.last_ftm {
+            return Err(Error::WrongTicket);
+        }
+        let ticket = FtmTicket { epoch, serial };
+        self.last_ftm = serial.get();
+        self.state = Admission::Ftm(ticket);
+        Ok(ticket)
+    }
+
+    /// Whether the exact original FTM exchange still owns host admission.
+    #[must_use = "do not progress a foreign or revoked exchange"]
+    pub fn ftm_current(&self, ticket: FtmTicket) -> bool {
+        self.state == Admission::Ftm(ticket)
+    }
+
+    /// Release only after the caller has retired its PHY route, completed
+    /// firmware negotiation teardown and fenced its other producers.
+    ///
+    /// # Errors
+    /// Foreign, retired or revoked reservation.
+    pub fn release_ftm(&mut self, ticket: FtmTicket) -> Result<(), Error> {
+        if !self.ftm_current(ticket) {
+            return Err(Error::WrongTicket);
+        }
+        self.state = Admission::Ordinary;
+        Ok(())
+    }
+
+    /// Permanently close host publication for this boot, without claiming
+    /// completion or retirement of any device-visible work.
+    pub const fn close(&mut self) {
+        self.state = Admission::Closed;
+    }
+}
+
 /// Unique host-side transaction identity. Never encoded into the wire frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket {

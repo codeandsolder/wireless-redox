@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Concrete WFDMA worker service and sleepable MCU command ownership.
 
-use core::num::{NonZeroU16, NonZeroUsize};
+use core::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use kernel::{
     prelude::*,
     sync::{Arc, Mutex},
@@ -15,7 +15,7 @@ use wireless_mt7925::{
     pci::{RingKind, RingMemory},
     plane::Disposition,
     pm,
-    session::{Ingress, Session},
+    session::{CommandAdmission, Epoch, FtmTicket, Ingress, Session},
     transport::SessionTransport,
 };
 
@@ -69,7 +69,7 @@ pub(crate) struct Commands<E> {
     resources: CommandResources<E>,
     mcu: CommandRing,
     firmware: CommandRing,
-    ordinary: bool,
+    admission: CommandAdmission,
 }
 
 impl<E: Events> Commands<E> {
@@ -91,7 +91,7 @@ impl<E: Events> Commands<E> {
             resources,
             mcu,
             firmware,
-            ordinary: true,
+            admission: CommandAdmission::new(epoch),
         })
     }
 
@@ -325,7 +325,7 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
         }
         let mut commands = self.commands.lock();
         let commands = commands.as_mut().ok_or(ENODEV)?;
-        commands.ordinary = false;
+        commands.admission.close();
         Ok(())
     }
 
@@ -347,13 +347,48 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
     ) -> Result<R> {
         let mut commands = self.commands.lock();
         let commands = commands.as_mut().ok_or(ENODEV)?;
-        if !commands.ordinary {
+        if !commands.admission.ordinary() {
             return Err(EBUSY);
         }
         if !matches(&commands.resources.events) {
             return Err(EINVAL);
         }
         commands.with_transport(operation)
+    }
+
+    /// Exclude new ordinary MCU commands for one original FTM exchange.
+    /// The command lock joins an in-flight host transaction, not work
+    /// already published to firmware. No alternate command path is opened.
+    pub(crate) fn reserve_ftm(&self, epoch: Epoch, serial: NonZeroU64) -> Result<FtmTicket> {
+        let mut slot = self.commands.lock();
+        let commands = slot.as_mut().ok_or(ENODEV)?;
+        if self.mailbox.is_closed() || !commands.resources.session.is_idle() {
+            return Err(EBUSY);
+        }
+        commands
+            .admission
+            .reserve_ftm(epoch, serial)
+            .map_err(|_| EBUSY)
+    }
+
+    /// Revalidate the original host command reservation under its owner.
+    pub(crate) fn ftm_current(&self, ticket: FtmTicket) -> bool {
+        self.commands.lock().as_ref().is_some_and(|commands| {
+            !self.mailbox.is_closed()
+                && commands.resources.session.is_idle()
+                && commands.admission.ftm_current(ticket)
+        })
+    }
+
+    /// Only the original exchange may reopen ordinary host commands.
+    /// Caller has separately restored the route and retired its producers.
+    pub(crate) fn release_ftm(&self, ticket: FtmTicket) -> Result {
+        let mut slot = self.commands.lock();
+        let commands = slot.as_mut().ok_or(ENODEV)?;
+        if self.mailbox.is_closed() || !commands.resources.session.is_idle() {
+            return Err(EBUSY);
+        }
+        commands.admission.release_ftm(ticket).map_err(|_| EINVAL)
     }
 
     /// Close ordinary MCU and data publication atomically under their
@@ -369,11 +404,14 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
     {
         let mut slot = self.commands.lock();
         let commands = slot.as_mut().ok_or(PowerFailure::Kernel(ENODEV))?;
-        if !commands.ordinary {
+        if !commands.admission.ordinary() {
             return Err(PowerFailure::Kernel(EBUSY));
         }
         self.tx.pause_empty().map_err(PowerFailure::Kernel)?;
-        commands.ordinary = false;
+        commands
+            .admission
+            .suspend()
+            .map_err(|_| PowerFailure::Kernel(EBUSY))?;
         let result = commands
             .with_transport(|transport| policy.suspend(transport, owner))
             .map_err(PowerFailure::Kernel)
@@ -387,7 +425,10 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
             && !self.mailbox.is_closed()
         {
             self.tx.resume_empty().map_err(PowerFailure::Kernel)?;
-            commands.ordinary = true;
+            commands
+                .admission
+                .resume()
+                .map_err(|_| PowerFailure::Kernel(EIO))?;
         }
         result
     }
@@ -405,7 +446,7 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
     {
         let mut slot = self.commands.lock();
         let commands = slot.as_mut().ok_or(PowerFailure::Kernel(ENODEV))?;
-        if commands.ordinary {
+        if !commands.admission.suspended() {
             return Err(PowerFailure::Kernel(EINVAL));
         }
         commands
@@ -420,7 +461,10 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
             .map_err(PowerFailure::Kernel)?
             .map_err(PowerFailure::ReceiveFilter)?;
         self.tx.resume_empty().map_err(PowerFailure::Kernel)?;
-        commands.ordinary = true;
+        commands
+            .admission
+            .resume()
+            .map_err(|_| PowerFailure::Kernel(EIO))?;
         Ok(())
     }
 
@@ -429,11 +473,9 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
     }
 
     pub(crate) fn ordinary_admitted(&self) -> bool {
-        self.commands
-            .lock()
-            .as_ref()
-            .is_some_and(|commands| commands.ordinary && commands.resources.session.is_idle())
-            && !self.mailbox.is_closed()
+        self.commands.lock().as_ref().is_some_and(|commands| {
+            commands.admission.ordinary() && commands.resources.session.is_idle()
+        }) && !self.mailbox.is_closed()
     }
 
     fn receive(&self, state: &Mutex<Option<Receive<S>>>) -> Result<Pass> {
@@ -476,7 +518,7 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
         let data = self.drain_rx_prefix(&self.data, ticket)?;
         let mut slot = self.commands.lock();
         let commands = slot.as_mut().ok_or(ENODEV)?;
-        if !commands.ordinary {
+        if !commands.admission.ordinary() {
             return Err(EBUSY);
         }
         if !mcu || !data {

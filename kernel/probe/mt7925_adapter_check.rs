@@ -1159,15 +1159,11 @@ mod production_ftm_check {
         session::Epoch,
     };
     #[used]
-    static BEGIN: fn(&mut Live<'_, Diagnostic>, Permit, ingress::Session) -> Result<Session> =
-        Session::begin::<Diagnostic>;
+    static RESERVE: fn(&mut Live<'_, Diagnostic>, Permit, ingress::Session) -> Result<Session> =
+        Session::reserve::<Diagnostic>;
     #[used]
-    static RESERVE_PRELOAD: fn(
-        &mut Live<'_, Diagnostic>,
-        Permit,
-        ingress::Session,
-        NonZeroU32,
-    ) -> Result<Session> = Session::reserve_preload::<Diagnostic>;
+    static START_PRELOAD: fn(&mut Session, &mut Live<'_, Diagnostic>, NonZeroU32) -> Result =
+        Session::start_preload::<Diagnostic>;
     #[used]
     static PREINITIALIZE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result<bool> =
         Session::preinitialize::<Diagnostic>;
@@ -1204,4 +1200,7 @@ mod production_ftm_check {
     #[used]
     static RESTORE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result<bool> =
         Session::restore::<Diagnostic>;
+    #[used]
+    static RELEASE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result =
+        Session::release::<Diagnostic>;
 }
