@@ -2842,3 +2842,46 @@ two-queues/run.log SHA256
 f5288f5699b32f40f5a8c91743251bf31b8ac86eedf33951bf64b918c6ffa127.
 Both original stock driver/firmware, disconnected managed WLAN,
 administrative state and wired management path were verified restored.
+
+
+### Independent non-WoW RX ownership (2026-12-13)
+
+Original unified CID5 SUSPEND dispatch 0x0221bf64/68 = 5/e0047b36
+configures a separate wake owner; ordinary HIF is CID7. e003f52c tests
+wake trigger byte +0x15 and halfword +0x88 at base 0x02249ea0; it
+retains original RX packet objects in the list +0xb0/b4/b8 and increments
+metadata count at 0x0222fea0 byte 0. e00a3a2e skips normal publication of
+retained packets. e003f746 clears armed byte +0xa8, detaches packets and
+can publish them via e003f4a2 on routes 0/2/4/6. The original wake timer
+0x02245e54 calls e003f646. An empty PSE and WFDMA inventory does not
+observe this separate software owner.
+
+The disconnected stock Wyse experiment used exact stock HIF and WoW
+commands with original PCIe magic-wake TLVs and serialized driver/PM
+ownership, not host system suspend. Four full-power HIF suspend/resume
+cycles passed; 80 held and 80 resumed paired views. All 160 held views
+had HIF flag 1 with all independent WoW state idle. The original WoW START
+and STOP both ACKed; 20 paired views each. START mode/trigger word
+0x00000101 and armed word 0xff000001; STOP 0x00000102 and 0xff000000.
+Thus STOP leaves trigger configured even when disarmed. All list, metadata
+and timer owners remained empty in these disconnected trials; this is
+not a positive retained-packet capture or WoW system-suspend qualification.
+Original driver rebind cleared mode/trigger/armed state and five post-rebind
+paired views matched initial idle state. Original deep-sleep preference,
+stock driver/firmware, disconnected managed WLAN and wired management
+were restored and independently checked; lease released.
+
+Native generic MCU session excludes unified CID5 until a real wake
+owner exists (legacy CID5 is a different namespace). Non-WoW suspend
+observes the separate owner before HIF and again before IRQ/DMA ownership
+changes; resume verifies it before reopening ordinary publication.
+Forward/reverse views check original CID and timer callback identities,
+mode and triggers, arm, head/tail/count, metadata count, inactive timer
+and WM timer execution boundaries, under original HIF/SER identity.
+Do not treat this as physical old-WCID producer exclusion. Actual paired
+fixtures preserve the measured wake-owner data; injected nonempty packet
+and timer cases exercise original ownership semantics, not invented
+physical captures.
+
+Evidence `/home/jan/analysis/mt7925-station-fence-20261210/wow-owner-20261213-768f726d/`,
+raw run SHA256 7c3ca1698aceef97d67507b967dcefac28c5850a0cd0319335d8bf38b4e9ee08.

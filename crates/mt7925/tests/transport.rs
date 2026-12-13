@@ -1923,3 +1923,51 @@ fn register_batch_requires_postpublication_response_even_with_matching_addresses
     assert_eq!(link.deadlines, [3000; 3]);
     Ok(())
 }
+
+#[test]
+fn unowned_wake_commands_cannot_publish_or_consume_the_session() -> Result<(), Error<u8>> {
+    use wireless_mt7925::{mcu::Operation, session::Reply};
+    let mut link = Mock::default();
+    let mut session = Session::new(EPOCH);
+    let mut scratch = [0; 128];
+    // Exact stock WoW control and GPIO TLVs for a PCIe magic wake.
+    let request = [
+        0, 0, 0, 0, 1, 0, 12, 0, 1, 1, 2, 0, 0, 0, 0, 0, 2, 0, 16, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0,
+    ];
+    {
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        for operation in [Operation::Set, Operation::Query] {
+            let command = Command::Unified { id: 5, operation };
+            assert_eq!(
+                transport.send(command, &request),
+                Err(Error::Session(session::Error::UnsupportedCommand))
+            );
+            for reply in [
+                Reply::Expected,
+                Reply::UnifiedResult,
+                Reply::UnifiedMcuResult,
+                Reply::UnsolicitedMcuEvent(3),
+            ] {
+                assert_eq!(
+                    transport.transact(command, reply, &request),
+                    Err(Error::Session(session::Error::UnsupportedCommand))
+                );
+            }
+            assert!(transport.is_idle());
+        }
+    }
+    assert!(link.writes.is_empty());
+    // Numeric CID 5 in the independent legacy namespace is not WoW.
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    transport.send(
+        Command::Legacy {
+            id: 5,
+            kind: LegacyKind::Basic,
+            destination: Destination::Network,
+        },
+        &[],
+    )?;
+    assert_eq!(link.writes.len(), 1);
+    Ok(())
+}

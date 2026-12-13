@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Live transport-idle predicates of the qualified `PCIe` HIF firmware.
 
-use super::{GateObservation, PcieGateLayout, classify_identity, combine};
+use super::{GateObservation, PcieGateLayout, WOW_CID, classify_identity, combine};
 use crate::{
     dma::DMA_BUSY,
+    firmware,
     pci::{RINGS, RingKind, WFDMA_BASE},
 };
 
@@ -206,7 +207,125 @@ impl Traffic {
     }
 }
 
+// CID 5 (WoW), unlike ordinary HIF CID 7, owns original RX packet
+// objects in a software list. e003f52c appends them; e003f746 detaches
+// them before publication. Empty PSE/WFDMA does not account for them.
+const WOW_REGISTERS: [u32; 14] = [
+    0x0221_bf64, // CID
+    0x0221_bf68, // handler
+    0x0224_9eb4, // mode and wake trigger, low two bytes
+    0x0224_9f28, // additional packet trigger, low halfword
+    0x0224_9f48, // armed flag, low byte
+    0x0224_9f50, // retained packet head
+    0x0224_9f54, // retained packet tail
+    0x0224_9f58, // retained packet count
+    0x0222_fea0, // metadata count, low byte
+    0x0224_5e54, // original wake timer next
+    0x0224_5e58, // previous
+    0x0224_5e5c, // marker
+    0x0224_5e68, // callback argument
+    0x0224_5e6c, // callback
+];
+
+fn wow_idle<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+    reverse: bool,
+) -> Result<GateObservation, E> {
+    let mut words = [0; WOW_REGISTERS.len()];
+    let entries = words.iter_mut().zip(WOW_REGISTERS);
+    if reverse {
+        for (word, address) in entries.rev() {
+            *word = read(address)?;
+        }
+    } else {
+        for (word, address) in entries {
+            *word = read(address)?;
+        }
+    }
+    let [
+        cid,
+        handler,
+        mode,
+        trigger,
+        armed,
+        head,
+        tail,
+        count,
+        metadata,
+        next,
+        prev,
+        marker,
+        argument,
+        callback,
+    ] = words;
+    Ok(if words.contains(&u32::MAX) {
+        GateObservation::Unavailable
+    } else if cid != u32::from(WOW_CID)
+        || handler != 0xe004_7b36
+        || argument != 0
+        || callback != 0xe003_f646
+        || armed.to_le_bytes()[0] > 1
+    {
+        GateObservation::LayoutMismatch
+    } else if mode & 0xffff != 0
+        || trigger & 0xffff != 0
+        || armed & 0xff != 0
+        || head != 0
+        || tail != 0
+        || count != 0
+        || metadata & 0xff != 0
+        || next != 0
+        || prev != 0
+        || marker != 0x0123_4567
+    {
+        GateObservation::Pending
+    } else {
+        GateObservation::Confirmed
+    })
+}
+
+fn timer_idle<E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<GateObservation, E> {
+    Ok(match firmware::observe_timer_dispatch(read)? {
+        firmware::TimerDispatch::Idle => GateObservation::Confirmed,
+        firmware::TimerDispatch::Active => GateObservation::Pending,
+        firmware::TimerDispatch::LayoutMismatch => GateObservation::LayoutMismatch,
+        firmware::TimerDispatch::Unavailable => GateObservation::Unavailable,
+    })
+}
+
 impl PcieGateLayout {
+    /// Observe that the independent WoW RX owner is unconfigured and idle.
+    ///
+    /// Ordinary HIF suspension is not WoW mode. The original wake command
+    /// can retain RX objects outside PSE/WFDMA; STOP can disarm the owner
+    /// while leaving wake triggers configured. Verify the original CID,
+    /// both trigger fields, armed byte, head/tail/count, metadata count
+    /// and exact wake timer in forward/reverse order, with recovery and
+    /// WM timer-dispatch guards. Ignore unrelated packed neighbor fields.
+    ///
+    /// The caller excludes WoW command publication for this boot epoch.
+    /// This is not an execution fence for arbitrary firmware callbacks
+    /// or a guarantee that previously published packets have reached RX.
+    ///
+    /// # Errors
+    /// A checked physical register read failed.
+    pub fn observe_non_wow_idle<E>(
+        self,
+        mut read: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<GateObservation, E> {
+        if let Some(fault) = self.traffic_identity(&mut read)? {
+            return Ok(fault);
+        }
+        let timer_before = timer_idle(&mut read)?;
+        let before = wow_idle(&mut read, false)?;
+        let after = wow_idle(&mut read, true)?;
+        let timer_after = timer_idle(&mut read)?;
+        if let Some(fault) = self.traffic_identity(&mut read)? {
+            return Ok(fault);
+        }
+        Ok(combine([timer_before, before, after, timer_after]))
+    }
+
     /// Observe the transport idle condition used by the qualified firmware's
     /// `PCIe` HIF handler. Its TX predicate checks four busy bits; its RX
     /// predicate checks both wrap/extended CSR busy bits, enabled pending

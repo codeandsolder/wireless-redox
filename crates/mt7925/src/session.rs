@@ -128,6 +128,8 @@ pub enum Error {
     ScatterReply,
     /// The command and its completion policy or extent do not match.
     ReplyPolicy,
+    /// No native runtime owner exists for this command namespace.
+    UnsupportedCommand,
     /// MCU header or response validation failed.
     Wire(mcu::Error),
 }
@@ -241,6 +243,12 @@ impl Session {
             State::Idle => {}
             State::Faulted => return Err(Error::RecoveryRequired),
             _ => return Err(Error::Busy),
+        }
+        // A non-WoW native epoch must never arm the independent retained
+        // RX owner through a generic MCU request. CID 5 needs a real
+        // wake owner, including its original queued-packet retirement.
+        if hif::is_wow_command(command) {
+            return Err(Error::UnsupportedCommand);
         }
         if command == Command::FirmwareScatter && reply != Reply::None {
             return Err(Error::ScatterReply);

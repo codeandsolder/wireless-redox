@@ -16,6 +16,7 @@ mod traffic;
 /// Unsolicited host-interface result event.
 pub const EVENT: u8 = 3;
 const CID: u8 = 7;
+const WOW_CID: u8 = 5;
 pub(crate) const REQUEST_LEN: usize = 16;
 
 /// Unified host-interface control command.
@@ -26,6 +27,12 @@ pub const COMMAND: Command = Command::Unified {
 
 pub(crate) const fn is_command(command: Command) -> bool {
     matches!(command, Command::Unified { id: CID, .. })
+}
+
+// Unified SUSPEND (CID 5) owns separate wake configuration, packet
+// retention and callback state. Non-WoW HIF control is CID 7 only.
+pub(crate) const fn is_wow_command(command: Command) -> bool {
+    matches!(command, Command::Unified { id: WOW_CID, .. })
 }
 
 /// Physical host-interface selector.
