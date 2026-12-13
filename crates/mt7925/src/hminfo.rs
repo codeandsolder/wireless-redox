@@ -44,8 +44,8 @@ pub enum Error {
     Envelope,
     /// Response sequence is not the original request's sequence.
     Sequence,
-    /// The nonempty station response's raw RF value does not map to the
-    /// requested firmware band discriminator.
+    /// The station response identifies a different firmware band or lacks
+    /// the original tokenized request in an empty station response.
     Band,
     /// The throughput formatter's arithmetic or raw ratio byte is inconsistent.
     Derived,
@@ -252,14 +252,29 @@ impl Probe {
     ///
     /// # Errors
     /// Wrong captured envelope or sequence, incomplete diagnostic snapshot,
-    /// station RF value inconsistent with the requested discriminator,
+    /// station RF value or preserved empty request inconsistent with the
+    /// requested discriminator,
     /// inconsistent throughput calculation, or unexpected transport-control response.
     pub fn decode_response(self, packet: &[u8], sequence: Sequence) -> Result<Record<'_>, Error> {
         let record = captured_response(packet, sequence)?;
         if let Self::Station(requested) = self {
-            if let Some(label) = record.station_label()?
-                && ProbeBand::from_rf_band(label.rf_band) != Some(requested)
-            {
+            let matches = match record.station_label()? {
+                Some(label) => ProbeBand::from_rf_band(label.rf_band) == Some(requested),
+                None => {
+                    // The exact firmware tokenizes the request in place.
+                    // If no matching station exists, the formatter writes
+                    // length zero but leaves the tokenized input unchanged
+                    // in the fixed config body. Do not treat its bytes as
+                    // declared output or infer station presence from them.
+                    let text = self.command_text();
+                    record.body[8..].get(..text.len()).is_some_and(|tail| {
+                        tail.iter().zip(text).all(|(&actual, &expected)| {
+                            actual == if expected == b' ' { 0 } else { expected }
+                        })
+                    })
+                }
+            };
+            if !matches {
                 return Err(Error::Band);
             }
         } else if let Some(selector) = self.selector() {
