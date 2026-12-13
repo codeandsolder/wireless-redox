@@ -570,7 +570,7 @@ impl Receipt {
     ///
     /// The caller resolves the actual radio and logical interface
     /// incarnations for this receipt; a firmware BSS index is not either
-    /// identity. Emit only newly admitted receipts (from Ingest::observed).
+    /// identity. Emit only newly admitted receipts (from `Ingest::observed`).
     /// Unknown flags remain raw, and no new clock read is required.
     ///
     /// # Errors
@@ -596,9 +596,9 @@ impl Receipt {
             scope,
             event: telemetry::Event::State {
                 activity: telemetry::Activity::Residency,
-                id: self.report.bss as u64,
+                id: u64::from(self.report.bss),
                 state,
-                detail: self.report.quota as u32,
+                detail: u32::from(self.report.quota),
             },
         }))
     }
