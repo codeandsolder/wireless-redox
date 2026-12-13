@@ -201,3 +201,52 @@ fn partial_restore_retries_only_original_owned_bits() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn same_boot_recovery_preserves_conversion_undo_and_releases_only_original_halt()
+-> Result<(), String> {
+    let mut io = Registers::new(0x15e, 0x13);
+    let mut control = check(Control::claim(&mut io))?;
+    check(control.enable(&mut io))?;
+    for _ in 0..2 {
+        check(control.request_halt(&mut io))?;
+        assert_eq!(control.recover_conversion(&mut io), Err(Error::State));
+        io.tcl |= DONE;
+        // Firmware reconstructed the ordinary conversion word.
+        io.conversion = 0x415e;
+        check(control.recover_conversion(&mut io))?;
+        assert_eq!(io.conversion, 0x41de);
+        check(control.resume(&mut io))?;
+        assert_eq!(io.tcl, DONE | 0x13);
+        assert_eq!(io.conversion, 0x41de);
+        assert_eq!(control.resume(&mut io), Err(Error::State));
+        io.tcl &= !DONE;
+    }
+    check(control.restore(&mut io))?;
+    assert_eq!(io.conversion, 0x415e);
+    assert_eq!(io.tcl, 0x13);
+    Ok(())
+}
+
+#[test]
+fn retained_restart_rejects_lost_halt_or_conversion() -> Result<(), String> {
+    for mode in 0..3 {
+        let mut io = Registers::new(0x15e, 0x13);
+        let mut control = check(Control::claim(&mut io))?;
+        check(control.enable(&mut io))?;
+        check(control.request_halt(&mut io))?;
+        io.tcl |= DONE;
+        check(control.recover_conversion(&mut io))?;
+        match mode {
+            0 => io.tcl &= !REQUEST,
+            1 => io.tcl &= !DONE,
+            _ => io.conversion &= !SW6,
+        }
+        let count = io.writes.len();
+        assert_eq!(control.resume(&mut io), Err(Error::State));
+        assert_eq!(io.writes.len(), count);
+        check(control.restore(&mut io))?;
+        assert_eq!(io.conversion, 0x15e);
+    }
+    Ok(())
+}

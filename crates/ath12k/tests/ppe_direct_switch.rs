@@ -2208,6 +2208,52 @@ mod local_registers {
     }
 
     #[test]
+    fn retained_vp_reconstruction_keeps_original_journal_and_clears_old_ast() -> Result<(), String>
+    {
+        let (mut owner, _) = fixture(NonZeroU64::MIN)?;
+        check(activate(&mut owner))?;
+        let port = check(owner.attach(&mut (), VIF, PROFILE))?;
+        let word = check(PROFILE.word(port.vif(), port.ppe_vp(), port.search()))?;
+        for failure in [
+            None,
+            Some(Failure::Before),
+            Some(Failure::After),
+            Some(Failure::Lost),
+        ] {
+            let mut io = IoFixture::seed();
+            let original = io.registers.clone();
+            let mut slots = slots();
+            check(local::install(&mut slots, &mut io, port, word))?;
+            check(local::set_ast(
+                &mut slots,
+                &mut io,
+                port,
+                Some(check(local::AstOverride::new(0x4567, 12))?),
+            ))?;
+            // Actual UMAC reset destroyed these fields; the original journal
+            // and independently owned surrounding register bits survive.
+            io.registers.insert(VP, 0x8000_0000);
+            io.registers.insert(AST, 0xa000_ffff);
+            if let Some(failure) = failure {
+                io.fail(1, failure);
+                assert!(local::recover_all(&mut slots, &mut io).is_err());
+                assert_eq!(
+                    local::recover_all(&mut slots, &mut io),
+                    Err(local::Error::State)
+                );
+            } else {
+                check(local::recover_all(&mut slots, &mut io))?;
+                assert_eq!(io.registers[&VP], 0x8000_0000 | word);
+                assert_eq!(io.registers[&AST], 0xa000_0000);
+                assert!(!local::empty(&slots));
+            }
+            check(local::restore_all(&mut slots, &mut io))?;
+            assert_eq!(io.registers, original);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn partial_register_programming_retains_exact_restore_obligation() -> Result<(), String> {
         let (mut owner, _) = fixture(NonZeroU64::MIN)?;
         check(activate(&mut owner))?;
@@ -2478,7 +2524,7 @@ fn retained_ppe_recovery_joins_owners_and_waits_for_both_final_acks() -> Result<
         }
         Ok(true)
     })?;
-    let events = &trace.borrow().events;
+    let events = trace.borrow().events.clone();
     assert_eq!(
         events
             .iter()
@@ -2497,6 +2543,10 @@ fn retained_ppe_recovery_joins_owners_and_waits_for_both_final_acks() -> Result<
         e,
         Step::Register | Step::Start(..) | Step::Allocate(_) | Step::ReleaseAll
     )));
+    check(owner.stop(&mut ()))?;
+    assert!(check(owner.poll_fence(&mut ()))?);
+    check(owner.drain_tx(DrainMode::Restart, drop))?;
+    drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
     Ok(())
 }
 
