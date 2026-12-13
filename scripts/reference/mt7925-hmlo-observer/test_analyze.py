@@ -110,5 +110,49 @@ class Provenance(unittest.TestCase):
             paired(f"SAMPLE 100 200 changed\n{first}\nSECOND\n{reverse}\n{reverse.splitlines()[0]}\n")
 
 
+class OriginalPhysicalProvenance(unittest.TestCase):
+    def observation(self, name):
+        from pathlib import Path
+        return paired(Path(__file__).with_name("fixtures").joinpath(name + ".txt").read_text())
+
+    def test_single_link_traffic_remains_excluded_from_hmlo_collection(self):
+        for view in self.observation("single-traffic")["views"]:
+            self.assertEqual(view["collection_generation"], 0)
+            candidate, = view["bands"][0]["visible_candidates"]
+            self.assertEqual((candidate["slot"], candidate["wlan"], candidate["bss"]), (1, 1, 0))
+            self.assertEqual(candidate["group_gate"], 0xff)
+            self.assertFalse(candidate["collector_eligible"])
+            self.assertTrue(all(not any(b["counter_baseline_words"]) for b in view["bands"]))
+
+    def test_mlo_rate_inputs_can_change_inside_a_pair(self):
+        pair = self.observation("mlo-changing-rate-input")
+        self.assertTrue(pair["inventory_words_equal"])
+        self.assertFalse(pair["rate_input_words_equal"])
+        self.assertTrue(pair["metric_words_equal"])
+        self.assertFalse(pair["ownership_qualified"])
+
+    def test_active_mlo_measurements_survive_disconnect_without_an_owner(self):
+        for view in self.observation("mlo-settled")["views"]:
+            self.assertGreater(view["collection_generation"], 0)
+            self.assertEqual(view["post_collection_rate_scan_gate"], 1)
+            for i, identity in [(0, (2, 2, 1)), (2, (1, 1, 0))]:
+                candidate, = view["bands"][i]["visible_candidates"]
+                self.assertEqual((candidate["slot"], candidate["wlan"], candidate["bss"]), identity)
+                self.assertEqual(candidate["group_gate"], 0)
+                self.assertTrue(any(view["bands"][i]["counter_baseline_words"]))
+            self.assertLess(view["bands"][0]["generation_stamp"], view["collection_generation"])
+            self.assertEqual(view["bands"][2]["generation_stamp"], view["collection_generation"])
+        for view in self.observation("mlo-disconnected")["views"]:
+            self.assertEqual(view["timer_enabled"], 0)
+            self.assertGreater(view["collection_generation"], 0)
+            self.assertTrue(all(not b["visible_candidates"] for b in view["bands"]))
+            for i in (0, 2):
+                band = view["bands"][i]
+                self.assertGreater(band["rx_rate_word"], 0)
+                self.assertTrue(any(band["counter_baseline_words"]))
+                self.assertIsNone(band["predicted_formatter_first"])
+            self.assertFalse(view["ownership_qualified"])
+
+
 if __name__ == "__main__":
     unittest.main()
