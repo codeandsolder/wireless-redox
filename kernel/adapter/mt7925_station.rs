@@ -304,24 +304,25 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
     pub(super) fn begin_station_probe(
         &self,
         mailbox: &Mailbox,
-        binding: cnm_residency::Binding,
+        admission: wireless_mt7925::rx_admission::Link,
     ) -> core::result::Result<cnm_residency::StationRequest, super::mt7925_setup::DiagnosticFailure> {
         use super::mt7925_setup::DiagnosticFailure;
         let registry = self.registry.lock();
         let boundary = mailbox.boundary().map_err(DiagnosticFailure::Kernel)?;
         self.cnm.lock()
-            .begin_station_probe(&registry, binding, boundary)
+            .begin_station_probe(&registry, admission, boundary)
             .map_err(DiagnosticFailure::Association)
     }
 
     /// Join the actual solicited exchange to its still-current association.
     pub(super) fn finish_station_probe<'a>(
         &self,
+        admission: Option<wireless_mt7925::rx_admission::Link>,
         reply: cnm_residency::StationReply<'a>,
     ) -> core::result::Result<cnm_residency::StationDiagnostic<'a>, super::mt7925_setup::DiagnosticFailure> {
         let registry = self.registry.lock();
         self.cnm.lock()
-            .finish_station_probe(&registry, reply)
+            .finish_station_probe(&registry, admission, reply)
             .map_err(super::mt7925_setup::DiagnosticFailure::Association)
     }
 

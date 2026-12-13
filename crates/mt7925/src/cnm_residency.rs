@@ -309,7 +309,15 @@ impl Binding {
 
     #[inline(never)]
     fn resolve(registry: &Registry, peer: Station, link: Link) -> Result<Self, Error> {
-        let client = Client::resolve(registry, peer)?;
+        Self::from_client(registry, peer, link, Client::resolve(registry, peer)?)
+    }
+
+    fn from_client(
+        registry: &Registry,
+        peer: Station,
+        link: Link,
+        client: Client,
+    ) -> Result<Self, Error> {
         if client.lifetime != link.incarnation {
             return Err(Error::Link);
         }
@@ -357,13 +365,40 @@ impl Binding {
     fn current(self, registry: &Registry) -> bool {
         Self::resolve(registry, self.peer(), self.link) == Ok(self)
     }
+
+    // Derive the logical link from the acknowledged registry and the
+    // actual native receive admission, not from an already-bound CNM slot.
+    fn from_rx(registry: &Registry, rx: crate::rx_admission::Link) -> Result<Self, Error> {
+        let client = Client::resolve(registry, rx.station)?;
+        if client.group != rx.peer || client.number != rx.id || client.lifetime != rx.lifetime {
+            return Err(Error::Link);
+        }
+        let id = match client.membership {
+            Some(BssMembership {
+                mode: BssMode::Multi { .. },
+                ..
+            }) => Some(rx.id),
+            _ => None,
+        };
+        Self::from_client(
+            registry,
+            rx.station,
+            Link {
+                id,
+                incarnation: rx.lifetime,
+            },
+            client,
+        )
+    }
 }
 
 /// Original association context for a single explicitly requested station
-/// diagnostic. It is not a station or metric producer receipt.
+/// diagnostic. It does not create an unsolicited-event binding or a
+/// station/metric producer receipt.
 #[derive(Debug)]
 pub struct StationRequest {
-    binding: Binding,
+    context: Binding,
+    admission: crate::rx_admission::Link,
     probe: Probe,
     before: Boundary,
 }
@@ -417,16 +452,23 @@ pub enum StationSelection {
 /// actual stock MLO acquisitions persist after association loss.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StationDiagnostic<'a> {
-    binding: Binding,
+    interface: Station,
+    admission: crate::rx_admission::Link,
     exchange: Exchange<'a>,
     selection: StationSelection,
 }
 
 impl<'a> StationDiagnostic<'a> {
-    /// Original association identity at the request/response boundary.
+    /// Original admitted native link at both request and response.
     #[must_use = "retain the original association lifetime"]
-    pub const fn binding(self) -> Binding {
-        self.binding
+    pub const fn admission(self) -> crate::rx_admission::Link {
+        self.admission
+    }
+
+    /// Original acknowledged BSS station; this is not a CNM binding.
+    #[must_use]
+    pub const fn interface(self) -> Station {
+        self.interface
     }
 
     /// The exact response, including original request and ingress identity.
@@ -720,53 +762,79 @@ impl Owner {
             .filter(|slot| slot.active && slot.binding == binding)
     }
 
-    /// Begin an explicit station diagnostic on an already fenced active
-    /// binding. Use the same mailbox and station-operation serialization as
-    /// ordinary commands; do not keep the registry lock across the wait.
-    /// The caller executes this exact probe once before completion, within
-    /// the original exclusive device operation and serialized command path.
+    // A prior explicit permanent close excludes that exact logical link
+    // even while its firmware/registry teardown is still pending. No slot
+    // is required for a native association's solicited diagnostic.
+    fn diagnostic_context(
+        &self,
+        registry: &Registry,
+        admission: crate::rx_admission::Link,
+    ) -> Result<Binding, Error> {
+        if registry.epoch() != self.epoch || admission.station.epoch != self.epoch {
+            return Err(Error::Target);
+        }
+        let context = Binding::from_rx(registry, admission)?;
+        if self
+            .slots
+            .iter()
+            .flatten()
+            .any(|slot| !slot.active && slot.binding.link.incarnation == context.link.incarnation)
+        {
+            return Err(Error::Target);
+        }
+        Ok(context)
+    }
+
+    /// Begin a solicited diagnostic on the original admitted native link.
+    /// The caller obtains admission from the live association owner, holds
+    /// the station/Port operation across the command, and drops its registry
+    /// and association locks before waiting. A CNM event fence is not needed
+    /// and this operation never creates an unsolicited-event binding.
     ///
     /// # Errors
-    /// Stale binding, wrong mailbox, old boundary or missing operating channel.
+    /// Stale association, wrong mailbox, old boundary or missing operating channel.
     pub fn begin_station_probe(
         &self,
         registry: &Registry,
-        binding: Binding,
+        admission: crate::rx_admission::Link,
         before: Boundary,
     ) -> Result<StationRequest, Error> {
-        let slot = self.active_slot(registry, binding).ok_or(Error::Target)?;
+        let context = self.diagnostic_context(registry, admission)?;
         if before.epoch() != self.epoch {
             return Err(Error::Target);
         }
         if before.clock() != self.clock {
             return Err(Error::Clock);
         }
-        if before.serial() < slot.boundary_serial
-            || self
-                .last_ingress
-                .is_some_and(|last| before.serial() < last.received.serial().get())
-            || slot
-                .latest
-                .is_some_and(|last| before.serial() < last.received.serial().get())
+        if self
+            .last_ingress
+            .is_some_and(|last| before.serial() < last.received.serial().get())
+            || self.slots[usize::from(context.bss)].is_some_and(|slot| {
+                before.serial() < slot.boundary_serial
+                    || slot
+                        .latest
+                        .is_some_and(|last| before.serial() < last.received.serial().get())
+            })
         {
             return Err(Error::Order);
         }
         let channel = registry
-            .tx_bss_ref(binding.station())
+            .tx_bss_ref(context.station())
             .map_err(|_| Error::Target)?
             .and_then(|bss| bss.channel)
             .ok_or(Error::Channel)?;
         let band = ProbeBand::from_channel_band(channel.control.band).ok_or(Error::Channel)?;
         Ok(StationRequest {
-            binding,
+            context,
+            admission,
             probe: Probe::Station(band),
             before,
         })
     }
 
-    /// Complete the exact request with its original checked exchange. This
-    /// is a historical label comparison, never a current metric receipt.
-    /// The caller retains command/operation serialization across both calls.
+    /// Complete the exact request with its original checked exchange and
+    /// the newly observed live admission. This is a historical label
+    /// comparison, never a current measurement or CNM-event receipt.
     ///
     /// # Errors
     /// Association retired or changed, malformed response or receipt
@@ -774,13 +842,16 @@ impl Owner {
     pub fn finish_station_probe<'a>(
         &self,
         registry: &Registry,
+        admission: Option<crate::rx_admission::Link>,
         reply: StationReply<'a>,
     ) -> Result<StationDiagnostic<'a>, Error> {
         let StationReply { request, exchange } = reply;
-        self.active_slot(registry, request.binding)
-            .ok_or(Error::Target)?;
-        let matched = exchange.matched();
-        let origin = matched.origin();
+        if admission != Some(request.admission)
+            || self.diagnostic_context(registry, request.admission)? != request.context
+        {
+            return Err(Error::Target);
+        }
+        let origin = exchange.matched().origin();
         if origin.epoch() != self.epoch {
             return Err(Error::Target);
         }
@@ -796,13 +867,14 @@ impl Owner {
             .map_err(Error::Diagnostic)?;
         let selection = match label {
             None => StationSelection::Empty,
-            Some(label) if label.wlan == i32::from(request.binding.peer().wlan) => {
+            Some(label) if label.wlan == i32::from(request.admission.station.wlan) => {
                 StationSelection::ExpectedLabel(label)
             }
             Some(label) => StationSelection::OtherLabel(label),
         };
         Ok(StationDiagnostic {
-            binding: request.binding,
+            interface: request.context.station(),
+            admission: request.admission,
             exchange,
             selection,
         })

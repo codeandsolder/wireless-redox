@@ -454,7 +454,7 @@ mod lifecycle_check {
     #[used]
     static QUALIFY_STATION_HMINFO: for<'a> unsafe fn(
         &mut Live<'_>,
-        wireless_mt7925::cnm_residency::Binding,
+        wireless_mt7925::status::Station,
         &'a mut wireless_mt7925::hminfo::Capture<'_>,
     ) -> core::result::Result<
         wireless_mt7925::cnm_residency::StationDiagnostic<'a>,
@@ -463,12 +463,12 @@ mod lifecycle_check {
 
     unsafe fn qualify_station_hminfo<'a>(
         live: &mut Live<'_>,
-        binding: wireless_mt7925::cnm_residency::Binding,
+        peer: wireless_mt7925::status::Station,
         output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
     ) -> core::result::Result<wireless_mt7925::cnm_residency::StationDiagnostic<'a>, mt7925_setup::DiagnosticFailure> {
         // SAFETY: instantiate the exact path in the nonexecuting
         // diagnostic object; no device access is performed.
-        unsafe { live.qualify_station_hminfo(binding, output) }
+        unsafe { live.qualify_station_hminfo(peer, output) }
     }
 
     fn apply_regulatory(

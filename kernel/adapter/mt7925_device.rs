@@ -479,26 +479,45 @@ where
 
     /// Explicit association-context laboratory exchange. Select the probe
     /// from the acknowledged operating band and compare the raw station
-    /// label to the exact original peer. Metrics remain unqualified.
+    /// label to the actual live native peer/link. No CNM event binding or
+    /// metric ownership is granted.
     ///
     /// # Safety
-    /// The same original Port operation and physical producer exclusion
-    /// required by qualify_hminfo; the binding must have been fenced.
+    /// The same original Port operation and solicited response producer
+    /// exclusion required by qualify_hminfo.
     #[inline(never)]
     pub(crate) unsafe fn qualify_station_hminfo<'a>(
         &mut self,
-        binding: wireless_mt7925::cnm_residency::Binding,
+        peer: Station,
         output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
-    ) -> core::result::Result<wireless_mt7925::cnm_residency::StationDiagnostic<'a>, mt7925_setup::DiagnosticFailure> {
+    ) -> core::result::Result<
+        wireless_mt7925::cnm_residency::StationDiagnostic<'a>,
+        mt7925_setup::DiagnosticFailure,
+    > {
         output.clear();
         let result = self.stations.serialize_tx(|| {
-            let request = self.stations.begin_station_probe(&self.context.mailbox, binding)?;
+            let admission = self.diagnostic_link(peer).ok_or(
+                mt7925_setup::DiagnosticFailure::Association(
+                    wireless_mt7925::cnm_residency::Error::Target,
+                ),
+            )?;
+            let request = self.stations.begin_station_probe(&self.context.mailbox, admission)?;
             // SAFETY: the original Port owner supplies the same physical
-            // laboratory and producer-exclusion contract as qualify_hminfo.
+            // laboratory and response-producer exclusion contract as qualify_hminfo.
             let reply = unsafe { self.context.qualify_station_hminfo(self.engine, request, output) }?;
-            self.stations.finish_station_probe(reply)
+            self.stations.finish_station_probe(self.diagnostic_link(peer), reply)
         });
         self.finish_diagnostic(result)
+    }
+
+    // Reuse the original association admission lookup. No association
+    // mutex or registry lock is retained across the MCU wait.
+    fn diagnostic_link(&self, peer: Station) -> Option<wireless_mt7925::rx_admission::Link> {
+        use wireless_mt7925::tx_admission::OwnerContext;
+        self.association.with_tx(|lookup| match lookup(peer) {
+            Some(OwnerContext::Peer(context)) => Some(context.link),
+            _ => None,
+        })
     }
 
     fn finish_diagnostic<R>(

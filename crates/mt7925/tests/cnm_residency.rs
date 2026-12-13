@@ -1207,11 +1207,41 @@ fn station_response(original: &[u8], wlan: Option<u16>) -> Result<Vec<u8>, Strin
     Ok(packet)
 }
 
+// A modeled admission supplied by the independent native association
+// owner. Registry identity is real; the receive revision is a test input.
+fn native_admission(
+    registry: &Registry,
+    station: Station,
+) -> Result<wireless_mt7925::rx_admission::Link, String> {
+    use wireless_mt7925::{rx_admission, rx_normalize::Context, station::Kind};
+    let Kind::Peer {
+        peer,
+        link,
+        lifetime,
+        ..
+    } = check(registry.record(station))?.kind
+    else {
+        return Err("not an association peer".into());
+    };
+    Ok(rx_admission::Link {
+        station,
+        peer,
+        id: link,
+        lifetime,
+        revision: number(1)?,
+        addresses: Context {
+            local: [2, 1, 2, 3, 4, 5],
+            peer: [2, 3, 4, 5, 6, 7],
+            bssid: [2, 3, 4, 5, 6, 7],
+        },
+    })
+}
+
 fn station_exchange<'a>(
     request: cnm_residency::StationRequest,
     boundary: wireless_mt7925::mcu_rx::Boundary,
     origin: Origin,
-    packet: Vec<u8>,
+    (sequence, packet): (u8, Vec<u8>),
     capture: &'a mut wireless_mt7925::hminfo::Capture<'_>,
 ) -> Result<cnm_residency::StationReply<'a>, String> {
     use wireless_mt7925::transport::SessionTransport;
@@ -1227,6 +1257,16 @@ fn station_exchange<'a>(
         delay: 1,
     });
     let mut session = Session::new(origin.epoch());
+    for _ in 1..sequence {
+        let mut header = [0; 128];
+        let ticket = check(session.prepare(
+            wireless_mt7925::hminfo::PROBE_COMMAND,
+            wireless_mt7925::session::Reply::Expected,
+            wireless_mt7925::hminfo::REQUEST_LEN,
+            &mut header,
+        ))?;
+        check(session.cancel_unpublished(ticket))?;
+    }
     let mut scratch = [0; 512];
     let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
     let probe = request.probe();
@@ -1254,17 +1294,9 @@ fn station_diagnostic_compares_only_the_label_on_its_original_association() -> R
         None,
         Some(test_channel(Band::Ghz6)),
     )?;
-    let mut owner = Owner::new(EPOCH, CLOCK);
+    let owner = Owner::new(EPOCH, CLOCK);
     let mut ingress = Sequencer::new(EPOCH, CLOCK);
-    let binding = check(owner.bind_after_fence(
-        &registry,
-        peer,
-        Link {
-            id: None,
-            incarnation: number(1)?,
-        },
-        ingress.boundary(),
-    ))?;
+    let admission = native_admission(&registry, peer)?;
     let associated =
         include_bytes!("fixtures/hminfo-stock-associated-20261210/mlo-before/station-2.bin");
     let empty = include_bytes!("fixtures/hminfo-stock-idle-20261210/station-2.bin");
@@ -1275,15 +1307,16 @@ fn station_diagnostic_compares_only_the_label_on_its_original_association() -> R
         (empty.as_slice(), None),
     ] {
         let before = ingress.boundary();
-        let request = check(owner.begin_station_probe(&registry, binding, before))?;
+        let request = check(owner.begin_station_probe(&registry, admission, before))?;
         assert_eq!(request.probe(), Probe::Station(ProbeBand::Two));
         let origin = check(ingress.stamp(RingKind::RxMcu, 1))?;
         let packet = station_response(original, wlan)?;
         let mut bytes = [0; 512];
         let mut capture = Capture::new(&mut bytes);
-        let reply = station_exchange(request, before, origin, packet.clone(), &mut capture)?;
-        let observation = check(owner.finish_station_probe(&registry, reply))?;
-        assert_eq!(observation.binding(), binding);
+        let reply = station_exchange(request, before, origin, (1, packet.clone()), &mut capture)?;
+        let observation = check(owner.finish_station_probe(&registry, Some(admission), reply))?;
+        assert_eq!(observation.admission(), admission);
+        assert_eq!(observation.interface(), bss);
         assert_eq!(observation.exchange().matched().origin(), origin);
         assert_eq!(observation.exchange().packet().as_slice(), packet);
         match (wlan, observation.selection()) {
@@ -1318,7 +1351,7 @@ fn station_diagnostic_requires_acknowledged_channel_and_current_mailbox() -> Res
         let mut ingress = Sequencer::new(EPOCH, CLOCK);
         let older = ingress.boundary();
         check(ingress.stamp(RingKind::RxMcu, 1))?;
-        let binding = check(owner.bind_after_fence(
+        let _binding = check(owner.bind_after_fence(
             &registry,
             peer,
             Link {
@@ -1327,13 +1360,30 @@ fn station_diagnostic_requires_acknowledged_channel_and_current_mailbox() -> Res
             },
             ingress.boundary(),
         ))?;
-        let result = owner.begin_station_probe(&registry, binding, ingress.boundary());
+        let admission = native_admission(&registry, peer)?;
+        for wrong in [
+            wireless_mt7925::rx_admission::Link {
+                peer: number(99)?,
+                ..admission
+            },
+            wireless_mt7925::rx_admission::Link { id: 1, ..admission },
+            wireless_mt7925::rx_admission::Link {
+                lifetime: number(99)?,
+                ..admission
+            },
+        ] {
+            assert!(matches!(
+                owner.begin_station_probe(&registry, wrong, ingress.boundary()),
+                Err(Error::Link)
+            ));
+        }
+        let result = owner.begin_station_probe(&registry, admission, ingress.boundary());
         match expected {
             Some(band) => assert_eq!(check(result)?.probe(), Probe::Station(band)),
             None => assert!(matches!(result, Err(Error::Channel))),
         }
         assert!(matches!(
-            owner.begin_station_probe(&registry, binding, older),
+            owner.begin_station_probe(&registry, admission, older),
             Err(Error::Order)
         ));
         let wrong_clock = Sequencer::new(
@@ -1344,7 +1394,7 @@ fn station_diagnostic_requires_acknowledged_channel_and_current_mailbox() -> Res
             },
         );
         assert!(matches!(
-            owner.begin_station_probe(&registry, binding, wrong_clock.boundary()),
+            owner.begin_station_probe(&registry, admission, wrong_clock.boundary()),
             Err(Error::Clock)
         ));
         let wrong_epoch = Sequencer::new(
@@ -1355,7 +1405,7 @@ fn station_diagnostic_requires_acknowledged_channel_and_current_mailbox() -> Res
             CLOCK,
         );
         assert!(matches!(
-            owner.begin_station_probe(&registry, binding, wrong_epoch.boundary()),
+            owner.begin_station_probe(&registry, admission, wrong_epoch.boundary()),
             Err(Error::Target)
         ));
     }
@@ -1389,15 +1439,16 @@ fn station_diagnostic_cannot_survive_logical_close_or_primary_revision() -> Resu
         let mut owner = Owner::new(EPOCH, CLOCK);
         let mut ingress = Sequencer::new(EPOCH, CLOCK);
         let binding = bind(&mut owner, &registry, second, 11, 101, &ingress)?;
+        let admission = native_admission(&registry, second)?;
         let before = ingress.boundary();
-        let request = check(owner.begin_station_probe(&registry, binding, before))?;
+        let request = check(owner.begin_station_probe(&registry, admission, before))?;
         let origin = check(ingress.stamp(RingKind::RxMcu, 1))?;
         let original =
             include_bytes!("fixtures/hminfo-stock-associated-20261210/mlo-before/station-2.bin");
         let packet = station_response(original, Some(second.wlan))?;
         let mut bytes = [0; 512];
         let mut capture = Capture::new(&mut bytes);
-        let reply = station_exchange(request, before, origin, packet, &mut capture)?;
+        let reply = station_exchange(request, before, origin, (1, packet), &mut capture)?;
         if close_logical_link {
             check(owner.close(binding))?;
         } else {
@@ -1408,13 +1459,17 @@ fn station_diagnostic_cannot_survive_logical_close_or_primary_revision() -> Resu
             assert_ne!(replacement, binding);
         }
         assert_eq!(
-            owner.finish_station_probe(&registry, reply),
+            owner.finish_station_probe(&registry, Some(admission), reply),
             Err(Error::Target)
         );
-        assert!(matches!(
-            owner.begin_station_probe(&registry, binding, ingress.boundary()),
-            Err(Error::Target)
-        ));
+        // Old replies cannot survive either close. A new diagnostic may
+        // snapshot the newly acknowledged primary without making a CNM bind.
+        let retry = owner.begin_station_probe(&registry, admission, ingress.boundary());
+        if close_logical_link {
+            assert!(matches!(retry, Err(Error::Target)));
+        } else {
+            check(retry)?;
+        }
         assert!(capture.qualified().is_ok(), "retain original raw exchange");
     }
     Ok(())
@@ -1434,20 +1489,12 @@ fn preflight_rejects_receipt_admitted_before_the_original_request() -> Result<()
         None,
         Some(test_channel(Band::Ghz6)),
     )?;
-    let mut owner = Owner::new(EPOCH, CLOCK);
+    let owner = Owner::new(EPOCH, CLOCK);
     let mut ingress = Sequencer::new(EPOCH, CLOCK);
     let original = ingress.boundary();
-    let binding = check(owner.bind_after_fence(
-        &registry,
-        peer,
-        Link {
-            id: None,
-            incarnation: number(1)?,
-        },
-        original,
-    ))?;
+    let admission = native_admission(&registry, peer)?;
     let origin = check(ingress.stamp(RingKind::RxMcu, 1))?;
-    let request = check(owner.begin_station_probe(&registry, binding, ingress.boundary()))?;
+    let request = check(owner.begin_station_probe(&registry, admission, ingress.boundary()))?;
     // Deliberately inconsistent scripted publication boundary; the
     // preflight admission still rejects the old receipt even if the
     // command session's own boundary was incorrectly supplied.
@@ -1457,10 +1504,97 @@ fn preflight_rejects_receipt_admitted_before_the_original_request() -> Result<()
     )?;
     let mut bytes = [0; 512];
     let mut capture = Capture::new(&mut bytes);
-    let reply = station_exchange(request, original, origin, packet, &mut capture)?;
+    let reply = station_exchange(request, original, origin, (1, packet), &mut capture)?;
     assert_eq!(
-        owner.finish_station_probe(&registry, reply),
+        owner.finish_station_probe(&registry, Some(admission), reply),
         Err(Error::Order)
+    );
+    Ok(())
+}
+
+#[test]
+fn original_stale_metrics_can_be_queried_without_binding_unsolicited_events() -> Result<(), String>
+{
+    use wireless_ieee80211::channel::Band;
+    use wireless_mt7925::{
+        cnm_residency::StationSelection,
+        hminfo::{Capture, Line, Probe, ProbeBand, Selector, Snapshot},
+    };
+    let mut registry = Registry::new(EPOCH);
+    let bss = interface(&mut registry)?;
+    let peer = associate_on(
+        &mut registry,
+        bss,
+        None,
+        1,
+        None,
+        Some(test_channel(Band::Ghz2)),
+    )?;
+    assert_eq!(peer.wlan, 1);
+    let admission = native_admission(&registry, peer)?;
+    let mut owner = Owner::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
+    let origin = check(ingress.stamp(RingKind::RxMcu, 1))?;
+    assert_eq!(
+        check(ingest(&mut owner, &registry, event(&ABSENT), origin))?,
+        Ingest::Unbound
+    );
+    let raw =
+        include_bytes!("fixtures/hminfo-stock-reassociated-20261213/associated/station-0.bin");
+    let sequence = check(
+        include_str!("fixtures/hminfo-stock-reassociated-20261213/associated/station-0.seq")
+            .trim()
+            .parse::<u8>(),
+    )?;
+    for current in [
+        Some(admission),
+        None,
+        Some(wireless_mt7925::rx_admission::Link {
+            revision: number(2)?,
+            ..admission
+        }),
+    ] {
+        let before = ingress.boundary();
+        let request = check(owner.begin_station_probe(&registry, admission, before))?;
+        assert_eq!(request.probe(), Probe::Station(ProbeBand::Zero));
+        let origin = check(ingress.stamp(RingKind::RxMcu, 2))?;
+        let mut output = [0; 512];
+        let mut capture = Capture::new(&mut output);
+        let reply = station_exchange(
+            request,
+            before,
+            origin,
+            (sequence, raw[4..].to_vec()),
+            &mut capture,
+        )?;
+        let result = owner.finish_station_probe(&registry, current, reply);
+        if current == Some(admission) {
+            let diagnostic = check(result)?;
+            assert_eq!(diagnostic.admission(), admission);
+            assert_eq!(diagnostic.exchange().packet().as_slice(), &raw[4..]);
+            assert!(
+                matches!(diagnostic.selection(), StationSelection::ExpectedLabel(label) if label.wlan == 1)
+            );
+            let record = check(diagnostic.exchange().record())?;
+            let Snapshot::Complete(lines) = check(record.snapshot(Selector::Station))? else {
+                return Err("missing original station label".into());
+            };
+            assert_eq!(
+                check(lines.collect::<Result<Vec<_>, _>>())?,
+                [
+                    Line::Station([1, 2_407_000, 1]),
+                    Line::StationMetrics([-38, -127, 2868, 2868, 344, -38, -127, -127])
+                ]
+            );
+        } else {
+            assert_eq!(result, Err(Error::Target));
+            assert!(capture.qualified().is_ok());
+        }
+    }
+    let origin = check(ingress.stamp(RingKind::RxMcu, 3))?;
+    assert_eq!(
+        check(ingest(&mut owner, &registry, event(&PRESENT), origin))?,
+        Ingest::Unbound
     );
     Ok(())
 }
