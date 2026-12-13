@@ -416,6 +416,39 @@ impl Sequence {
         Ok(out)
     }
 
+    /// Confirm the original completed stage at the firmware ACK boundary.
+    /// No completed host operation may be replayed. A failed readback or
+    /// expired/foreign permit permanently invalidates the cursor.
+    ///
+    /// # Errors
+    /// Invalid or incomplete stage, lost exclusion, or invalid clock.
+    pub fn verify_ready<O: Operations>(
+        &mut self,
+        permit: &StagePermit,
+        ops: &mut O,
+    ) -> Result<(), Error<O::Error>> {
+        let phase = core::mem::replace(&mut self.phase, Phase::Faulted);
+        self.member(permit, false)?;
+        self.clock(permit, ops)?;
+        match (&phase, permit.stage()) {
+            (Phase::Pre(pre), Stage::PreReset) if pre.drained => {
+                if !self.operation(permit, ops, |ops| ops.drained(permit))?.0 {
+                    return Err(Error::Authority);
+                }
+            }
+            (Phase::Reset(reset), Stage::PostResetStart) if reset.peers == [true; 2] => {
+                let [Some(a), Some(b)] = reset.disabled else {
+                    return Err(Error::Authority);
+                };
+                self.operation(permit, ops, |ops| ops.verify_excluded(permit, a.max(b)))?;
+            }
+            (Phase::Complete(complete), Stage::PostResetComplete) if complete.resumed => {}
+            _ => return Err(Error::Authority),
+        }
+        self.phase = phase;
+        Ok(())
+    }
+
     #[inline(never)]
     fn pre<O: Operations>(
         &mut self,
@@ -529,12 +562,6 @@ impl Sequence {
             reset.peers[index] = out.record(progress, now).is_some();
         }
         out.complete = reset.peers == [true; 2];
-        if out.complete {
-            // The partner may already have completed its last operation
-            // on an earlier pass. Both held fences must still exist
-            // before either firmware ACK can be issued.
-            self.operation(permit, ops, |ops| ops.verify_excluded(permit, ready))?;
-        }
         Ok(Phase::Reset(reset))
     }
 
