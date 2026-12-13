@@ -12,6 +12,7 @@ usage() {
     cat >&2 <<'HELP'
 wave7-cold-boot.sh stock CAMPAIGN WORKER LEASE NEW_RECEIPT
 wave7-cold-boot.sh nand-stage CAMPAIGN WORKER LEASE PINS_RECEIPT FIT FLASH_ERASE NEW_RECEIPT [DIAGNOSTIC_BOOTS]
+wave7-cold-boot.sh nand-replace CAMPAIGN WORKER LEASE OLD_STAGE OLD_UNEXPOSED NEW_PINS NEW_FIT NEW_RECEIPT
 wave7-cold-boot.sh nand-arm CAMPAIGN WORKER LEASE STAGE_RECEIPT NEW_RECEIPT [RESTORATION_RECEIPT]
 wave7-cold-boot.sh nand-rearm-prepare CAMPAIGN WORKER LEASE STAGE_RECEIPT PINS UNEXPOSED_RECEIPT NEW_RECEIPT
 wave7-cold-boot.sh nand-rearm CAMPAIGN WORKER LEASE STAGE_RECEIPT UNEXPOSED_RECEIPT REARM_PREPARE_RECEIPT NEW_RECEIPT
@@ -1231,7 +1232,7 @@ if [ "$action" = verify-arm ]; then
     exit 0
 fi
 case "$action" in
-    stage) before=$erased_hash; after=$stage_hash ;;
+    stage|replace) before=$erased_hash; after=$stage_hash ;;
     arm) before=$stage_hash; after=$stage_hash ;;
     cleanup) before=$stage_hash; after=$erased_hash ;;
     *) fail 'invalid NAND operation' ;;
@@ -1274,6 +1275,14 @@ case "$action" in
     stage)
         [ "$(wc -c <"$file")" = "$fit_bytes" ] || fail 'transferred FIT size differs'
         mtd -n -q write "$file" acerdata >&2
+        ;;
+    replace)
+        # The host pads the new FIT with erased bytes to cover the union
+        # of the old and new staging blocks. Default mtd write erases each
+        # of those blocks; it never touches the remaining partition.
+        [ "$(wc -c <"$file")" = "$fit_bytes" ] &&
+            [ "$((fit_bytes % 131072))" = 0 ] || fail 'invalid replacement extent'
+        mtd -q write "$file" acerdata >&2
         ;;
     arm)
         fw_setenv --script "$file" >&2
@@ -1339,6 +1348,9 @@ nand_admission_seal() (
     cd "$1"
     sha256sum pins.txt pins.sha256 stock/status stock/stock.txt stock/stock-identity.txt \
         original-env/capture.sha256 nand-plan/plan.sha256 nand-plan/stage.sha256         flash-erase lease.txt hold.json harness-revision
+    if [[ -f replacement.txt ]]; then
+        sha256sum replacement.txt replacement-env/capture.sha256
+    fi
 )
 nand_operation_seal() (
     cd "$1"
@@ -1384,8 +1396,18 @@ nand_stage_inputs() {
     local stage=$1 hold=$2 metadata="$1/nand-plan/stage.txt" boot
     nand_admission_inputs "$stage" "$hold"
     receipt_sealed nand_operation_seal "$stage" operation.sha256 || die 'NAND stage seal mismatch'
-    boot=$(field "$stage/stock/stock.txt" boot_id)
-    nand_operation_result "$stage" stage "$boot" "$(field "$metadata" original_partition_sha256)" "$(field "$metadata" staged_partition_sha256)"
+    if [[ -f $stage/replacement.txt ]]; then
+        boot=$(field "$stage/replacement.txt" boot_id)
+        boot_value "$boot" && [[ $boot != "$(field "$stage/stock/stock.txt" boot_id)" ]] || die 'invalid replacement boot'
+        nand_rearm_preimage "$stage" "$stage/replacement-env" "$boot" >/dev/null
+        local prior
+        prior=$(field "$stage/replacement.txt" previous_partition_sha256)
+        hash_value "$prior" || die 'invalid previous FIT partition hash'
+        nand_operation_result "$stage" replace "$boot" "$prior" "$(field "$metadata" staged_partition_sha256)"
+    else
+        boot=$(field "$stage/stock/stock.txt" boot_id)
+        nand_operation_result "$stage" stage "$boot" "$(field "$metadata" original_partition_sha256)" "$(field "$metadata" staged_partition_sha256)"
+    fi
 }
 # Both interrupted mutations must retain exactly one matching preimage
 # before exactly one mutation marker. Postwrite hashes do not authorize
@@ -1480,6 +1502,56 @@ nand_stage() (
     printf 'nand-staged\n' >"$out/status"
     printf 'WAVE7 EXACT NAND STAGE: %s (not armed)\n' "$out"
 )
+# Replace an admitted diagnostic FIT directly from that diagnostic's
+# running RAM kernel. Keep the original stock environment and OS slots.
+# The old full partition hash is the replacement preimage. Writing a
+# padded union of both staging extents also removes any longer old tail.
+nand_replace() (
+    [[ $# == 8 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 old=$4 obs=$5 pins=$6 fit=$7 out=$8
+    local hold boot env_hash old_hash new_hash blocks old_blocks bytes pad rc=0 input
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    [[ $(cat "$old/status") == nand-staged ]] || die 'complete previous stage required'
+    nand_stage_inputs "$old" "$hold"
+    boot=$(verify_unexposed "$old" "$old/stock" "$hold" "$obs") || die 'previous diagnostic boot required'
+    read_pins "$pins" >/dev/null
+    [[ -s $fit && -f $fit && ! -L $fit && $(digest "$fit") == "$(field "$pins/pins.txt" boot_image_sha256)" ]] || die 'exact new admitted FIT required'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
+    cp -a "$old/stock" "$old/original-env" "$old/flash-erase" "$out/"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    "$here/wave7-bootenv.sh" nand-plan "$out/original-env/appsblenv.bin" "$out/original-env/fw_printenv.txt" "$fit" "$pins" "$out/nand-plan" 1
+    "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/replacement-env"
+    env_hash=$(nand_rearm_preimage "$out" "$out/replacement-env" "$boot") || die 'invalid current boot environment'
+    old_hash=$(field "$old/nand-plan/stage.txt" staged_partition_sha256)
+    new_hash=$(field "$out/nand-plan/stage.txt" staged_partition_sha256)
+    blocks=$(field "$out/nand-plan/stage.txt" erase_blocks)
+    old_blocks=$(field "$old/nand-plan/stage.txt" erase_blocks)
+    ((blocks >= old_blocks)) || blocks=$old_blocks
+    bytes=$((blocks*131072))
+    pad=$((bytes-$(stat -c %s "$fit")))
+    printf 'boot_id=%s\nprevious_partition_sha256=%s\nwrite_blocks=%s\n' "$boot" "$old_hash" "$blocks" >"$out/replacement.txt"
+    nand_admission_seal "$out" >"$out/admission.sha256"
+    nand_admission_inputs "$out" "$hold"
+    input=$(mktemp "$out/transfer.XXXXXXXX")
+    trap 'rm -f -- "$input"' EXIT
+    cat "$fit" >"$input"
+    head -c "$pad" /dev/zero | tr '\000' '\377' >>"$input"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    nand_remote "$campaign" "$worker" "$lease" replace "$boot" "$env_hash" "$old_hash" "$new_hash" \
+        "$(digest "$input")" "$bytes" "$blocks" "$(field "$out/nand-plan/stage.txt" erased_tail_sha256)" \
+        <"$input" >"$out/operation.stdout" 2>"$out/operation.stderr" || rc=$?
+    printf '%s\n' "$rc" >"$out/operation.rc"
+    nand_operation_seal "$out" >"$out/operation.sha256"
+    nand_stage_inputs "$out" "$hold"
+    printf 'nand-staged\n' >"$out/status"
+    printf 'WAVE7 EXACT DIRECT NAND REPLACEMENT: %s (not armed)\n' "$out"
+)
+
 # Rearming an already staged FIT after an independently witnessed stock
 # return reuses the original stage. The remote arm guard checks the entire
 # staged partition and original raw environment before writing bootcmd.
@@ -1496,7 +1568,11 @@ nand_restored_boot() {
 nand_arm_boot() {
     local stage=$1 hold=$2 restored=${3:-}
     if [[ -z $restored ]]; then
-        field "$stage/stock/stock.txt" boot_id
+        if [[ -f $stage/replacement.txt ]]; then
+            field "$stage/replacement.txt" boot_id
+        else
+            field "$stage/stock/stock.txt" boot_id
+        fi
     else
         nand_restored_boot "$stage/stock" "$restored" "$hold"
     fi
@@ -1605,7 +1681,7 @@ nand_rearm() (
 
 nand_arm() (
     [[ $# == 5 || $# == 6 ]] || usage
-    local campaign=$1 worker=$2 lease=$3 stage=$4 out=$5 restored=${6:-} hold boot
+    local campaign=$1 worker=$2 lease=$3 stage=$4 out=$5 restored=${6:-} hold boot env_hash=
     lease_check "$worker" "$lease"
     hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
     [[ $(cat "$stage/status") == nand-staged ]] || die 'complete staged NAND receipt required'
@@ -1619,7 +1695,10 @@ nand_arm() (
     cp "$lease" "$out/lease.txt"
     printf '%s\n' "$hold" >"$out/hold.json"
     git -C "$here" rev-parse HEAD >"$out/harness-revision"
-    nand_apply_arm "$campaign" "$worker" "$lease" "$stage" "$boot" "$out" "$hold"
+    if [[ -z $restored && -f $stage/replacement.txt ]]; then
+        env_hash=$(nand_rearm_preimage "$stage" "$stage/replacement-env" "$boot")
+    fi
+    nand_apply_arm "$campaign" "$worker" "$lease" "$stage" "$boot" "$out" "$hold" "$env_hash"
     (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 restoration.sha256 lease.txt hold.json harness-revision operation.sha256 armed-env/capture.sha256 armed-at) >"$out/arm.sha256"
     printf 'nand-armed\n' >"$out/status"
     printf 'WAVE7 EXACT NAND ARM: %s (operator cold cycle required)\n' "$out"
@@ -1810,8 +1889,14 @@ nand_io_test() (
 cat "$root/$2"
 MOCK
     cat >>"$bin/mtd" <<'MOCK'
-[[ $# == 5 && $1 == -n && $2 == -q && $3 == write && $5 == acerdata ]]
-dd if="$4" of="$root/dev/mtd26" conv=notrunc status=none
+if [[ $# == 5 && $1 == -n && $2 == -q && $3 == write && $5 == acerdata ]]; then
+    dd if="$4" of="$root/dev/mtd26" conv=notrunc status=none
+elif [[ $# == 4 && $1 == -q && $2 == write && $4 == acerdata ]]; then
+    [[ $(($(wc -c <"$3") % 131072)) == 0 ]]
+    dd if="$3" of="$root/dev/mtd26" conv=notrunc status=none
+else
+    exit 1
+fi
 MOCK
     cat >>"$bin/fw_setenv" <<'MOCK'
 [[ $# == 2 && $1 == --script ]]
@@ -1868,6 +1953,22 @@ MOCK
     nand_operation_result "$tmp/nand-stage-result" stage "$boot" "$erased" "$staged"
     [[ $(digest "$root/dev/mtd26") == "$staged" ]] || die 'staging data differs'
     rejected stage "$boot" "$env_hash" "$erased" "$staged" "$fit_hash" 2048 1 "$tail_hash"
+    # Simulate a preceding larger admitted image and replace it with
+    # the original smaller image; both old staging blocks must be cleared.
+    printf 'old FIT tail' | dd of="$root/dev/mtd26" bs=1 seek=131072 conv=notrunc status=none
+    local previous_hash replacement_hash
+    previous_hash=$(digest "$root/dev/mtd26")
+    { cat "$tmp/nand-fit"; head -c 260096 /dev/zero | tr '\000' '\377'; } >"$tmp/nand-replacement"
+    replacement_hash=$(digest "$tmp/nand-replacement")
+    mkdir "$tmp/nand-replace-result"
+    if invoke replace "$boot" "$env_hash" "$staged" "$staged" "$replacement_hash" 262144 2 "$tail_hash" <"$tmp/nand-replacement" >/dev/null 2>&1; then
+        die 'replacement accepted foreign preimage'
+    fi
+    [[ $(digest "$root/dev/mtd26") == "$previous_hash" ]] || die 'foreign replacement mutated NAND'
+    invoke replace "$boot" "$env_hash" "$previous_hash" "$staged" "$replacement_hash" 262144 2 "$tail_hash" <"$tmp/nand-replacement" >"$tmp/nand-replace-result/operation.stdout"
+    printf '0\n' >"$tmp/nand-replace-result/operation.rc"
+    nand_operation_result "$tmp/nand-replace-result" replace "$boot" "$previous_hash" "$staged"
+    [[ $(digest "$root/dev/mtd26") == "$staged" ]] || die 'old longer FIT tail retained'
     printf 'bootcmd candidate\n' >"$tmp/nand-env-script"
     arm_hash=$(digest "$tmp/nand-env-script")
     erase_hash=$(digest "$tmp/nand-erase")
@@ -3054,6 +3155,7 @@ case "${1:-}" in
     restored) shift; restored "$@" ;;
     prepare) shift; prepare "$@" ;;
     nand-stage) shift; nand_stage "$@" ;;
+    nand-replace) shift; nand_replace "$@" ;;
     nand-arm) shift; nand_arm "$@" ;;
     nand-rearm-prepare) shift; nand_rearm_prepare "$@" ;;
     nand-rearm) shift; nand_rearm "$@" ;;
