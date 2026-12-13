@@ -516,6 +516,7 @@ static WAVE_PUMP: fn(
     super::production_core::Core<Profile, PumpFrontend, ()>,
     wireless_cfg80211::inventory::WiphyId,
     super::hif_start::Owner<WaveProtocol>,
+    super::wlfw_group::Group,
     kernel::sync::Arc<PumpWorker>,
     core::num::NonZeroUsize,
     &[u8],
