@@ -643,6 +643,19 @@ fn multipart_delivery_retries_without_missing_or_duplicate_records() -> TestResu
     Ok(())
 }
 
+fn ap_start_message(head: &[u8]) -> TestResult<Vec<u8>> {
+    message(u::NL80211_CMD_START_AP, |a| {
+        index(a)?;
+        a.u32(u::NL80211_ATTR_BEACON_INTERVAL, 100)?;
+        a.u32(u::NL80211_ATTR_DTIM_PERIOD, 2)?;
+        a.push(u::NL80211_ATTR_BEACON_HEAD, head)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")?;
+        a.u32(u::NL80211_ATTR_WIPHY_FREQ, 5180)?;
+        a.u32(u::NL80211_ATTR_CHANNEL_WIDTH, 3)?;
+        a.u32(u::NL80211_ATTR_CENTER_FREQ1, 5210)
+    })
+}
+
 #[test]
 fn ap_start_and_channel_validation() -> TestResult {
     let mut authority = authority()?;
@@ -651,16 +664,7 @@ fn ap_start_and_channel_validation() -> TestResult {
     let mut frontend = Frontend::new(target.id().wiphy());
     let ctx = context();
     let head = advertisement(MAC, b"test", false)?;
-    let start = message(u::NL80211_CMD_START_AP, |a| {
-        index(a)?;
-        a.u32(u::NL80211_ATTR_BEACON_INTERVAL, 100)?;
-        a.u32(u::NL80211_ATTR_DTIM_PERIOD, 2)?;
-        a.push(u::NL80211_ATTR_BEACON_HEAD, &head)?;
-        a.push(u::NL80211_ATTR_SSID, b"test")?;
-        a.u32(u::NL80211_ATTR_WIPHY_FREQ, 5180)?;
-        a.u32(u::NL80211_ATTR_CHANNEL_WIDTH, 3)?;
-        a.u32(u::NL80211_ATTR_CENTER_FREQ1, 5210)
-    })?;
+    let start = ap_start_message(&head)?;
     let Operation::StartAp(request) =
         checked(prepare(ctx, &start, 0, &registry, &frontend))?.operation
     else {
@@ -2198,5 +2202,130 @@ fn station_mutation_preserves_wme_and_link_capabilities() -> TestResult {
             Some(-22)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn retained_ap_command_preserves_original_beacon_bytes_and_sender_across_busy_phase() -> TestResult
+{
+    use wireless_cfg80211::runtime::{
+        ap,
+        connection::{Decode, Transport},
+    };
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Ap)?;
+    let mut frontend = Frontend::new(target.id().wiphy());
+    let transport = Transport {
+        context: context(),
+        features: Features::default(),
+        flags: 0,
+    };
+    let head = advertisement(MAC, b"test", false)?;
+    let mut buffer = Some(ap_start_message(&head)?);
+    let allocation = buffer.as_ref().ok_or("buffer")?.as_ptr();
+    let mut scratch = [0; INDEX_LEN];
+    let request = checked(ap::Request::accept(
+        &mut buffer,
+        transport,
+        &registry,
+        &frontend,
+        &mut scratch,
+    ))?;
+    assert!(buffer.is_none());
+    assert_eq!(request.target(), target);
+    assert_eq!(request.transport().context.socket, transport.context.socket);
+    assert_eq!(request.link(), LinkTarget::Legacy);
+
+    // Accepted work must decode the original immutable bytes even while
+    // its own lifecycle is busy. A new command is no longer admitted.
+    frontend.ap = ApState::Busy;
+    let mut decode = Decode {
+        limits: frontend.limits(target.id().wiphy()),
+        index: &mut scratch,
+    };
+    let ap::Command::Start(start) = checked(request.view(&mut decode))? else {
+        return Err("wrong retained command".into());
+    };
+    assert_eq!(start.beacon.head, Some(head.as_slice()));
+    assert_eq!(start.ssid, Some(&b"test"[..]));
+    assert_eq!(start.interval, 100);
+    assert_eq!(start.dtim, 2);
+    assert_eq!(start.channel.ok_or("channel")?.center_khz(), 5_210_000);
+    let original = request.into_buffer();
+    assert_eq!(original.as_ptr(), allocation);
+    assert_eq!(
+        error(prepare(context(), &original, 0, &registry, &frontend)),
+        Some(-16)
+    );
+
+    // Rejected admission leaves the exact original allocation intact.
+    let mut rejected = Some(original);
+    assert_eq!(
+        ap::Request::accept(&mut rejected, transport, &registry, &frontend, &mut scratch).err(),
+        Some(Error::BUSY)
+    );
+    assert_eq!(rejected.as_ref().ok_or("rejected")?.as_ptr(), allocation);
+    Ok(())
+}
+
+#[test]
+fn retained_beacon_update_and_stop_do_not_requalify_against_replacement_owner() -> TestResult {
+    use wireless_cfg80211::runtime::{
+        ap,
+        connection::{Decode, Transport},
+    };
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Ap)?;
+    let mut frontend = Frontend::new(target.id().wiphy());
+    frontend.ap = ApState::Running;
+    let transport = Transport {
+        context: context(),
+        features: Features::default(),
+        flags: 0,
+    };
+    let head = advertisement(MAC, b"replacement", false)?;
+    let mut update = Some(message(u::NL80211_CMD_SET_BEACON, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_BEACON_HEAD, &head)
+    })?);
+    let mut stop = Some(message(u::NL80211_CMD_STOP_AP, index)?);
+    let mut scratch = [0; INDEX_LEN];
+    let update = checked(ap::Request::accept(
+        &mut update,
+        transport,
+        &registry,
+        &frontend,
+        &mut scratch,
+    ))?;
+    let stop = checked(ap::Request::accept(
+        &mut stop,
+        transport,
+        &registry,
+        &frontend,
+        &mut scratch,
+    ))?;
+    let old = target.activation.ok_or("activation")?;
+    checked(registry.stop(old))?;
+    checked(registry.stopped_drained(old))?;
+    let replacement = checked(registry.start(target.id()))?;
+    checked(registry.publish_start(replacement))?;
+    assert_ne!(replacement, old);
+    assert_eq!(update.target().activation, Some(old));
+    assert_eq!(stop.target().activation, Some(old));
+    // Bytes can still be decoded, but neither request owns the replacement.
+    let mut decode = Decode {
+        limits: frontend.limits(target.id().wiphy()),
+        index: &mut scratch,
+    };
+    let ap::Command::Update(beacon) = checked(update.view(&mut decode))? else {
+        return Err("wrong retained update".into());
+    };
+    assert_eq!(beacon.head, Some(head.as_slice()));
+    assert!(matches!(
+        checked(stop.view(&mut decode))?,
+        ap::Command::Stop
+    ));
     Ok(())
 }

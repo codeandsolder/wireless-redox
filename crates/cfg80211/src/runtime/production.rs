@@ -127,6 +127,15 @@ impl<B: AsRef<[u8]>> Reservation<'_, '_, B> {
         super::connection::Request::from_checked(self.retained, self.transport, self.command)
     }
 
+    /// Move the original checked AP start, update or stop request into the
+    /// physical work owner without copying beacon or credential storage.
+    ///
+    /// # Errors
+    /// Wrong command or no matching retained allocation.
+    pub fn ap_request(&mut self) -> Result<super::ap::Request<B>> {
+        super::ap::Request::from_checked(self.retained, self.payload, self.transport, self.command)
+    }
+
     /// Transfer the exact original checked control-port request after native
     /// station qualification. The owner can allocate its skb outside Core.
     ///

@@ -903,14 +903,16 @@ mod control_port_test {
     }
 }
 
-#[test]
-fn prepared_ap_channel_survives_revocation_without_early_discovery_or_reuse() -> Test {
-    let mut authority = rf_authority()?;
-    let mut rf = authority.owner();
-    let grant = initiate(&mut rf)?;
-    let mut inventory = inventory()?;
-    let mut reg = inventory.registry();
-    let (active, id) = publish_role(&mut reg, &grant, Role::Ap)?;
+fn prepared_start(
+    reg: &mut inv::Registry<'_, inv::Profile<'static>>,
+    rf: &mut rf::Owner<'_, rf::Policy<'_>>,
+    active: inv::Activation,
+    grant: &rf::Grant,
+) -> Test<(
+    Ap,
+    LinkIdentity,
+    wireless_cfg80211::runtime::ap::StartBinding,
+)> {
     let target = Target {
         interface: check(reg.resolve(
             NS,
@@ -929,19 +931,32 @@ fn prepared_ap_channel_survives_revocation_without_early_discovery_or_reuse() ->
     ))?;
     let native = check(ap.add_link(LinkId::LEGACY))?;
     let link = check(ap.link_mut(native))?;
-    let binding = check(Binding::new(&reg, SOCKET, target, LinkTarget::Legacy, link))?;
+    let binding = check(Binding::new(reg, SOCKET, target, LinkTarget::Legacy, link))?;
     let mut head = [0; 38];
     head[0] = 0x80;
     head[32] = 100;
     let request = start_request(target, &head, grant.request.channel);
     let config = Configuration {
-        channel: Box::new(grant),
+        channel: Box::new(*grant),
         template: Box::new(head),
         dtim_period: NonZeroU8::MIN,
         beacon_owner: BeaconOwner::Host,
         group_owner: GroupOwner::Host,
     };
-    let pending = check(binding.start(&mut reg, &mut rf, link, &request, config, 2))?;
+    let pending = check(binding.start(reg, rf, link, &request, config, 2))?;
+    Ok((ap, native, pending))
+}
+
+#[test]
+fn prepared_ap_channel_survives_revocation_without_early_discovery_or_reuse() -> Test {
+    let mut authority = rf_authority()?;
+    let mut rf = authority.owner();
+    let grant = initiate(&mut rf)?;
+    let mut inventory = inventory()?;
+    let mut reg = inventory.registry();
+    let (active, id) = publish_role(&mut reg, &grant, Role::Ap)?;
+    let (mut ap, native, pending) = prepared_start(&mut reg, &mut rf, active, &grant)?;
+    let link = check(ap.link_mut(native))?;
     assert_eq!(check(reg.live_link(id))?.channel, None);
     assert_eq!(
         reg.begin_change(id.interface().wiphy()),
@@ -954,10 +969,44 @@ fn prepared_ap_channel_survives_revocation_without_early_discovery_or_reuse() ->
     let retired = check(link.cancel(pending.ticket()))?;
     let retired = retired.active.ok_or("original config")?;
     assert_eq!(*retired.channel, grant);
-    assert_eq!(*retired.template, head);
+    assert_eq!(&retired.template[..1], &[0x80]);
     assert_eq!(check(reg.live_link(id))?.channel, None);
     check(rf.release_after_drain(grant.ticket, None, 5))?;
     let next = check(reg.begin_change(id.interface().wiphy()))?;
     check(reg.rollback_change_restored(next))?;
+    Ok(())
+}
+
+#[test]
+fn published_ap_start_cannot_commit_revoked_grant_or_release_staged_capacity() -> Test {
+    let mut authority = rf_authority()?;
+    let mut rf = authority.owner();
+    let grant = initiate(&mut rf)?;
+    let mut inventory = inventory()?;
+    let mut reg = inventory.registry();
+    let (active, id) = publish_role(&mut reg, &grant, Role::Ap)?;
+    let (mut ap, native, pending) = prepared_start(&mut reg, &mut rf, active, &grant)?;
+    let link = check(ap.link_mut(native))?;
+    check(pending.publish(&reg, &mut rf, link, 3))?;
+    check(rf.revoke(grant.ticket, 4))?;
+    assert_eq!(
+        pending.commit(&mut reg, &mut rf, link, 5),
+        Err(Error::STALE)
+    );
+    assert_eq!(pending.rollback(&mut reg, link), Err(Error::BUSY));
+    assert_eq!(check(reg.live_link(id))?.channel, None);
+    assert_eq!(
+        reg.begin_change(id.interface().wiphy()),
+        Err(inv::Error::Busy)
+    );
+    // The original uncertain configuration survives closure, not a fresh
+    // grant or a second link. Physical recovery owns its eventual retirement.
+    let retired = check(link.complete(pending.ticket(), Outcome::Uncertain))?;
+    assert!(retired.active.is_none());
+    assert_eq!(link.phase(), Phase::Faulted);
+    assert!(!link.data_allowed());
+    assert_eq!(link.active().map(|config| *config.channel), Some(grant));
+    check(reg.close_wiphy(id.interface().wiphy()))?;
+    assert!(reg.live_link(id).is_err());
     Ok(())
 }

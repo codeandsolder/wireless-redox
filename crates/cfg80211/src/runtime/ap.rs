@@ -5,8 +5,11 @@
 //! A copied grant never authorizes TX. Stop/retirement must remain possible
 //! after permission revocation; those paths do not authorize any emission.
 
+mod request;
 mod start;
 mod switch;
+
+pub use request::{Command, Request};
 
 pub use start::StartBinding;
 
@@ -23,8 +26,7 @@ use wireless_mac80211::ap::{
 use crate::{
     dispatch::{self, Error, LinkTarget, Result, Socket, Target, owners},
     inventory::{
-        Activation, ChangeTicket, ChannelConfig, LinkId, LinkNumber, ProfileSource, Registry,
-        capability,
+        Activation, ChannelConfig, LinkId, LinkNumber, ProfileSource, Registry, capability,
     },
     regulatory::{self as rf, Grant, PolicyProvider},
     runtime::station::channel_use,
