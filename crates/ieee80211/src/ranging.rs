@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Borrowed classic IEEE 802.11 Fine Timing Measurement (FTM) feedback.
+//! Classic IEEE 802.11 Fine Timing Measurement (FTM) action bodies and parameters.
 //!
 //! The fixed layout follows Linux include/linux/ieee80211.h, not the
 //! different 802.11az Location Measurement Report (LMR) format. No session,
@@ -8,7 +8,7 @@
 use core::num::{NonZeroU8, NonZeroU32};
 
 use crate::{
-    element::Elements,
+    element::{self, ElementError, ElementId, Elements},
     frame::Frame,
     management::{self, Header},
 };
@@ -17,6 +17,12 @@ use crate::{
 pub const FTM_ACTION: management::Action = management::Action {
     category: 4,
     code: 33,
+};
+
+/// Public Action category and classic FTM request code.
+pub const FTM_REQUEST_ACTION: management::Action = management::Action {
+    category: 4,
+    code: 32,
 };
 
 /// Raw 48-bit FTM timestamp counter width.
@@ -35,7 +41,7 @@ pub enum Error {
     Header,
     /// Fixed FTM fields are truncated.
     Truncated,
-    /// Not the classic Public FTM response.
+    /// Not the expected classic Public FTM action.
     Action,
 }
 
@@ -167,6 +173,304 @@ pub struct FollowUp {
     pub toa: ReportedTimestamp,
 }
 
+/// Information-element identifier of the classic FTM Parameters element.
+pub const PARAMETERS_ID: ElementId = ElementId::Standard(206);
+
+/// Errors finding a unique, complete FTM Parameters element.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParametersError {
+    /// Malformed information-element stream, including unrelated elements.
+    Element(ElementError),
+    /// The parameters payload is not exactly nine octets.
+    Length,
+    /// More than one parameters element occurs in the same action.
+    Duplicate,
+}
+
+/// Original nine-octet FTM Parameters payload. Field values are decoded
+/// without granting negotiation, capability or session validity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Parameters([u8; 9]);
+
+impl Parameters {
+    /// Retain the complete original payload, including reserved bits.
+    #[must_use = "retain the original negotiation fields"]
+    pub const fn from_wire(bytes: [u8; 9]) -> Self {
+        Self(bytes)
+    }
+
+    /// Return the unmodified original payload.
+    #[must_use = "preserve all negotiation fields"]
+    pub const fn to_wire(self) -> [u8; 9] {
+        self.0
+    }
+
+    /// Find a single parameters element and validate the entire IE stream.
+    ///
+    /// # Errors
+    /// Malformed element, invalid parameter length, or duplicate parameters.
+    pub fn find(elements: Elements<'_>) -> Result<Option<Self>, ParametersError> {
+        let mut found = None;
+        for result in elements {
+            let item = result.map_err(ParametersError::Element)?;
+            if item.id == PARAMETERS_ID {
+                let bytes = item
+                    .payload
+                    .try_into()
+                    .map_err(|_| ParametersError::Length)?;
+                if found.replace(Self(bytes)).is_some() {
+                    return Err(ParametersError::Duplicate);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Write the complete parameters IE.
+    ///
+    /// # Errors
+    /// Destination is too short.
+    pub fn write(self, destination: &mut [u8]) -> Result<&mut [u8], element::WriteError> {
+        element::write_element(PARAMETERS_ID, &self.0, destination)
+    }
+
+    /// Status indication, not independently established session state.
+    #[must_use = "interpret status in the context of the exchange"]
+    pub const fn status(self) -> u8 {
+        self.0[0] & 3
+    }
+
+    /// Status-dependent value field.
+    #[must_use = "interpret the value with its status"]
+    pub const fn value(self) -> u8 {
+        (self.0[0] >> 2) & 31
+    }
+
+    /// Number of Bursts Exponent; 15 denotes no preference.
+    #[must_use = "retain the negotiated exponent"]
+    pub const fn burst_exponent(self) -> u8 {
+        self.0[1] & 15
+    }
+
+    /// Number of bursts for a specified exponent.
+    #[must_use = "do not substitute a count for no preference"]
+    pub const fn burst_count(self) -> Option<u16> {
+        let exponent = self.burst_exponent();
+        if exponent == 15 {
+            None
+        } else {
+            Some(1_u16 << exponent)
+        }
+    }
+
+    /// Raw Burst Duration code (including reserved and no-preference codes).
+    #[must_use = "retain the original duration encoding"]
+    pub const fn burst_duration_code(self) -> u8 {
+        self.0[1] >> 4
+    }
+
+    /// Specified duration in microseconds (codes 2 through 11).
+    #[must_use = "do not invent a duration for an unspecified code"]
+    pub const fn burst_duration_us(self) -> Option<u32> {
+        let code = self.burst_duration_code();
+        if code >= 2 && code <= 11 {
+            Some(250_u32 << (code - 2))
+        } else {
+            None
+        }
+    }
+
+    /// Minimum FTM spacing in microseconds; zero retains the raw zero value.
+    #[must_use = "use the requested spacing in its exchange context"]
+    pub const fn min_delta_us(self) -> u16 {
+        self.0[2] as u16 * 100
+    }
+
+    /// Partial TSF field; not an unwrapped timestamp.
+    #[must_use = "retain the original partial TSF"]
+    pub const fn partial_tsf(self) -> u16 {
+        u16::from_le_bytes([self.0[3], self.0[4]])
+    }
+
+    /// Partial TSF Timer No Preference bit.
+    #[must_use = "do not infer a scheduled time from an unspecified timer"]
+    pub const fn partial_tsf_no_preference(self) -> bool {
+        self.0[5] & 1 != 0
+    }
+
+    /// ASAP Capable bit.
+    #[must_use = "retain the peer capability declaration"]
+    pub const fn asap_capable(self) -> bool {
+        self.0[5] & 2 != 0
+    }
+
+    /// ASAP bit.
+    #[must_use = "retain the requested scheduling mode"]
+    pub const fn asap(self) -> bool {
+        self.0[5] & 4 != 0
+    }
+
+    /// Raw FTMs per Burst field; zero may denote no preference.
+    #[must_use = "retain the requested count"]
+    pub const fn ftms_per_burst(self) -> u8 {
+        self.0[5] >> 3
+    }
+
+    /// Combined Format and Bandwidth code.
+    #[must_use = "retain the original format and bandwidth code"]
+    pub const fn format_bandwidth(self) -> u8 {
+        self.0[6] >> 2
+    }
+
+    /// Raw Burst Period in units of 100 ms; meaningful for multiple bursts.
+    #[must_use = "interpret the period in its exchange context"]
+    pub const fn burst_period_100ms(self) -> u16 {
+        u16::from_le_bytes([self.0[7], self.0[8]])
+    }
+}
+
+/// Classic request trigger, excluding reserved values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Trigger {
+    /// Stop the ongoing exchange.
+    Stop,
+    /// Start or continue an exchange.
+    StartOrContinue,
+}
+
+impl Trigger {
+    /// Original request trigger octet.
+    #[must_use = "retain the trigger operation"]
+    pub const fn to_wire(self) -> u8 {
+        match self {
+            Self::Stop => 0,
+            Self::StartOrContinue => 1,
+        }
+    }
+
+    /// Decode a defined trigger; preserve reserved bytes through the request.
+    #[must_use = "reject reserved triggers before use"]
+    pub const fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Stop),
+            1 => Some(Self::StartOrContinue),
+            _ => None,
+        }
+    }
+}
+
+fn action_body<const N: usize>(
+    frame: Frame<'_>,
+    action: management::Action,
+) -> Result<(Header, &[u8; N], &[u8]), Error> {
+    let header = Header::parse(frame).map_err(|_| Error::Header)?;
+    if header.control.subtype() != 13 || header.control.protected() {
+        return Err(Error::Header);
+    }
+    let (fixed, elements) = frame
+        .body()
+        .split_first_chunk::<N>()
+        .ok_or(Error::Truncated)?;
+    if fixed.first() != Some(&action.category) || fixed.get(1) != Some(&action.code) {
+        return Err(Error::Action);
+    }
+    Ok((header, fixed, elements))
+}
+
+/// Borrowed classic FTM request, including subsequent triggers and stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Request<'a> {
+    header: Header,
+    fixed: &'a [u8; 3],
+    elements: &'a [u8],
+}
+
+impl<'a> Request<'a> {
+    /// Parse the original clear FTM request without assuming session validity.
+    ///
+    /// # Errors
+    /// Invalid management header, truncated body or wrong action.
+    pub fn parse(frame: Frame<'a>) -> Result<Self, Error> {
+        let (header, fixed, elements) = action_body(frame, FTM_REQUEST_ACTION)?;
+        Ok(Self {
+            header,
+            fixed,
+            elements,
+        })
+    }
+
+    /// Original address roles and management header.
+    #[must_use = "verify the request addresses"]
+    pub const fn header(self) -> Header {
+        self.header
+    }
+
+    /// Original fixed request bytes, including reserved trigger values.
+    #[must_use = "retain the original fixed body"]
+    pub const fn fixed(self) -> &'a [u8; 3] {
+        self.fixed
+    }
+
+    /// Defined trigger operation, or none for a reserved encoding.
+    #[must_use = "validate the trigger before acting"]
+    pub const fn trigger(self) -> Option<Trigger> {
+        Trigger::from_wire(self.fixed[2])
+    }
+
+    /// Original optional element bytes.
+    #[must_use = "retain the original optional elements"]
+    pub const fn element_bytes(self) -> &'a [u8] {
+        self.elements
+    }
+
+    /// Validate the complete IE stream and find its unique parameters.
+    ///
+    /// # Errors
+    /// Malformed element, invalid parameter length, or duplicate parameters.
+    pub fn parameters(self) -> Result<Option<Parameters>, ParametersError> {
+        Parameters::find(Elements::new(self.elements))
+    }
+}
+
+/// Failure to encode a classic FTM request body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestWriteError {
+    /// Malformed or ambiguous information-element stream.
+    Elements(ParametersError),
+    /// Destination is too short.
+    BufferTooShort,
+}
+
+/// Encode a request body into caller storage, preserving optional elements.
+/// Session policy determines whether parameters must be present or absent.
+///
+/// # Errors
+/// Malformed or duplicate parameters, or insufficient destination.
+pub fn write_request<'a>(
+    trigger: Trigger,
+    elements: &[u8],
+    destination: &'a mut [u8],
+) -> Result<&'a mut [u8], RequestWriteError> {
+    Parameters::find(Elements::new(elements)).map_err(RequestWriteError::Elements)?;
+    let len = elements
+        .len()
+        .checked_add(3)
+        .ok_or(RequestWriteError::BufferTooShort)?;
+    let (output, _) = destination
+        .split_at_mut_checked(len)
+        .ok_or(RequestWriteError::BufferTooShort)?;
+    let (fixed, tail) = output
+        .split_first_chunk_mut::<3>()
+        .ok_or(RequestWriteError::BufferTooShort)?;
+    *fixed = [
+        FTM_REQUEST_ACTION.category,
+        FTM_REQUEST_ACTION.code,
+        trigger.to_wire(),
+    ];
+    tail.copy_from_slice(elements);
+    Ok(output)
+}
+
 /// A length-checked classic public FTM response, retaining the entire
 /// body and original address roles. FCS must already be stripped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,17 +487,7 @@ impl<'a> Ftm<'a> {
     /// Invalid management header, protected/non-Action frame, wrong category
     /// or action, or truncated fixed fields.
     pub fn parse(frame: Frame<'a>) -> Result<Self, Error> {
-        let header = Header::parse(frame).map_err(|_| Error::Header)?;
-        if header.control.subtype() != 13 || header.control.protected() {
-            return Err(Error::Header);
-        }
-        let (fixed, elements) = frame
-            .body()
-            .split_first_chunk::<FIXED_LEN>()
-            .ok_or(Error::Truncated)?;
-        if fixed[0] != FTM_ACTION.category || fixed[1] != FTM_ACTION.code {
-            return Err(Error::Action);
-        }
+        let (header, fixed, elements) = action_body(frame, FTM_ACTION)?;
         Ok(Self {
             header,
             fixed,
@@ -247,6 +541,14 @@ impl<'a> Ftm<'a> {
     #[must_use = "retain original optional feedback elements"]
     pub const fn element_bytes(self) -> &'a [u8] {
         self.elements
+    }
+
+    /// Validate the complete IE stream and find its unique parameters.
+    ///
+    /// # Errors
+    /// Malformed element, invalid parameter length, or duplicate parameters.
+    pub fn parameters(self) -> Result<Option<Parameters>, ParametersError> {
+        Parameters::find(self.elements())
     }
 
     /// Checked borrowed iteration over optional information elements.

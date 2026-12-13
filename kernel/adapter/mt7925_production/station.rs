@@ -15,8 +15,8 @@ use wireless_cfg80211::{
     regulatory as rf,
     runtime::{
         connection::{Connection, DriverCompletion, Retired},
-        production::{StationRecord, StationSelection},
         control_port::{self as control, status},
+        production::{StationRecord, StationSelection},
         station::{self, LinkBinding, TxLink},
     },
 };
@@ -24,12 +24,12 @@ use wireless_ieee80211::{msdu::EthernetHeader, scatter::Span};
 use wireless_mac80211::{
     mlme::{self, Admission, topology::LINK_COUNT},
     rate_quality::{PointHistory, PointSlot, Rate},
-    telemetry::{Clock as MeasurementClock, Stamp},
     runtime::tx::{
         Peer, Reserved, Route, SequenceSource,
         key::HardwareKeys,
         queues::{LINK_QUEUES, LinkQueues},
     },
+    telemetry::{Clock as MeasurementClock, Stamp},
     tx_scheduler::{Ac, Cancel, Policy as SchedulerPolicy, PriorityInput, QosMap, Wmm},
 };
 use wireless_mt7925::{
@@ -112,10 +112,15 @@ impl LinkOwner {
     #[inline(never)]
     fn record_txs(&mut self, observation: &PacketObservation, clock: Clock) -> bool {
         observation.point().is_some_and(|point| {
-            self.txs.observe(&point, Stamp {
-                clock: point.at.clock,
-                ticks: clock.ms,
-            }).is_ok()
+            self.txs
+                .observe(
+                    &point,
+                    Stamp {
+                        clock: point.at.clock,
+                        ticks: clock.ms,
+                    },
+                )
+                .is_ok()
         })
     }
 
@@ -133,17 +138,20 @@ impl LinkOwner {
             },
             ticks: now.ms,
         };
-        self.txs.latest(stamp, |point| {
-            (point.key.direction == wireless_mac80211::rate_quality::Direction::Tx
-                && point.unit == wireless_mac80211::telemetry::Unit::Packet
-                && point.key.scope.device == epoch.device
-                && point.key.scope.radio == context.radio()
-                && point.key.channel == context.serial()
-                && point.key.scope.interface == Some(binding.activation().interface().wire())
-                && point.key.scope.link == Some(self.native.lifetime)
-                && point.key.scope.peer == Some(self.native.peer))
+        self.txs
+            .latest(stamp, |point| {
+                (point.key.direction == wireless_mac80211::rate_quality::Direction::Tx
+                    && point.unit == wireless_mac80211::telemetry::Unit::Packet
+                    && point.key.scope.device == epoch.device
+                    && point.key.scope.radio == context.radio()
+                    && point.key.channel == context.serial()
+                    && point.key.scope.interface == Some(binding.activation().interface().wire())
+                    && point.key.scope.link == Some(self.native.lifetime)
+                    && point.key.scope.peer == Some(self.native.peer))
                 .then_some(point.key.rate)
-        }).ok().flatten()
+            })
+            .ok()
+            .flatten()
     }
 
     fn number(&self) -> u8 {
@@ -268,7 +276,7 @@ impl StationOwner {
             .as_ref()
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
         if registry.running(self.id)? != connection.binding().activation()
-            || connection.binding().id() != receipt.ticket().connection()
+            || connection.binding().id() != receipt.binding().rx().connection
         {
             return Err(dispatch::Error::STALE);
         }
@@ -471,6 +479,13 @@ pub(crate) enum Joined {
     Management(InterfaceId, Pending),
     Status,
     Fault,
+}
+
+/// Original logical request before binding to the common physical receipt.
+#[derive(Clone, Copy)]
+pub(crate) enum ManagementRequest {
+    Mlme(mlme::Ticket),
+    Ftm(management_tx::Ftm),
 }
 
 #[derive(Default)]
@@ -739,6 +754,50 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
+    /// Bind the original logical request to its actual physical association
+    /// before the CPU frame is encoded. The same receipt is retained across
+    /// staging, doorbell and physical completion.
+    pub(crate) fn management_receipt(
+        &self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        request: ManagementRequest,
+    ) -> dispatch::Result<management_tx::Receipt> {
+        let owner = Self::find(&self.stations, id.wire())?;
+        let receipt = match request {
+            ManagementRequest::Mlme(ticket) => {
+                let original = owner
+                    .native
+                    .request(ticket.connection())
+                    .ok_or(dispatch::Error::STALE)?;
+                let binding = owner
+                    .management
+                    .get(usize::from(original.target.primary()))
+                    .copied()
+                    .flatten()
+                    .ok_or(dispatch::Error::STALE)?;
+                management_tx::Receipt::new(binding, &owner.native, ticket)
+            }
+            ManagementRequest::Ftm(request) => {
+                if request.session.scope.radio != self.rf.radio() {
+                    return Err(dispatch::Error::STALE);
+                }
+                let mut bindings =
+                    owner.management.iter().flatten().filter(|binding| {
+                        Some(binding.rx().lifetime) == request.session.scope.link
+                    });
+                let binding = *bindings.next().ok_or(dispatch::Error::STALE)?;
+                if bindings.next().is_some() {
+                    return Err(dispatch::Error::STALE);
+                }
+                management_tx::Receipt::ftm(binding, &owner.native, request)
+            }
+        }
+        .map_err(management_tx_error)?;
+        owner.management_binding(registry, receipt)?;
+        Ok(receipt)
+    }
+
     /// Reserve an original CPU-owned management frame for the native ring.
     /// The caller preallocates its storage outside Core and retains both
     /// owners if admission rejects before physical staging.
@@ -747,7 +806,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
         id: InterfaceId,
-        ticket: mlme::Ticket,
+        receipt: management_tx::Receipt,
         link: mac_tx::Link,
         proofs: Arc<Proofs>,
         frame: &mut Option<CpuPacket>,
@@ -760,19 +819,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if owner.management_effect.is_some() {
             return Err(dispatch::Error::BUSY);
         }
-        let original = owner
-            .native
-            .request(ticket.connection())
-            .ok_or(dispatch::Error::STALE)?;
-        let binding = owner
-            .management
-            .get(usize::from(original.target.primary()))
-            .copied()
-            .flatten()
-            .ok_or(dispatch::Error::STALE)?;
-        let receipt = management_tx::Receipt::new(binding, &owner.native, ticket)
-            .map_err(management_tx_error)?;
-        owner.management_binding(registry, receipt)?;
+        let binding = owner.management_binding(registry, receipt)?;
         let bytes = frame.as_ref().ok_or(dispatch::Error::INVALID)?.bytes();
         if storage.is_none() {
             return Err(dispatch::Error::INVALID);
@@ -788,6 +835,22 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(scheduled::management_packet(
             storage, receipt, frame, link, proofs,
         ))
+    }
+
+    /// Join the retained exact FTM completion even if the original
+    /// connection has been closed. No result advances replacement MLME.
+    pub(crate) fn take_ftm(
+        &mut self,
+        receipt: management_tx::Receipt,
+    ) -> dispatch::Result<Option<management_tx::FtmCompletion>> {
+        let owner = Self::find_mut(
+            &mut self.stations,
+            receipt.binding().rx().connection.interface(),
+        )?;
+        owner
+            .management_tx
+            .take_ftm(receipt)
+            .map_err(management_tx_error)
     }
 
     /// The same native TX ring is shared with the data pump, but management
@@ -806,20 +869,23 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         let owner = Self::find_mut(
             &mut self.stations,
-            receipt.ticket().connection().interface(),
+            receipt.binding().rx().connection.interface(),
         )
         .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
         let binding = owner
             .management_binding(registry, receipt)
             .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
-        live.publish_tx(&mut ManagementBatch {
-            owner,
-            binding,
-            receipt,
-            rf: &mut self.rf.owner(),
-            now,
-            seen: false,
-        })
+        live.publish_tx(
+            receipt.ftm_ticket(),
+            &mut ManagementBatch {
+                owner,
+                binding,
+                receipt,
+                rf: &mut self.rf.owner(),
+                now,
+                seen: false,
+            },
+        )
     }
 
     /// Locate the original retained effect without a separate interface list.
@@ -1060,7 +1126,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 ticks: Clock::now().ms,
             },
             TXS_HORIZON_NS,
-        ).map_err(|_| dispatch::Error::INVALID)?;
+        )
+        .map_err(|_| dispatch::Error::INVALID)?;
         owner.links[usize::from(number)] = Some(LinkOwner {
             queues,
             inventory: config.inventory,
@@ -1333,7 +1400,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return;
         };
         if link.binding.is_none()
-            || link.proofs.egress_context(epoch, egress).map(|context| context.id)
+            || link
+                .proofs
+                .egress_context(epoch, egress)
+                .map(|context| context.id)
                 != Some(observation.context())
         {
             return;
@@ -1341,9 +1411,11 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if !link.record_txs(&observation, clock) {
             return;
         }
-        if link.last_txs.as_ref().is_some_and(|last| {
-            !observation.receipt().report_newer_than(last.receipt())
-        }) {
+        if link
+            .last_txs
+            .as_ref()
+            .is_some_and(|last| !observation.receipt().report_newer_than(last.receipt()))
+        {
             return;
         }
         link.last_txs = Some(observation);
@@ -1411,44 +1483,46 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if pending.epoch() != self.epoch {
             return Err(pending);
         }
-        let Ok(acked) = pending.management_terminal() else {
+        let Ok(terminal) = pending.management_terminal() else {
             return Err(pending);
         };
         let Ok(owner) = Self::find_mut(
             &mut self.stations,
-            receipt.ticket().connection().interface(),
+            receipt.binding().rx().connection.interface(),
         ) else {
             return Err(pending);
         };
-        if owner.management_tx.check_finish(receipt, acked).is_err() {
+        if owner.management_tx.check_finish(receipt, terminal).is_err() {
             return Err(pending);
         }
-        let rx = receipt.binding().rx();
-        let current = owner.management.get(usize::from(rx.id)).copied().flatten()
-            == Some(receipt.binding())
-            && owner.native.transmission(receipt.ticket()) == Ok(receipt.kind());
-        if current {
-            if owner.management_effect.is_some() {
-                return Err(pending);
-            }
-            let Some(connection) = owner.connection.as_mut() else {
-                return Err(pending);
-            };
-            let Ok(effect) = connection.complete_driver(
-                &mut owner.native,
-                receipt.ticket(),
-                DriverCompletion::Transmitted(acked),
-                now,
-            ) else {
-                return Err(pending);
-            };
-            if effect != mlme::Effect::NONE {
-                owner.management_effect = Some(effect);
+        if let management_tx::Operation::Mlme { ticket, kind } = receipt.operation() {
+            let rx = receipt.binding().rx();
+            let current = owner.management.get(usize::from(rx.id)).copied().flatten()
+                == Some(receipt.binding())
+                && owner.native.transmission(ticket) == Ok(kind);
+            if current {
+                if owner.management_effect.is_some() {
+                    return Err(pending);
+                }
+                let Some(connection) = owner.connection.as_mut() else {
+                    return Err(pending);
+                };
+                let Ok(effect) = connection.complete_driver(
+                    &mut owner.native,
+                    ticket,
+                    DriverCompletion::Transmitted(terminal.acked()),
+                    now,
+                ) else {
+                    return Err(pending);
+                };
+                if effect != mlme::Effect::NONE {
+                    owner.management_effect = Some(effect);
+                }
             }
         }
-        // A superseded or closed logical operation still joins its exact
-        // physical slot. Positive evidence cannot advance a replacement.
-        if owner.management_tx.finish(receipt, acked).is_err() {
+        // Superseded receipts still retire their own original packet.
+        // FTM completion stays in the same slot until its exact owner joins.
+        if owner.management_tx.finish(receipt, terminal).is_err() {
             return Err(pending);
         }
         let id = owner.id;
@@ -1545,13 +1619,13 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             connection: peer.connection(),
             now,
         };
-        let mlo = association.filter(|_| original.target.mld()).map(|association| {
-            replies::StationMlo {
+        let mlo = association
+            .filter(|_| original.target.mld())
+            .map(|association| replies::StationMlo {
                 association_link: original.target.primary(),
                 valid_links: association.links & view.valid_links,
                 links: &links,
-            }
-        });
+            });
         let rate = if connected && !original.target.mld() {
             owner.link(0).ok().and_then(|link| link.last_rate(now))
         } else {

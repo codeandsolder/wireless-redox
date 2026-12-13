@@ -1,0 +1,144 @@
+--- a/capture.c
++++ b/capture.c
+@@ -590,6 +590,8 @@
+ {
+     int rc;
+     bool warm = native_repeat >= 5 && !native_route_owner;
++    if (native_idle_marker && !native_idle_preload)
++        return -EINVAL;
+     if (diagnostic_format != 9 && (diagnostic_format != 11 || !native_idle_preload))
+         return -EINVAL;
+     if (native_idle_preload &&
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -6,6 +6,8 @@
+
+ static bool native_event_admission;
+ static unsigned int native_idle_preload;
++static bool native_idle_marker;
++module_param(native_idle_marker, bool, 0400);
+ module_param(native_idle_preload, uint, 0400);
+ static bool native_route_owner;
+ module_param(native_route_owner, bool, 0400);
+@@ -389,7 +391,7 @@
+  * trial before another command or report can be issued. */
+ extern size_t ftm_preload_size(void);
+ extern u32 ftm_geometry_image(u32 width_config);
+-extern int ftm_preload_start(void *state, u32 image);
++extern int ftm_preload_start(void *state, u32 image, u32 mark);
+ extern int ftm_preload_step(void *state, void *ctx, u32 units, u32 *polls);
+
+ #define IDLE_WORDS 13
+@@ -575,12 +577,13 @@
+ {
+     struct idle_batch_context batch = { .native = ctx };
+     int rc;
++    idle_preload.version = native_idle_marker ? 2 : 1;
+     idle_preload.mode = native_idle_preload;
+     idle_preload.start_ns = ktime_get_ns();
+     batch.deadline = idle_preload.start_ns + 3000000000ULL;
+     batch.state = kzalloc(ftm_preload_size(), GFP_KERNEL);
+     if (!batch.state) return -ENOMEM;
+-    rc = ftm_preload_start(batch.state, native_idle_preload);
++    rc = ftm_preload_start(batch.state, native_idle_preload, native_idle_marker);
+     if (rc) goto done;
+     idle_ready = 0;
+     idle_preload_active = true;
+@@ -589,7 +592,7 @@
+         cond_resched();
+     } while (rc == 0);
+     idle_preload_active = false;
+-    if (rc > 0 && (rc != native_idle_preload || idle_preload.verified_writes != 4032))
++    if (rc > 0 && (rc != native_idle_preload || idle_preload.verified_writes != 4032 + 3 * native_idle_marker))
+         rc = -EIO;
+ done:
+     kfree(batch.state);
+--- a/native.rs
++++ b/native.rs
+@@ -422,7 +422,7 @@
+ // bounded command/poll sequence as the report owner. The C backend checks
+ // the idle PHY and restricts writes to the original indexed port; this
+ // does not create a production ownership or residency certificate.
+-use wireless_mt7925::ftm::engine::{CoefficientIo, CoefficientProgram};
++use wireless_mt7925::ftm::engine::{Coefficient, CoefficientIo, CoefficientProgram, CoefficientSequence, CoefficientUpload};
+
+ unsafe extern "C" {
+     fn ftm_idle_read(ctx: *mut c_void, addr: u32, result: *mut u32) -> i32;
+@@ -462,6 +462,8 @@
+
+ struct PreloadState {
+     program: CoefficientProgram,
++    marker: Option<CoefficientSequence<core::iter::Once<Coefficient>>>,
++    program_done: bool,
+     polls: u32,
+ }
+
+@@ -469,7 +471,7 @@
+ extern "C" fn ftm_preload_size() -> usize { size_of::<PreloadState>() }
+
+ #[unsafe(no_mangle)]
+-unsafe extern "C" fn ftm_preload_start(state: *mut PreloadState, image: u32) -> i32 {
++unsafe extern "C" fn ftm_preload_start(state: *mut PreloadState, image: u32, mark: u32) -> i32 {
+     let (width, primary) = match image {
+         1 => (0, 0),
+         2 => (1, 1),
+@@ -478,7 +480,21 @@
+     let Some(program) = CoefficientProgram::new(width, primary) else { return -22 };
+     let expected = if image == 1 { CoefficientImage::Normal } else { CoefficientImage::Inverted };
+     if program.image() != expected { return -22; }
+-    unsafe { ptr::write(state, PreloadState { program, polls: 30_000 }); }
++    let marker = match mark {
++        0 => None,
++        1 => {
++            // e0061684 uses an explicit index for these final 224
++            // commands, unlike the auto-incremented differential rows.
++            // Reissue one exact nonzero coefficient at its original
++            // index; do not mutate the image or invent a selector mode.
++            let Some(coefficient) = CoefficientUpload::new(width, primary)
++                .and_then(|mut source| source.nth(1120)) else { return -22 };
++            if coefficient.index != 224 || coefficient.value == 0 { return -22; }
++            Some(CoefficientSequence::new(core::iter::once(coefficient)))
++        }
++        _ => return -22,
++    };
++    unsafe { ptr::write(state, PreloadState { program, marker, program_done: false, polls: 30_000 }); }
+     0
+ }
+
+@@ -488,13 +504,29 @@
+     let s = unsafe { &mut *state };
+     let mut io = IdleIo(ctx);
+     for _ in 0..units {
+-        let result = s.program.step(&mut io, &mut s.polls);
+-        unsafe { *polls = s.polls; }
+-        match result {
+-            Ok(None) => {}
+-            Ok(Some(CoefficientImage::Normal)) => return 1,
+-            Ok(Some(CoefficientImage::Inverted)) => return 2,
+-            Err(error) => return fault(error),
++        if s.program_done {
++            let Some(marker) = &mut s.marker else { return -22 };
++            let result = marker.step(&mut io, &mut s.polls);
++            unsafe { *polls = s.polls; }
++            match result {
++                Ok(false) => {}
++                Ok(true) => return match s.program.image() {
++                    CoefficientImage::Normal => 1,
++                    CoefficientImage::Inverted => 2,
++                },
++                Err(error) => return fault(error),
++            }
++        } else {
++            let result = s.program.step(&mut io, &mut s.polls);
++            unsafe { *polls = s.polls; }
++            match result {
++                Ok(None) => {}
++                Ok(Some(image)) => {
++                    if s.marker.is_some() { s.program_done = true; }
++                    else { return match image { CoefficientImage::Normal => 1, CoefficientImage::Inverted => 2 }; }
++                }
++                Err(error) => return fault(error),
++            }
+         }
+     }
+     0

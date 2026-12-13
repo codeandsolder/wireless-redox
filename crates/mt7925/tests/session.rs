@@ -2,7 +2,7 @@
 use core::num::NonZeroU64;
 use wireless_mt7925::{
     mcu::{Command, Error as WireError, Operation, Response},
-    session::{Epoch, Error, Ingress, Reply, Session},
+    session::{CommandAdmission, Epoch, Error, Ingress, Reply, Session},
 };
 
 const EPOCH: Epoch = Epoch {
@@ -198,5 +198,76 @@ fn explicit_event_match_and_short_patch() -> Result<(), Error> {
             response: Response::PatchStatus(2)
         }
     );
+    Ok(())
+}
+
+#[test]
+fn ftm_excludes_ordinary_commands_and_hif_until_exact_release() -> Result<(), Error> {
+    let mut gate = CommandAdmission::new(EPOCH);
+    let first = gate.reserve_ftm(EPOCH, NonZeroU64::MIN)?;
+    assert!(!gate.ordinary());
+    assert!(!gate.suspended());
+    assert!(gate.ftm_current(first));
+    assert!(!gate.tx_allowed(None));
+    assert!(gate.tx_allowed(Some(first)));
+    assert_eq!(gate.suspend(), Err(Error::Busy));
+    assert_eq!(gate.resume(), Err(Error::WrongTicket));
+    assert_eq!(gate.reserve_ftm(EPOCH, NonZeroU64::MIN), Err(Error::Busy));
+    gate.release_ftm(first)?;
+    assert!(gate.ordinary());
+    assert!(!gate.ftm_current(first));
+    assert_eq!(
+        gate.reserve_ftm(EPOCH, NonZeroU64::MIN),
+        Err(Error::WrongTicket)
+    );
+
+    gate.suspend()?;
+    assert!(!gate.ordinary());
+    assert!(gate.suspended());
+    assert!(!gate.tx_allowed(None));
+    assert!(!gate.tx_allowed(Some(first)));
+    assert_eq!(gate.release_ftm(first), Err(Error::WrongTicket));
+    assert_eq!(gate.reserve_ftm(EPOCH, NonZeroU64::MAX), Err(Error::Busy));
+    gate.resume()?;
+    let second = gate.reserve_ftm(EPOCH, NonZeroU64::MAX)?;
+    assert_eq!(gate.release_ftm(first), Err(Error::WrongTicket));
+    assert!(gate.ftm_current(second));
+    assert!(gate.tx_allowed(Some(second)));
+    assert!(!gate.tx_allowed(Some(first)));
+    gate.release_ftm(second)?;
+    assert!(gate.ordinary());
+    Ok(())
+}
+
+#[test]
+fn terminal_close_and_boot_identity_prevent_reopening() -> Result<(), Error> {
+    let other = Epoch {
+        generation: NonZeroU64::MAX,
+        ..EPOCH
+    };
+    let mut gate = CommandAdmission::new(EPOCH);
+    assert_eq!(
+        gate.reserve_ftm(other, NonZeroU64::MIN),
+        Err(Error::WrongEpoch)
+    );
+    let ticket = gate.reserve_ftm(EPOCH, NonZeroU64::MIN)?;
+    gate.close();
+    assert!(!gate.ordinary());
+    assert!(!gate.ftm_current(ticket));
+    assert!(!gate.tx_allowed(None));
+    assert!(!gate.tx_allowed(Some(ticket)));
+    assert_eq!(gate.release_ftm(ticket), Err(Error::WrongTicket));
+    assert_eq!(gate.resume(), Err(Error::WrongTicket));
+    assert_eq!(gate.reserve_ftm(EPOCH, NonZeroU64::MAX), Err(Error::Busy));
+
+    let mut next = CommandAdmission::new(other);
+    let fresh = next.reserve_ftm(other, NonZeroU64::MIN)?;
+    assert_eq!(next.release_ftm(ticket), Err(Error::WrongTicket));
+    assert!(next.ftm_current(fresh));
+    next.release_ftm(fresh)?;
+    next.suspend()?;
+    next.close();
+    assert_eq!(next.resume(), Err(Error::WrongTicket));
+    assert!(!next.ordinary());
     Ok(())
 }

@@ -257,14 +257,10 @@ impl<P: Frontend<Account = Account>> Doorbell<'_, '_, P> {
         radio: &mut Radio<CpuPacket>,
         resolve: impl FnMut(Route) -> dispatch::Result<(&'a Peer<K>, &'a mlme::Station)>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
-        self.live.publish_tx(&mut SharedBatch::new(
-            registry,
-            rf,
-            radio,
-            self.receipts,
-            self.clock.ms,
-            resolve,
-        ))
+        self.live.publish_tx(
+            None,
+            &mut SharedBatch::new(registry, rf, radio, self.receipts, self.clock.ms, resolve),
+        )
     }
 }
 
@@ -638,7 +634,7 @@ where
         slot: &mut Slot,
         receipts: &mut KVVec<station::Publication>,
     ) -> Pass {
-        let capacity = match live.netdev_capacity() {
+        let capacity = match live.netdev_capacity(None) {
             Ok(0) => return Pass::Retry,
             Ok(capacity) => capacity,
             Err(error) if error == EIO => return Pass::Fault,

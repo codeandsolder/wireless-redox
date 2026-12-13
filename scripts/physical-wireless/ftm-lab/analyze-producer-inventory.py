@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Analyze revision-qualified stock producer observations, not a producer fence."""
+import argparse
+import hashlib
+import json
+import re
+import struct
+from collections import Counter
+from pathlib import Path
+
+# BTF/pahole verified: 16-byte timestamps, 148-byte words, 4-byte tail padding.
+RECORD = struct.Struct("<QQ37I4x")
+EXPECTED_FIRMWARE = [
+    "23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120",
+    "8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1",
+]
+
+def records(raw):
+    if not raw or len(raw) % RECORD.size:
+        raise ValueError(f"invalid record extent {len(raw)}")
+    rows = []
+    prev = 0
+    for start, end, *v in RECORD.iter_unpack(raw):
+        if not prev <= start <= end:
+            raise ValueError("non-monotonic observation interval")
+        prev = end
+        coherent = (
+            v[0] == v[35] and v[1] == v[36]
+            and v[2:4] == v[33:35] and v[17:19] == v[31:33]
+        )
+        bands = struct.pack("<7I", *v[24:31])
+        rows.append({
+            "start": start, "end": end, "coherent": coherent,
+            "state": v[4], "peer": v[5], "route": v[0],
+            "callbacks": v[2:4], "callbacks_after": v[33:35],
+            "filter": [v[17], (v[18] >> 16) & 255],
+            "filter_after": [v[31], (v[32] >> 16) & 255],
+            "band_modes": [bands[0], bands[14]],
+            "bands": [bands[1], bands[15]],
+        })
+    return rows
+
+def summarize(rows):
+    stable = [r for r in rows if r["coherent"]]
+    return {
+        "samples": len(rows),
+        "bracket_coherent": len(stable),
+        "max_read_ns": max((r["end"] - r["start"] for r in rows), default=0),
+        "max_inter_sample_ns": max((b["start"]-a["end"] for a,b in zip(rows,rows[1:])), default=0),
+        "callbacks_nonzero_before_or_after": sum(any(r["callbacks"]+r["callbacks_after"]) for r in rows),
+        "filter_nonzero_before_or_after": sum(any(r["filter"]+r["filter_after"]) for r in rows),
+        "band_mode_1_samples": sum(1 in r["band_modes"] for r in rows),
+        "coherent_states": dict(Counter(f"{r['state']}:{r['peer']}" for r in stable)),
+        "coherent_routes": dict(Counter(hex(r["route"]) for r in stable)),
+        "coherent_band_modes": dict(Counter(str(r["band_modes"]) for r in stable)),
+        "coherent_callbacks": dict(Counter(str([hex(x) for x in r["callbacks"]]) for r in stable)),
+        "coherent_filters": dict(Counter(str(r["filter"]) for r in stable)),
+    }
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("capture", type=Path)
+    parser.add_argument("expected_module_sha256")
+    args = parser.parse_args()
+    p = args.capture
+    if (p/"module-sha256.txt").read_text().strip() != args.expected_module_sha256:
+        raise ValueError("wrong module")
+    if (p/"kernel.txt").read_text().strip() != "7.4.0-rc1-2-cachyos-rc":
+        raise ValueError("wrong kernel")
+    if [line.split()[0] for line in (p/"firmware-sha256.txt").read_text().splitlines()] != EXPECTED_FIRMWARE:
+        raise ValueError("wrong firmware")
+    log = (p/"wyse-dmesg.txt").read_text()
+    sends = list(re.finditer(r"ftm_active: send_ns=(\d+) command=",log))
+    if not sends:
+        raise ValueError("missing command")
+    log = log[sends[-1].start():]
+    send = int(sends[-1][1])
+    reply = re.search(r"ftm_active: reply_ns=(\d+) rc=0 len=\d+", log)
+    status = re.search(r"ftm_active: samples=(\d+) capture_error=0 command_rc=0", log)
+    if not reply or not status:
+        raise ValueError("incomplete exchange")
+    reply = int(reply[1])
+    raw = (p/"snapshots.bin").read_bytes()
+    rows = records(raw)
+    if len(rows) != int(status[1]) or not rows[0]["end"] <= send <= reply <= rows[-1]["end"]:
+        raise ValueError("incomplete sampling interval")
+    def stat(file):
+        return {name: int(n) for name,n in re.findall(r"^\s*([^\r\n]+?) num (\d+)$", (p/file).read_text(), re.M)}
+    before, after = stat("responder-before.txt"), stat("responder-after.txt")
+    deltas = {key: after[key]-value for key,value in before.items() if key in after}
+    return {
+        "capture": p.name, "module_sha256": args.expected_module_sha256,
+        "snapshots_sha256": hashlib.sha256(raw).hexdigest(),
+        "command_duration_ns": reply-send,
+        "sample_duration_ns": rows[-1]["end"]-rows[0]["start"],
+        "responder_deltas": deltas,
+        "all": summarize(rows),
+        "pre": summarize([r for r in rows if r["end"] <= send]),
+        "command": summarize([r for r in rows if r["start"] >= send and r["end"] <= reply]),
+        "active_state_6": summarize([r for r in rows if r["state"] == 6]),
+        "post_idle": summarize([r for r in rows if r["start"] >= reply and r["state"] == 1 and r["peer"] == 255]),
+        "limitation": "Bracket-coherent observations are sampled values, not an MCU/DMA exclusion fence.",
+    }
+
+if __name__ == "__main__":
+    print(json.dumps(main(), indent=2))

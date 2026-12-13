@@ -209,6 +209,8 @@ pub enum Error<E> {
     Mapping(MappingError),
     /// Previous remap restoration failed; recovery is required.
     Faulted,
+    /// A bounded mapping scope already owns the selectors.
+    ScopeActive,
     /// Bus access failed during selector setup or the target operation.
     Io(E),
     /// Selector readback does not match the requested mapping.
@@ -229,14 +231,117 @@ pub enum Error<E> {
     },
     /// Read-modify-write value sets bits outside the supplied mask.
     ValueOutsideMask,
+    /// A page aperture did not reproduce distinct, stable exact register reads.
+    PageMismatch,
 }
 
-/// Exclusive register owner that restores dynamic remaps after each access.
+#[derive(Debug, Default)]
+struct Selector {
+    original: Option<u32>,
+    selected: Option<u32>,
+    dirty: bool,
+}
+
+impl Selector {
+    fn save<B: Io>(&mut self, io: &mut B, offset: u32) -> Result<u32, Error<B::Error>> {
+        if let Some(value) = self.original {
+            return Ok(value);
+        }
+        let value = io.read32(offset).map_err(Error::Io)?;
+        self.original = Some(value);
+        Ok(value)
+    }
+
+    fn select<B: Io>(
+        &mut self,
+        io: &mut B,
+        offset: u32,
+        value: u32,
+        mask: u32,
+    ) -> Result<(), Error<B::Error>> {
+        if self.selected == Some(value) {
+            return Ok(());
+        }
+        // An unsuccessful write can have reached the device. Retain the
+        // original and invalidate the selection before attempting it.
+        self.dirty = true;
+        self.selected = None;
+        io.write32(offset, value).map_err(Error::Io)?;
+        let observed = io.read32(offset).map_err(Error::Io)?;
+        if observed & mask != value & mask {
+            return Err(Error::SelectMismatch {
+                expected: value & mask,
+                observed: observed & mask,
+            });
+        }
+        self.selected = Some(value);
+        Ok(())
+    }
+
+    fn restoration(&self) -> Option<u32> {
+        self.original.filter(|_| self.dirty)
+    }
+}
+
+/// Read-only qualification of the page aperture under the original
+/// serialized register owner. Only the owning physical session may retain
+/// this token; a new session must qualify its own aperture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct L2Page(u32);
+
+#[derive(Debug, Default)]
+struct Scope {
+    l1: Selector,
+    l2: Selector,
+    page: Option<L2Page>,
+}
+
+impl Scope {
+    fn offset<B: Io>(&mut self, io: &mut B, mapping: Mapping) -> Result<u32, Error<B::Error>> {
+        let (selector, offset, l2) = match mapping {
+            Mapping::Direct(offset) => return Ok(offset),
+            Mapping::Level1 { selector, offset } => (selector, offset, None),
+            Mapping::Level2 { address } => {
+                if let Some(L2Page(base)) = self.page
+                    && address & L1_MASK == base
+                {
+                    (L2_L1_VALUE, APERTURE + (address & !L1_MASK), Some(base))
+                } else {
+                    (L2_L1_VALUE, APERTURE, Some(address))
+                }
+            }
+        };
+        let original = self.l1.save(io, L1_SELECTOR)?;
+        if l2.is_some() {
+            self.l2.save(io, L2_SELECTOR)?;
+        }
+        self.l1
+            .select(io, L1_SELECTOR, (original & !L1_MASK) | selector, L1_MASK)?;
+        if let Some(address) = l2 {
+            self.l2.select(io, L2_SELECTOR, address, u32::MAX)?;
+        }
+        Ok(offset)
+    }
+}
+
+// On hosted unwinding, restore the selectors as well. If restoration
+// itself fails, Registers retains its sticky physical fault.
+struct RestoreScope<'a, B: Io>(&'a mut Registers<B>);
+
+impl<B: Io> Drop for RestoreScope<'_, B> {
+    fn drop(&mut self) {
+        let _ = self.0.finish_scope();
+    }
+}
+
+/// Exclusive register owner; dynamic remaps restore after each ordinary
+/// access or at the end of one explicitly bounded scope.
 #[derive(Debug)]
 pub struct Registers<B> {
     io: B,
     bar_bytes: u64,
     faulted: bool,
+    scope: Option<Scope>,
 }
 
 impl<B: Io> Registers<B> {
@@ -247,6 +352,7 @@ impl<B: Io> Registers<B> {
             io,
             bar_bytes,
             faulted: false,
+            scope: None,
         }
     }
 
@@ -260,18 +366,6 @@ impl<B: Io> Registers<B> {
     #[must_use = "retain the platform BAR owner during recovery"]
     pub fn into_backend(self) -> B {
         self.io
-    }
-
-    fn set_l1(&mut self, value: u32) -> Result<(), Error<B::Error>> {
-        self.io.write32(L1_SELECTOR, value).map_err(Error::Io)?;
-        let observed = self.io.read32(L1_SELECTOR).map_err(Error::Io)?;
-        if observed & L1_MASK != value & L1_MASK {
-            return Err(Error::SelectMismatch {
-                expected: value & L1_MASK,
-                observed: observed & L1_MASK,
-            });
-        }
-        Ok(())
     }
 
     fn restore(&mut self, l1: u32, l2: Option<u32>) -> Result<(), Error<B::Error>> {
@@ -316,6 +410,106 @@ impl<B: Io> Registers<B> {
         result
     }
 
+    fn finish_scope(&mut self) -> Result<(), Error<B::Error>> {
+        let Some(scope) = self.scope.take() else {
+            return Ok(());
+        };
+        if let Some(l1) = scope.l1.restoration() {
+            self.restore(l1, scope.l2.restoration())?;
+        }
+        Ok(())
+    }
+
+    /// Retain the verified dynamic mappings only during one bounded,
+    /// exclusively serialized operation. Direct registers remain available;
+    /// every changed selector is verified before accessing its aperture.
+    /// Restore the exact original selectors on success or error, and
+    /// override an operation result with any restoration failure. No lock
+    /// or device ownership may be released inside the operation.
+    ///
+    /// # Errors
+    /// A nested scope, previously faulted owner, operation error or
+    /// failed restoration. Restoration failure requires device recovery.
+    pub fn scoped<R, E: From<Error<B::Error>>>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<R, E>,
+    ) -> Result<R, E> {
+        self.scoped_with_page(None, operation)
+    }
+
+    /// Use a previously qualified page only within this serialized scope.
+    /// The caller retains the original device and physical session.
+    pub(crate) fn scoped_with_page<R, E: From<Error<B::Error>>>(
+        &mut self,
+        page: Option<L2Page>,
+        operation: impl FnOnce(&mut Self) -> Result<R, E>,
+    ) -> Result<R, E> {
+        if self.faulted {
+            return Err(Error::Faulted.into());
+        }
+        if self.scope.is_some() {
+            return Err(Error::ScopeActive.into());
+        }
+        if page.is_some() {
+            check_bar(APERTURE + APERTURE_BYTES - 4, self.bar_bytes)
+                .map_err(|error| E::from(Error::Mapping(error)))?;
+        }
+        self.scope = Some(Scope {
+            page,
+            ..Scope::default()
+        });
+        let scope = RestoreScope(self);
+        let result = operation(scope.0);
+        scope.0.finish_scope().map_err(E::from)?;
+        result
+    }
+
+    /// Establish a page mapping using two independently addressed,
+    /// distinct, stable read-only witnesses. Compare exact reads before
+    /// and after the offset reads; never write through an unproven alias.
+    /// The owning session must still verify the original physical latch
+    /// before and after this probe. The caller already owns a bounded
+    /// scope, which restores selectors even when qualification fails.
+    pub(crate) fn qualify_l2_page(
+        &mut self,
+        witnesses: [u32; 2],
+    ) -> Result<L2Page, Error<B::Error>> {
+        let [a, b] = witnesses;
+        let base = a & L1_MASK;
+        if a == b
+            || b & L1_MASK != base
+            || witnesses.iter().any(|&address| {
+                map(Address::Physical(address), self.bar_bytes) != Ok(Mapping::Level2 { address })
+            })
+            || self.scope.as_ref().is_none_or(|scope| scope.page.is_some())
+        {
+            return Err(Error::PageMismatch);
+        }
+        check_bar(APERTURE + APERTURE_BYTES - 4, self.bar_bytes).map_err(Error::Mapping)?;
+        let read_witnesses = |registers: &mut Self| {
+            Ok::<_, Error<B::Error>>([
+                registers.read(Address::Physical(a))?,
+                registers.read(Address::Physical(b))?,
+            ])
+        };
+        let exact = read_witnesses(self)?;
+        if exact[0] == exact[1] || exact.contains(&u32::MAX) {
+            return Err(Error::PageMismatch);
+        }
+        let page = L2Page(base);
+        self.scope.as_mut().ok_or(Error::ScopeActive)?.page = Some(page);
+        let offset = read_witnesses(self);
+        // Never keep a candidate page on a failed or incomplete probe.
+        self.scope.as_mut().ok_or(Error::ScopeActive)?.page = None;
+        let offset = offset?;
+        let after = read_witnesses(self)?;
+        if exact != offset || exact != after {
+            return Err(Error::PageMismatch);
+        }
+        self.scope.as_mut().ok_or(Error::ScopeActive)?.page = Some(page);
+        Ok(page)
+    }
+
     fn access<R>(
         &mut self,
         address: Address,
@@ -325,34 +519,18 @@ impl<B: Io> Registers<B> {
             return Err(Error::Faulted);
         }
         let mapping = map(address, self.bar_bytes).map_err(Error::Mapping)?;
-        let (selector, offset, l2) = match mapping {
-            Mapping::Direct(offset) => return operation(&mut self.io, offset).map_err(Error::Io),
-            Mapping::Level1 { selector, offset } => (selector, offset, None),
-            Mapping::Level2 { address } => (L2_L1_VALUE, APERTURE, Some(address)),
-        };
-        let old_l1 = self.io.read32(L1_SELECTOR).map_err(Error::Io)?;
-        let old_l2 = if l2.is_some() {
-            Some(self.io.read32(L2_SELECTOR).map_err(Error::Io)?)
-        } else {
-            None
-        };
-        let selected = self.set_l1((old_l1 & !L1_MASK) | selector);
-        let result = selected.and_then(|()| {
-            if let Some(address) = l2 {
-                self.io.write32(L2_SELECTOR, address).map_err(Error::Io)?;
-                // Readback both verifies the target and drains posted writes.
-                let observed = self.io.read32(L2_SELECTOR).map_err(Error::Io)?;
-                if observed != address {
-                    return Err(Error::SelectMismatch {
-                        expected: address,
-                        observed,
-                    });
-                }
-            }
-            operation(&mut self.io, offset).map_err(Error::Io)
-        });
-        self.restore(old_l1, old_l2)?;
-        result
+        if let Mapping::Direct(offset) = mapping {
+            return operation(&mut self.io, offset).map_err(Error::Io);
+        }
+        if let Some(scope) = &mut self.scope {
+            let offset = scope.offset(&mut self.io, mapping)?;
+            return operation(&mut self.io, offset).map_err(Error::Io);
+        }
+        self.scoped(|registers| {
+            let scope = registers.scope.as_mut().ok_or(Error::ScopeActive)?;
+            let offset = scope.offset(&mut registers.io, mapping)?;
+            operation(&mut registers.io, offset).map_err(Error::Io)
+        })
     }
 
     /// Read through a checked fixed or scoped dynamic mapping.

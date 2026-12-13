@@ -1,0 +1,18 @@
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -18 +18 @@
+-[[ "$repeat" == 7 ]]
++[[ "$repeat" == 0 && "$frames" == 1 && "$shadow" == 0 && "$event" == 1 ]]
+@@ -107 +107 @@
+-module=/home/jan/build/wireless-redox/quality/ftm-rx-20261211-0822/event-module/ftm_active_fast.ko
++module=/home/jan/build/wireless-redox/quality/ftm-rx-20261211-0943/route-module/ftm_active_fast.ko
+@@ -116,0 +117,3 @@
++wyse 'set -o pipefail; zstd -dc /usr/lib/firmware/mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin.zst | sha256sum; zstd -dc /usr/lib/firmware/mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin.zst | sha256sum' >"$out/firmware-sha256.txt"
++[[ $(cat "$out/firmware-sha256.txt") == $'23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120  -\n8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1  -' ]]
++
+@@ -143 +146 @@
+-wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat lean_admission=1 native_event_admission=$event" 2>&1 | tee "$out/insmod.txt"
++wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat lean_admission=1 native_event_admission=$event native_route_owner=1" 2>&1 | tee "$out/insmod.txt"
+@@ -173,0 +177,2 @@
++ wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/retire-events' >"$out/retire-events.bin"
++

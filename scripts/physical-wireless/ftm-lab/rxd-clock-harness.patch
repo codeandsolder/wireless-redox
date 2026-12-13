@@ -1,0 +1,53 @@
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -30,0 +31,2 @@
++phy=$(wyse 'basename "$(readlink -f /sys/class/net/wlp2s0/phy80211)"')
++[[ "$phy" =~ ^phy[0-9]+$ ]]
+@@ -93 +95 @@
+-module=/home/jan/analysis/mt7925-ftm-20261207/timing-handoff/engine-ownership/native-module/ftm_active_fast.ko
++module=../native-module/ftm_active_fast.ko
+@@ -99 +101 @@
+-wyse 'ethtool -i wlp2s0; sudo -n cat /sys/kernel/debug/ieee80211/phy0/mt76/runtime-pm; sudo -n cat /sys/kernel/debug/ieee80211/phy0/mt76/deep-sleep' | tee "$out/driver-before.txt"
++wyse "ethtool -i wlp2s0; sudo -n cat /sys/kernel/debug/ieee80211/$phy/mt76/runtime-pm; sudo -n cat /sys/kernel/debug/ieee80211/$phy/mt76/deep-sleep" | tee "$out/driver-before.txt"
+@@ -103 +105 @@
+-wyse 'test ! -e /sys/class/net/ftmhost && sudo -n iw phy phy0 interface add ftmhost type monitor'
++wyse "test ! -e /sys/class/net/ftmhost && sudo -n iw phy $phy interface add ftmhost type monitor"
+@@ -121 +123 @@
+-wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat" 2>&1 | tee "$out/insmod.txt"
++wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat lean_admission=1 event_admission=1 clock_bridge=1" 2>&1 | tee "$out/insmod.txt"
+@@ -126,0 +129,2 @@
++ wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/clock-bridge' >"$out/clock-bridge.bin"
++ wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/clock-status' >"$out/clock-status.bin"
+@@ -139,0 +144 @@
++  wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/retire-events' >"$out/retire-events.bin"
+@@ -157 +162 @@
+-wyse 'iw dev wlp2s0 link; ethtool -i wlp2s0; sudo -n cat /sys/kernel/debug/ieee80211/phy0/mt76/runtime-pm; sudo -n cat /sys/kernel/debug/ieee80211/phy0/mt76/deep-sleep' | tee "$out/driver-after.txt"
++wyse "iw dev wlp2s0 link; ethtool -i wlp2s0; sudo -n cat /sys/kernel/debug/ieee80211/$phy/mt76/runtime-pm; sudo -n cat /sys/kernel/debug/ieee80211/$phy/mt76/deep-sleep" | tee "$out/driver-after.txt"
+--- a/test-leased-engine-stock-control.sh
++++ b/test-leased-engine-stock-control.sh
+@@ -24,0 +25,2 @@
++phy=$(wyse 'basename "$(readlink -f /sys/class/net/wlp2s0/phy80211)"')
++[[ "$phy" =~ ^phy[0-9]+$ ]]
+@@ -87 +89 @@
+-module=/home/jan/analysis/mt7925-ftm-20261207/timing-handoff/engine-ownership/native-module/ftm_active_fast.ko
++module=../native-module/ftm_active_fast.ko
+@@ -93 +95 @@
+-wyse 'ethtool -i wlp2s0; sudo -n cat /sys/kernel/debug/ieee80211/phy0/mt76/runtime-pm; sudo -n cat /sys/kernel/debug/ieee80211/phy0/mt76/deep-sleep' | tee "$out/driver-before.txt"
++wyse "ethtool -i wlp2s0; sudo -n cat /sys/kernel/debug/ieee80211/$phy/mt76/runtime-pm; sudo -n cat /sys/kernel/debug/ieee80211/$phy/mt76/deep-sleep" | tee "$out/driver-before.txt"
+@@ -97 +99 @@
+-wyse 'test ! -e /sys/class/net/ftmhost && sudo -n iw phy phy0 interface add ftmhost type monitor'
++wyse "test ! -e /sys/class/net/ftmhost && sudo -n iw phy $phy interface add ftmhost type monitor"
+@@ -115 +117 @@
+-wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=0 native_hold_first_ms=$hold" 2>&1 | tee "$out/insmod.txt"
++wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=0 native_hold_first_ms=$hold clock_bridge=1" 2>&1 | tee "$out/insmod.txt"
+@@ -120,0 +123,2 @@
++ wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/clock-bridge' >"$out/clock-bridge.bin"
++ wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/clock-status' >"$out/clock-status.bin"
+@@ -131 +135 @@
+-wyse 'iw dev wlp2s0 link; ethtool -i wlp2s0; sudo -n cat /sys/kernel/debug/ieee80211/phy0/mt76/runtime-pm; sudo -n cat /sys/kernel/debug/ieee80211/phy0/mt76/deep-sleep' | tee "$out/driver-after.txt"
++wyse "iw dev wlp2s0 link; ethtool -i wlp2s0; sudo -n cat /sys/kernel/debug/ieee80211/$phy/mt76/runtime-pm; sudo -n cat /sys/kernel/debug/ieee80211/$phy/mt76/deep-sleep" | tee "$out/driver-after.txt"
+--- a/run-stock-condition.sh
++++ b/run-stock-condition.sh
+@@ -44 +44 @@
+-bash test-leased-engine-stock-control.sh monitor "${1:-6}" "${2:-31}" "${3:-100}" 0 0
++bash test-leased-engine-stock-control.sh monitor "${1:-6}" "${2:-31}" "${3:-100}" "${4:-0}" "${5:-0}" 0

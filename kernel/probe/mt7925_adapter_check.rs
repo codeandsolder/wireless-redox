@@ -439,11 +439,11 @@ mod lifecycle_check {
         key: Option<wireless_mac80211::rx_security::KeyEpoch>,
         grants: &[wireless_mt7925::tx_admission::Grant],
     ) -> core::result::Result<token::Ticket, mt7925_mac::SubmitFailure<()>> {
-        live.stage_mac(packet, policy, key, grants, |_, _| Ok(()))
+        live.stage_mac(None, packet, policy, key, grants, |_, _| Ok(()))
     }
 
     fn publish(live: &Live<'_>) -> core::result::Result<usize, tx::Error<Error>> {
-        live.publish_tx(&mut ())
+        live.publish_tx(None, &mut ())
     }
 
     unsafe fn suspend(live: &mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> {
@@ -695,9 +695,10 @@ mod lifecycle_check {
         now_ms: u64,
         resolve: Resolve<'a>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
-        live.publish_tx(&mut scheduled::SharedBatch::new(
-            registry, rf, radio, scratch, now_ms, resolve,
-        ))
+        live.publish_tx(
+            None,
+            &mut scheduled::SharedBatch::new(registry, rf, radio, scratch, now_ms, resolve),
+        )
     }
 
     #[used]
@@ -1141,3 +1142,66 @@ mod worker_check {
 // Concrete code-generation qualification of the complete shared TX pump.
 #[path = "mt7925_pump_check.rs"]
 mod pump_check;
+
+// Force code generation of the original physical FTM adapter. This is
+// compilation evidence, never a hardware session or capability grant.
+mod production_ftm_check {
+    use super::{
+        lifecycle_check::Diagnostic, mt7925_driver::Live, mt7925_production::ftm::Session,
+    };
+    use core::num::{NonZeroU32, NonZeroU64};
+    use kernel::prelude::*;
+    use wireless_ieee80211::frame::Frame;
+    use wireless_mac80211::{ranging::ExchangeId, telemetry::Stamp};
+    use wireless_mt7925::{
+        ftm::{TimingReport, engine::RetiredReport, ingress, route::Snapshot},
+        mac_rx::Metadata,
+        regulatory::Permit,
+        session::Epoch,
+    };
+    #[used]
+    static RESERVE: fn(&mut Live<'_, Diagnostic>, Permit, ingress::Session) -> Result<Session> =
+        Session::reserve::<Diagnostic>;
+    #[used]
+    static START_PRELOAD: fn(&mut Session, &mut Live<'_, Diagnostic>, NonZeroU32) -> Result =
+        Session::start_preload::<Diagnostic>;
+    #[used]
+    static PREINITIALIZE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result<bool> =
+        Session::preinitialize::<Diagnostic>;
+    #[used]
+    static ACTIVATE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result =
+        Session::activate::<Diagnostic>;
+    #[used]
+    static OBSERVE: fn(
+        &mut Session,
+        &mut Live<'_, Diagnostic>,
+        NonZeroU64,
+    ) -> Result<Option<Snapshot>> = Session::observe::<Diagnostic>;
+    #[used]
+    static ADMIT: fn(&mut Session, &mut Live<'_, Diagnostic>, u32) -> Result<ingress::Receipt> =
+        Session::admit::<Diagnostic>;
+    #[used]
+    static FRAME: fn(
+        &mut Session,
+        Epoch,
+        ExchangeId,
+        Stamp,
+        &Metadata,
+        Frame<'_>,
+    ) -> ingress::Signal = Session::capture_frame;
+    #[used]
+    static TMR: fn(&mut Session, Epoch, NonZeroU64, Stamp, TimingReport<'_>) -> ingress::Signal =
+        Session::capture_report;
+    #[used]
+    static DISCONTINUITY: fn(&mut Session, Epoch) -> ingress::Signal =
+        Session::capture_discontinuity;
+    #[used]
+    static SERVICE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result<Option<RetiredReport>> =
+        Session::service::<Diagnostic>;
+    #[used]
+    static RESTORE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result<bool> =
+        Session::restore::<Diagnostic>;
+    #[used]
+    static RELEASE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result =
+        Session::release::<Diagnostic>;
+}

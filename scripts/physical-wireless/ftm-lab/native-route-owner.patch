@@ -1,0 +1,324 @@
+--- a/capture.c
++++ b/capture.c
+@@ -223 +223 @@
+-    return lean_admission && native_measure && native_repeat == 7;
++    return lean_admission && native_measure && (native_repeat == 7 || native_route_owner);
+@@ -330,2 +330,10 @@
+-        writel((route_saved & ~route_mask) | route_value, t->bar + DMA0);
+-        route_ns = ktime_get_ns();
++        if (native_route_owner) {
++            int rc;
++            route_device = ktime_get_ns();
++            native_route_initialized = true;
++            rc = ftm_route_begin(native_ctx.state, &native_ctx, route_device, &route_ns);
++            if (rc) return rc;
++        } else {
++            writel((route_saved & ~route_mask) | route_value, t->bar + DMA0);
++            route_ns = ktime_get_ns();
++        }
+@@ -340 +348 @@
+-    if (route_changed && route_mask == 0x3802 && route_value == 0x1000 &&
++    if (route_changed && !route_restored && route_mask == 0x3802 && route_value == 0x1000 &&
+@@ -388,0 +397,4 @@
++            }
++            if (native_route_owner) {
++                int rc = ftm_route_observe(native_ctx.state, first_latch_ns);
++                if (rc != 1) return rc < 0 ? rc : -ESTALE;
+@@ -407,0 +420,7 @@
++                if (native_route_owner) {
++                    int rc;
++                    native_cap.device = route_device;
++                    rc = ftm_route_admit(native_ctx.state, native_cap.report,
++                        native_cap.frame_ns, native_cap.report_ns, &native_cap.report_serial);
++                    if (rc) return rc;
++                }
+@@ -416,0 +436 @@
++        if (native_route_owner) return -ESTALE;
+@@ -435,0 +456,7 @@
++    if (native_route_owner) {
++        int rc;
++        if (!native_route_initialized || route_restored) return 0;
++        rc = ftm_route_finish(native_ctx.state);
++        if (!rc) WRITE_ONCE(route_restored, true);
++        return rc;
++    }
+@@ -563,0 +591,3 @@
++    if (native_route_owner && (!native_measure || native_repeat || frame_count != 1 ||
++        native_counter_control || native_omit_gate_bit || native_selector_shadow))
++        return -EINVAL;
+@@ -565 +595 @@
+-        (!lean_capture() || !native_measure || native_repeat != 7 ||
++        (!lean_capture() || !native_measure || (native_repeat != 7 && !native_route_owner) ||
+@@ -603 +633 @@
+-        native_ctx.state = kzalloc(ftm_native_size(), GFP_KERNEL);
++        native_ctx.state = kzalloc(native_route_owner ? ftm_route_size() : ftm_native_size(), GFP_KERNEL);
+@@ -680,0 +711 @@
++        (native_route_owner && (pdev->subsystem_vendor != 0x103c || pdev->subsystem_device != 0x8c38)) ||
+@@ -754,0 +786,4 @@
++        if (native_route_owner) {
++            retirement_blob.size = retirement_count * sizeof(retirement_events[0]);
++            debugfs_create_blob("retire-events", 0400, root, &retirement_blob);
++        }
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -7,0 +8,7 @@
++static bool native_route_owner;
++module_param(native_route_owner, bool, 0400);
++static bool native_route_initialized;
++static u64 route_ack_before;
++static u64 route_device;
++static u32 route_l1, route_l2;
++
+@@ -19,0 +27,8 @@
++extern size_t ftm_route_size(void);
++extern int ftm_route_begin(void *state, void *ctx, u64 device, u64 *cutoff);
++extern int ftm_route_observe(void *state, u64 now);
++extern int ftm_route_admit(void *state, const u8 *report, u64 frame_ns, u64 report_ns, u64 *serial);
++extern int ftm_route_step(void *state, u32 units, struct native_output *out,
++    const u32 *phy, const u32 *ancillary, s32 bias, u8 table_gate,
++    const u8 *report, u64 *cutoff);
++extern int ftm_route_finish(void *state);
+@@ -61 +76 @@
+-static void reset_pair_window(void)
++static void reset_pair_window_at(u64 cutoff)
+@@ -65 +80 @@
+-    pair_since_ns = ktime_get_ns();
++    pair_since_ns = cutoff;
+@@ -68,0 +84 @@
++static void reset_pair_window(void) { reset_pair_window_at(ktime_get_ns()); }
+@@ -214 +230 @@
+-    if (!READ_ONCE(route_changed) || !native_measure || !data || len < 16)
++    if (!READ_ONCE(route_changed) || READ_ONCE(route_restored) || !native_measure || !data || len < 16)
+@@ -448,0 +465,84 @@
++/* Raw BAR adapter for the production Registers owner. Trace actual
++ * aperture accesses against the selected address, never synthesize a
++ * successful selector or ACK. */
++int ftm_route_bar_read(void *opaque, u32 offset, u32 *result);
++int ftm_route_bar_write(void *opaque, u32 offset, u32 value);
++u64 ftm_route_now(void);
++u64 ftm_route_now(void) { return ktime_get_ns(); }
++static int route_bar_guard(struct native_context *ctx, u32 offset)
++{
++    if (offset > 0x1ffffc || (offset & 3) ||
++        ctx->dev->fw_assert || ctx->dev->pm.suspended ||
++        !test_bit(MT76_STATE_MCU_RUNNING, &ctx->mdev->phy.state) ||
++        test_bit(MT76_RESET, &ctx->mdev->phy.state) ||
++        test_bit(MT76_MCU_RESET, &ctx->mdev->phy.state))
++        return -ESTALE;
++    return 0;
++}
++static int route_trace(u32 offset, u32 value, u32 op)
++{
++    u32 addr;
++    if (!native_active || (route_l1 & 0xffff0000) != L2_BASE ||
++        offset < WINDOW || offset >= WINDOW + 0x10000)
++        return 0;
++    addr = route_l2 + offset - WINDOW;
++    return native_address(addr) ? native_record(addr, value, op) : 0;
++}
++int ftm_route_bar_read(void *opaque, u32 offset, u32 *result)
++{
++    struct native_context *ctx = opaque;
++    int rc = route_bar_guard(ctx, offset);
++    if (rc) return rc;
++    *result = readl(ctx->bar + offset);
++    if (*result == U32_MAX) return -EIO;
++    if (offset == L1) route_l1 = *result;
++    if (offset == L2) route_l2 = *result;
++    return route_trace(offset, *result, 0);
++}
++int ftm_route_bar_write(void *opaque, u32 offset, u32 value)
++{
++    struct native_context *ctx = opaque;
++    int rc = route_bar_guard(ctx, offset);
++    if (rc) return rc;
++    rc = route_trace(offset, value, 1);
++    if (rc) return rc;
++    if (offset == RMAC0 && (value & BIT(28)))
++        route_ack_before = ktime_get_ns();
++    writel(value, ctx->bar + offset);
++    if (offset == L1) route_l1 = value;
++    if (offset == L2) route_l2 = value;
++    return 0;
++}
++static int route_service_batch(void *opaque)
++{
++    struct native_context *ctx = opaque;
++    u64 begin = ktime_get_ns(), cutoff = 0;
++    int rc;
++    if (begin >= ctx->deadline) return -ETIMEDOUT;
++    native_cap.batches++;
++    rc = ftm_route_step(ctx->state, native_batch_units, &native_result,
++        native_cap.phy, native_cap.ancillary, native_table_bias,
++        native_table_state, native_cap.report, &cutoff);
++    if (rc == 1) {
++        if (!route_ack_before || cutoff < route_ack_before ||
++            retirement_count >= ARRAY_SIZE(retirement_events))
++            return -EIO;
++        native_cap.acked = 1;
++        ack_count++;
++        last_ack_coarse = native_cap.coarse_low;
++        reset_pair_window_at(cutoff);
++        retirement_events[retirement_count++] = (struct retirement_event) {
++            .device = native_cap.device, .serial = native_cap.report_serial,
++            .before_ack_ns = route_ack_before, .verified_ack_ns = cutoff,
++        };
++        /* Single-report experiment: all admitted work is joined. End
++         * this diagnostic route explicitly; firmware owns subsequent RX. */
++        rc = ftm_route_finish(ctx->state);
++        if (rc) return rc;
++        WRITE_ONCE(route_restored, true);
++        rc = 1;
++    }
++    native_cap.max_batch_ns = max(native_cap.max_batch_ns, ktime_get_ns() - begin);
++    return rc;
++}
++
+@@ -872 +972,3 @@
+-    rc = ftm_native_start(native_ctx.state, native_cap.report, sizeof(native_cap.report),
++    if (native_route_owner) {
++        rc = 0;
++    } else rc = ftm_native_start(native_ctx.state, native_cap.report, sizeof(native_cap.report),
+@@ -883 +985 @@
+-        rc = stop_machine(native_batch, &native_ctx, NULL);
++        rc = stop_machine(native_route_owner ? route_service_batch : native_batch, &native_ctx, NULL);
+@@ -949 +1051 @@
+-    if (!counter_control_active() && rc > 0 && !native_cap.acked &&
++    if (!native_route_owner && !counter_control_active() && rc > 0 && !native_cap.acked &&
+--- a/native.rs
++++ b/native.rs
+@@ -285,0 +286,134 @@
++
++// Stock-kernel qualification of the production route, not a second
++// estimator or route implementation. All invocations touching the BAR
++// execute in the existing stop_machine owner with the stock mutex held.
++use wireless_mt7925::{board_policy::{Digests, Identity}, ftm::route, mmio};
++unsafe extern "C" {
++    fn ftm_route_bar_read(ctx: *mut c_void, offset: u32, result: *mut u32) -> i32;
++    fn ftm_route_bar_write(ctx: *mut c_void, offset: u32, value: u32) -> i32;
++    fn ftm_route_now() -> u64;
++}
++struct RawBar(*mut c_void);
++impl mmio::Io for RawBar {
++    type Error = i32;
++    fn read32(&mut self, offset: u32) -> Result<u32, i32> {
++        let mut value = 0;
++        let rc = unsafe { ftm_route_bar_read(self.0, offset, &mut value) };
++        if rc == 0 { Ok(value) } else { Err(rc) }
++    }
++    fn write32(&mut self, offset: u32, value: u32) -> Result<(), i32> {
++        let rc = unsafe { ftm_route_bar_write(self.0, offset, value) };
++        if rc == 0 { Ok(()) } else { Err(rc) }
++    }
++}
++struct RouteState {
++    owner: route::Owner,
++    registers: mmio::Registers<RawBar>,
++    snapshot: Option<route::Snapshot>,
++    transaction: Option<route::Transaction>,
++}
++const ROUTE_SESSION: NonZeroU64 = NonZeroU64::MIN;
++#[unsafe(no_mangle)]
++extern "C" fn ftm_route_size() -> usize { size_of::<RouteState>() }
++#[unsafe(no_mangle)]
++unsafe extern "C" fn ftm_route_begin(state: *mut RouteState, ctx: *mut c_void,
++                                    device: u64, cutoff: *mut u64) -> i32 {
++    let Some(device) = NonZeroU64::new(device) else { return -1 };
++    let epoch = Epoch { device, generation: NonZeroU64::MIN };
++    // This diagnostic is restricted to the known Wyse PCI identity and
++    // uncompressed installed image digests, checked by the harness.
++    let Some(profile) = route::Profile::qualify(epoch, Identity::WYSE, Digests::WYSE) else { return -1 };
++    unsafe { ptr::write(state, RouteState {
++        owner: route::Owner::new(profile),
++        registers: mmio::Registers::new(RawBar(ctx), 0x200000),
++        snapshot: None, transaction: None,
++    }); }
++    let s = unsafe { &mut *state };
++    if s.owner.begin(&mut s.registers, epoch, ROUTE_SESSION, || unsafe { ftm_route_now() }).is_err() {
++        return -2;
++    }
++    let Ok(value) = s.owner.ingress_cutoff(ROUTE_SESSION) else { return -3 };
++    unsafe { *cutoff = value; }
++    0
++}
++#[unsafe(no_mangle)]
++unsafe extern "C" fn ftm_route_observe(state: *mut RouteState, now: u64) -> i32 {
++    let s = unsafe { &mut *state };
++    match s.owner.observe(&mut s.registers, ROUTE_SESSION, now, NonZeroU64::new(5_000_000).unwrap()) {
++        Ok(Some(snapshot)) => { s.snapshot = Some(snapshot); 1 }
++        Ok(None) => 0,
++        Err(_) => -4,
++    }
++}
++#[unsafe(no_mangle)]
++#[inline(never)]
++unsafe extern "C" fn ftm_route_admit(state: *mut RouteState, raw: *const u8,
++                                    frame_ns: u64, report_ns: u64, serial: *mut u64) -> i32 {
++    let s = unsafe { &mut *state };
++    let Some(snapshot) = s.snapshot else { return -5 };
++    let Ok(report) = TimingReport::parse(Span::linear(unsafe { slice::from_raw_parts(raw, 48) })) else { return -6 };
++    let input = report.input();
++    let Some(vector) = input.rx_vector_candidate() else { return -6 };
++    let candidate = Candidate { vector: vector.get(), selector: input.selector,
++        frame_ns, report_ns, frames: 1, reports: 1 };
++    let Ok(tx) = s.owner.admit(ROUTE_SESSION, unsafe { ftm_route_now() }, snapshot,
++        report, [candidate], 30_000) else { return -7 };
++    s.transaction = Some(tx);
++    unsafe { *serial = snapshot.owner().report.get(); }
++    0
++}
++#[unsafe(no_mangle)]
++unsafe extern "C" fn ftm_route_step(state: *mut RouteState, units: u32, output: *mut Output,
++                                    phy: *const u32, ancillary: *const u32, bias: i32,
++                                    table_gate: u8, report: *const u8, cutoff: *mut u64) -> i32 {
++    let s = unsafe { &mut *state };
++    let Some(tx) = s.transaction.as_mut() else { return -8 };
++    let Some(units) = NonZeroU32::new(units) else { return -8 };
++    let result = s.owner.service(&mut s.registers, ROUTE_SESSION, tx, units,
++        |us| unsafe { ftm_lab_delay(us) }, || unsafe { ftm_route_now() });
++    let receipt = match result {
++        Ok(None) => return 0,
++        Ok(Some(receipt)) => receipt,
++        Err(_) => return -9,
++    };
++    s.transaction = None;
++    s.snapshot = None;
++    let (result, history) = receipt.into_parts();
++    let words = unsafe { *phy.cast::<[u32; 8]>() };
++    let Ok(original) = TimingReport::parse(Span::linear(unsafe { slice::from_raw_parts(report, 48) })) else { return -10 };
++    if result.input.report != original.input()
++        || result.input.phy.words != words[..7]
++        || result.input.phy.width_config != words[7]
++        || result.input.ancillary != unsafe { *ancillary.cast::<[u32; 3]>() }
++        || result.input.bias != bias
++        || Some(result.input.table) != TableAdjustment::from_gate(table_gate, None) {
++        return -10;
++    }
++    let Ok(value) = s.owner.ingress_cutoff(ROUTE_SESSION) else { return -11 };
++    unsafe {
++        *cutoff = value;
++        *output = Output { status: 1, cause: 0, cleanup: 0,
++            estimate: i32::from(result.measurement.estimate.raw()),
++            passes: u32::from(result.measurement.passes), stages: u32::from(result.measurement.stages),
++            residual: history.residual().unwrap_or(u32::MAX),
++            reserved: match result.image { CoefficientImage::Normal => 1, CoefficientImage::Inverted => 2 },
++            first: result.correction.pair.first, second: result.correction.pair.second };
++    }
++    1
++}
++#[unsafe(no_mangle)]
++unsafe extern "C" fn ftm_route_finish(state: *mut RouteState) -> i32 {
++    let s = unsafe { &mut *state };
++    if let Some(tx) = s.transaction.as_mut() {
++        if s.owner.cancel(&mut s.registers, ROUTE_SESSION, tx, |us| unsafe { ftm_lab_delay(us) }).is_err() {
++            return -12;
++        }
++        s.transaction = None;
++        s.snapshot = None;
++    } else if let Some(snapshot) = s.snapshot {
++        if s.owner.discard(&mut s.registers, ROUTE_SESSION, snapshot).is_err() { return -13; }
++        s.snapshot = None;
++    }
++    if s.owner.restore(&mut s.registers, ROUTE_SESSION).is_err() { return -14; }
++    0
++}

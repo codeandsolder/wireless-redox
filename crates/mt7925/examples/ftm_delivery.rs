@@ -12,6 +12,11 @@ use std::{
 use wireless_ieee80211::{frame::Frame, ranging::Ftm, scatter::Span};
 use wireless_mt7925::{ftm::TimingReport, mac_rx};
 
+#[path = "support/ftm_clock_bridge.rs"]
+mod clock_bridge;
+#[path = "support/ftm_gate_trace.rs"]
+mod gate_trace;
+
 type Result<T> = std::result::Result<T, String>;
 
 fn check<T, E: std::fmt::Debug>(result: std::result::Result<T, E>) -> Result<T> {
@@ -87,6 +92,7 @@ struct Action {
     followup: u8,
     sequence: u16,
     retry: bool,
+    rxd_timestamp: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,6 +176,7 @@ fn rx_record(time: u64, raw: &[u8], peers: Peers) -> Result<Record> {
         followup: frame.feedback().map_or(0, |f| f.token.get()),
         sequence: u16::from_le_bytes(bytes(raw, 22)?),
         retry: frame.header().control.retry(),
+        rxd_timestamp: rx.timestamp,
     }))
 }
 
@@ -227,7 +234,11 @@ struct Receipt {
 }
 
 impl Receipt {
-    fn parse(data: &[u8; 248], peers: Peers) -> Result<Self> {
+    fn parse(data: &[u8], peers: Peers) -> Result<Self> {
+        require(
+            data.len() == 240 || data.len() == 248,
+            "invalid receipt extent",
+        )?;
         require(word(data, 120)? == 1, "receipt has no verified ACK")?;
         require(
             words::<3>(data, 192)? == [1, 0, 0],
@@ -385,34 +396,37 @@ impl Event {
     }
 }
 
-fn events(path: &Path, receipts: &[Receipt]) -> Result<Vec<Event>> {
+fn events(path: &Path, receipts: &[Receipt], native_session: bool) -> Result<Vec<Event>> {
     if !path.join("retire-events.bin").exists() {
+        require(!native_session, "missing original native-route ACK event")?;
         return Ok(Vec::new());
     }
     let raw = read_source(path, "retire-events.bin")?;
     let (records, tail) = raw.as_chunks::<32>();
     require(
-        tail.is_empty() && records.len() == receipts.len() + 1,
+        tail.is_empty() && records.len() == receipts.len() + usize::from(!native_session),
         "ACK event extent",
     )?;
     let events = records
         .iter()
         .map(Event::parse)
         .collect::<Result<Vec<_>>>()?;
-    let warm = read_source(path, "repeat-first-capture.bin")?;
-    require(warm.len() == 192 && !receipts.is_empty(), "warmup extent")?;
-    let first = events[0];
-    require(
-        first.serial == 1 && first.device != receipts[0].device,
-        "warmup owner",
-    )?;
-    first.verify(
-        stamp(&warm, 0)?,
-        stamp(&warm, 8)?,
-        stamp(&warm, 16)?,
-        stamp(&warm, 24)?,
-    )?;
-    for (event, receipt) in events[1..].iter().zip(receipts) {
+    if !native_session {
+        let warm = read_source(path, "repeat-first-capture.bin")?;
+        require(warm.len() == 192 && !receipts.is_empty(), "warmup extent")?;
+        let first = events[0];
+        require(
+            first.serial == 1 && first.device != receipts[0].device,
+            "warmup owner",
+        )?;
+        first.verify(
+            stamp(&warm, 0)?,
+            stamp(&warm, 8)?,
+            stamp(&warm, 16)?,
+            stamp(&warm, 24)?,
+        )?;
+    }
+    for (event, receipt) in events[usize::from(!native_session)..].iter().zip(receipts) {
         event.verify(receipt.device, receipt.serial, receipt.start, receipt.end)?;
     }
     for event in &events {
@@ -497,7 +511,28 @@ fn report_samples(
     Ok(())
 }
 
-fn analyze(path: &Path, peers: Peers) -> Result<()> {
+fn read_receipts(path: &Path, peers: Peers, native_session: bool) -> Result<Vec<Receipt>> {
+    Ok(
+        if native_session && !path.join("burst-receipts.bin").exists() {
+            let mut data = read_source(path, "native-capture.bin")?;
+            let result = read_source(path, "native-result.bin")?;
+            require(
+                data.len() == 192 && result.len() == 48,
+                "single receipt extent",
+            )?;
+            data.extend_from_slice(&result);
+            let receipt = Receipt::parse(&data, peers)?;
+            require(receipt.serial == 1, "single-route serial")?;
+            vec![receipt]
+        } else if path.join("burst-receipts.bin").exists() {
+            receipts(&read_source(path, "burst-receipts.bin")?, peers)?
+        } else {
+            Vec::new()
+        },
+    )
+}
+
+fn analyze(path: &Path, peers: Peers, native_session: bool) -> Result<()> {
     println!("capture\t{}", path.display());
     let log = read_source(path, "host-rxd.log")?;
     require(
@@ -507,11 +542,13 @@ fn analyze(path: &Path, peers: Peers) -> Result<()> {
     let raw = read_source(path, "snapshots.bin")?;
     let (rows, acks) = snapshots(&raw)?;
     let _ = read_source(path, "rx.json")?;
-    let receipts = if path.join("burst-receipts.bin").exists() {
-        receipts(&read_source(path, "burst-receipts.bin")?, peers)?
-    } else {
-        Vec::new()
-    };
+    let receipts = read_receipts(path, peers, native_session)?;
+    if native_session {
+        require(
+            receipts.first().is_some_and(|r| r.serial == 1),
+            "native session initial owner",
+        )?;
+    }
     let native = !receipts.is_empty();
     let raw = read_source(path, "host-rxd.bin")?;
     let (actions, tmrs) = rx_records(&raw, receipts.first().map_or(0, |r| r.device), peers)?;
@@ -532,7 +569,8 @@ fn analyze(path: &Path, peers: Peers) -> Result<()> {
             "receipt vector inventory mismatch",
         )?;
     }
-    let events = events(path, &receipts)?;
+    let events = events(path, &receipts, native_session)?;
+    clock_bridge::analyze(path, &actions, &receipts, &events, acks)?;
     let mut samples = Samples::new();
     let mut previous_end = None;
     let mut previous_ack = None;
@@ -577,7 +615,7 @@ fn analyze(path: &Path, peers: Peers) -> Result<()> {
         }
         if let Some(&(i, receipt)) = by_vector.get(&action.vector) {
             receipt.bind(action, *delivered.ok_or("missing TMR for receipt")?)?;
-            let event = events.get(i + 1).copied();
+            let event = events.get(i + usize::from(!native_session)).copied();
             report_samples(&mut samples, action, receipt, &rows, event)?;
             previous_end = Some(receipt.end);
             previous_ack = event.map(|e| e.verified);
@@ -595,7 +633,17 @@ fn analyze(path: &Path, peers: Peers) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let mut args = env::args_os().skip(1);
+    let mut args = env::args_os().skip(1).peekable();
+    let native_session = args
+        .peek()
+        .is_some_and(|arg| arg == "--native-route-session");
+    if native_session {
+        args.next();
+    }
+    let require_gates = args.peek().is_some_and(|arg| arg == "--clock-safe-gates");
+    if require_gates {
+        args.next();
+    }
     let peers = Peers {
         responder: address(
             args.next()
@@ -620,7 +668,11 @@ fn main() -> Result<()> {
         "expected at least one lab capture directory",
     )?;
     for path in paths {
-        analyze(&path, peers).map_err(|e| format!("{}: {e}", path.display()))?;
+        analyze(&path, peers, native_session).map_err(|e| format!("{}: {e}", path.display()))?;
+        if require_gates {
+            gate_trace::analyze(&path, native_session)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
     }
     Ok(())
 }

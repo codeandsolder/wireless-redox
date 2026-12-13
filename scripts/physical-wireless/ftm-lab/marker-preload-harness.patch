@@ -1,0 +1,29 @@
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -119,7 +119,7 @@
+ iw dev wlan0 ftm get_stats | tee "$out/responder-before.txt"
+ remote=$(wyse 'mktemp -d /home/jan/analysis/mt7925-ftm-active-XXXXXX')
+ [[ $remote =~ ^/home/jan/analysis/mt7925-ftm-active-[A-Za-z0-9]+$ ]]
+-module=/home/jan/build/wireless-redox/quality/wr-ftm-preinit-20261213-7c31/stock-geometry-preload/ftm_active_fast.ko
++module=/home/jan/build/wireless-redox/quality/wr-ftm-preinit-20261213-7c31/stock-marker-preload/ftm_active_fast.ko
+ runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm_active_fast.ko'" <"$module"
+ expected=$(sha256sum "$module" | cut -d' ' -f1)
+ [[ "$expected" == "$(cat "$PWD/qualified-module.sha256")" ]]
+@@ -133,7 +133,7 @@
+ wyse 'set -o pipefail; zstd -dc /usr/lib/firmware/mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin.zst | sha256sum; zstd -dc /usr/lib/firmware/mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin.zst | sha256sum' >"$out/firmware-sha256.txt"
+ [[ $(cat "$out/firmware-sha256.txt") == $'23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120  -\n8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1  -' ]]
+
+-runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm-rxd.bpf.o'" </home/jan/analysis/mt7925-ftm-20261207/timing-handoff/rxd-clock-bridge-20261210/ax200-phc/native-geometry-preload-20261213/tmr-classified.bpf.o
++runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm-rxd.bpf.o'" </home/jan/analysis/mt7925-ftm-20261207/timing-handoff/rxd-clock-bridge-20261210/ax200-phc/native-marker-preload-20261213/tmr-classified.bpf.o
+ if [[ "$mode" == monitor ]]; then
+ wyse "test ! -e /sys/class/net/ftmhost && sudo -n iw phy $phy interface add ftmhost type monitor"
+ hostmon=1
+@@ -159,7 +159,7 @@
+ done
+ [[ -e "$out/peer-gp2/ready" ]]
+ set +e
+-wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat lean_admission=1 native_event_admission=$event native_route_owner=0 native_idle_preload=$preload diagnostic_format=$format native_route_limit=$limit" 2>&1 | tee "$out/insmod.txt"
++wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat lean_admission=1 native_event_admission=$event native_route_owner=0 native_idle_preload=$preload native_idle_marker=1 diagnostic_format=$format native_route_limit=$limit" 2>&1 | tee "$out/insmod.txt"
+ rc=${PIPESTATUS[0]}
+ set -e
+ echo "insmod result: $rc"

@@ -1,0 +1,54 @@
+--- a/capture.c
++++ b/capture.c
+@@ -547 +547 @@
+-    if (native_counter_control > 2 ||
++    if (native_counter_control > 4 ||
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -100,0 +101,5 @@
++/* Only the diagnostic control can suppress the abort reset pulse.
++ * Record omitted writes as op=2, never as physical writes. */
++static bool control_cancel;
++static unsigned int omitted_reset;
++
+@@ -444,0 +450,9 @@
++    if (counter_control_active() && native_counter_control == 3 &&
++        control_cancel && address == 0x830a5bc4) {
++        u32 reg_value = readl(ctx->bar + offset);
++        if (omitted_reset >= 2 || reg_value == U32_MAX || (reg_value & BIT(17)) ||
++            value != (reg_value | (omitted_reset == 0 ? BIT(17) : 0)))
++            return -EIO;
++        omitted_reset++;
++        return native_record(address, value, 2);
++    }
+@@ -485 +499,21 @@
+-    } else if (native_counter_control == 2) {
++    } else if (native_counter_control == 4) {
++        u32 available, mode, reset, stage;
++        rc = ftm_lab_verify(ctx);
++        if (!rc) rc = ftm_lab_read(ctx, 0x830a5e88, &available);
++        if (!rc) rc = ftm_lab_read(ctx, 0x830a481c, &mode);
++        if (!rc) rc = ftm_lab_read(ctx, 0x830a5bc4, &reset);
++        if (!rc) rc = ftm_lab_read(ctx, 0x830a5e60, &stage);
++        if (!rc && (!(available & BIT(27)) || (available & 0x1ff) ||
++            (mode & 1) || (reset & BIT(17)) || (stage & (BIT(1) | BIT(3)))))
++            rc = -EBUSY;
++        if (!rc) {
++            rc = ftm_lab_write(ctx, 0x830a5bc4, reset | BIT(17));
++            /* Exact original pulse; clear even if the first write's
++             * return indicates an uncertain outcome. Guard still applies. */
++            if (ftm_lab_write(ctx, 0x830a5bc4, reset) && !rc)
++                rc = -EIO;
++        }
++        if (!rc) rc = ftm_lab_verify(ctx);
++        ftm_native_discard(ctx->state);
++        if (rc) return rc;
++    } else if (native_counter_control == 2 || native_counter_control == 3) {
+@@ -493,0 +528,2 @@
++        omitted_reset = 0;
++        control_cancel = true;
+@@ -495 +531,3 @@
+-        if (native_result.status != -4 || native_result.cleanup)
++        control_cancel = false;
++        if (native_result.status != -4 || native_result.cleanup ||
++            (native_counter_control == 3 && omitted_reset != 2))

@@ -1,0 +1,391 @@
+--- a/capture.c
++++ b/capture.c
+@@ -588,6 +588,12 @@
+ {
+     int rc;
+     bool warm = native_repeat >= 5 && !native_route_owner;
++    if (native_idle_preload &&
++        (native_idle_preload > 2 || !native_measure || native_route_owner ||
++         native_repeat != 1 || frame_count != 1 || native_event_admission ||
++         native_counter_control || native_omit_gate_bit || native_selector_shadow ||
++         !native_batch_units || native_batch_units > 32))
++        return -EINVAL;
+     if (native_route_owner && (!native_measure || !native_route_limit ||
+         native_route_limit > frame_count || native_route_limit > BURST_REPORTS ||
+         (native_route_limit == 1 ? (native_repeat || frame_count != 1) : native_repeat != 7) ||
+@@ -642,6 +648,10 @@
+             return rc;
+         }
+     }
++    if (native_idle_preload) {
++        rc = idle_execute(&native_ctx);
++        if (rc) goto done;
++    }
+     if (warm) {
+         rc = run_burst(mdev, bar, 1);
+         if (rc || !native_repeated || !repeat_first_capture.acked ||
+@@ -715,7 +725,7 @@
+         return -ENODEV;
+     device_lock(&pdev->dev);
+     if (pdev->vendor != 0x14c3 || pdev->device != 0x7925 ||
+-        (native_route_owner && (pdev->subsystem_vendor != 0x103c || pdev->subsystem_device != 0x8c38)) ||
++        ((native_route_owner || native_idle_preload) && (pdev->subsystem_vendor != 0x103c || pdev->subsystem_device != 0x8c38)) ||
+         pci_resource_len(pdev, 0) < 0x200000 ||
+         !pdev->dev.driver || strcmp(pdev->dev.driver->name, "mt7925e"))
+         goto unlock;
+@@ -764,6 +774,13 @@
+     }
+     debugfs_create_blob("baseline", 0400, root, &baseline_blob);
+     debugfs_create_blob("response", 0400, root, &response_blob);
++    if (native_idle_preload) {
++        idle_trace_blob.size = idle_preload.trace_count * sizeof(idle_trace[0]);
++        debugfs_create_blob("idle-preload", 0400, root, &idle_preload_blob);
++        debugfs_create_blob("idle-preload-trace", 0400, root, &idle_trace_blob);
++        retirement_blob.size = retirement_count * sizeof(retirement_events[0]);
++        debugfs_create_blob("retire-events", 0400, root, &retirement_blob);
++    }
+     if (native_measure) {
+         native_trace_blob.size = native_cap.trace_count * sizeof(native_trace[0]);
+         debugfs_create_blob("native-result", 0400, root, &native_blob);
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -5,6 +5,8 @@
+ #include <linux/wait.h>
+
+ static bool native_event_admission;
++static unsigned int native_idle_preload;
++module_param(native_idle_preload, uint, 0400);
+ static bool native_route_owner;
+ module_param(native_route_owner, bool, 0400);
+ static unsigned int native_route_limit = 1;
+@@ -380,6 +382,225 @@
+     return *value == U32_MAX ? -EIO : 0;
+ }
+
++/* Preload experiment: use only the original coefficient commands, no
++ * logical/physical gate, receive-mode, route, reset or ACK writes.
++ * Stock MCU remains running: these observations do not constitute a
++ * general producer-exclusion certificate. Any divergence stops the
++ * trial before another command or report can be issued. */
++extern size_t ftm_preload_size(void);
++extern int ftm_preload_start(void *state, u32 image);
++extern int ftm_preload_step(void *state, void *ctx, u32 units, u32 *polls);
++
++#define IDLE_WORDS 13
++struct idle_preload_receipt {
++    u32 version, mode;
++    s32 result;
++    u32 batches, trace_count, polls, guards, verified_writes;
++    u64 start_ns, end_ns, max_batch_ns;
++    u32 before[IDLE_WORDS], after[IDLE_WORDS];
++};
++static struct idle_preload_receipt idle_preload = { .version = 1 };
++static struct trace_entry idle_trace[TRACE_CAP];
++static struct debugfs_blob_wrapper idle_preload_blob = {
++    .data = &idle_preload, .size = sizeof(idle_preload),
++};
++static struct debugfs_blob_wrapper idle_trace_blob = { .data = idle_trace };
++static bool idle_preload_active;
++static u32 idle_ready;
++
++static int idle_guard(struct native_context *ctx)
++{
++    u32 state = U32_MAX, peer = U32_MAX, route_before, ready_before;
++    u32 route_after, ready_after;
++    int state_rc, peer_rc;
++    if (!idle_preload_active || !ctx->remap_live ||
++        ctx->dev->fw_assert || ctx->dev->pm.suspended ||
++        !test_bit(MT76_STATE_MCU_RUNNING, &ctx->mdev->phy.state) ||
++        test_bit(MT76_RESET, &ctx->mdev->phy.state) ||
++        test_bit(MT76_MCU_RESET, &ctx->mdev->phy.state)) {
++        pr_info("ftm_active: idle guard software rejected active=%u remap=%u assert=%u suspended=%u phy=%lx\n",
++                idle_preload_active, ctx->remap_live, ctx->dev->fw_assert,
++                ctx->dev->pm.suspended, ctx->mdev->phy.state);
++        return -ESTALE;
++    }
++    route_before = readl(ctx->bar + DMA0);
++    ready_before = readl(ctx->bar + RMAC0);
++    state_rc = native_raw_read(ctx, STATE, &state);
++    peer_rc = native_raw_read(ctx, STATE + 4, &peer);
++    route_after = readl(ctx->bar + DMA0);
++    ready_after = readl(ctx->bar + RMAC0);
++    /* Both idle ready encodings were observed with the gates disabled.
++     * Bind the actual initial encoding; never accept a transition during
++     * the upload, even to another observed idle encoding. */
++    if (route_before != 0xd803 || route_after != 0xd803 ||
++        (ready_before >> 28 != 2 && ready_before >> 28 != 4) ||
++        ready_after >> 28 != ready_before >> 28 ||
++        (idle_ready && ready_before >> 28 != idle_ready) ||
++        state_rc || peer_rc || state != 1 || peer != 255) {
++        pr_info("ftm_active: idle guard rejected route=%08x/%08x ready=%08x/%08x state=%08x/%d peer=%08x/%d\n",
++                route_before, route_after, ready_before, ready_after,
++                state, state_rc, peer, peer_rc);
++        return -ESTALE;
++    }
++    if (!idle_ready) {
++        idle_ready = ready_before >> 28;
++        pr_info("ftm_active: idle ready witness=%u route=%08x state=%u peer=%u\n",
++                idle_ready, route_before, state, peer);
++    }
++    idle_preload.guards++;
++    return 0;
++}
++
++static int idle_verify(struct native_context *ctx, u32 *values, bool terminal)
++{
++    static const u32 addresses[IDLE_WORDS] = {
++        0x83080004, 0x83080008, 0x83090004, 0x83090008,
++        0x83080ca4, 0x83090ca4, 0x830a3050, 0x830a3054,
++        0x830a481c, 0x830a5bc4, 0x830a5e60, 0x830a5e64, 0x830a5e88,
++    };
++    unsigned int i;
++    int rc = idle_guard(ctx);
++    if (rc) return rc;
++    for (i = 0; i < ARRAY_SIZE(addresses); i++)
++        if (native_raw_read(ctx, addresses[i], &values[i]))
++            return -EIO;
++    if (!idle_preload.batches)
++        pr_info("ftm_active: idle initial registers %*phN\n", (int)(IDLE_WORDS * sizeof(u32)), values);
++    for (i = 0; i < 4; i++)
++        if (values[i] & 0x20000002) return -ESTALE;
++    if ((values[4] | values[5]) & 0x1c000 ||
++        (values[6] | values[7]) & 0xc ||
++        values[8] & 1 || values[9] & BIT(17) ||
++        values[10] & 3 || !(values[12] & BIT(27)) ||
++        (terminal && (values[12] & 0x1ff)))
++        return -ESTALE;
++    return idle_guard(ctx);
++}
++
++static int idle_record(u32 address, u32 value, u32 operation)
++{
++    if (idle_preload.trace_count >= TRACE_CAP)
++        return -ENOSPC;
++    idle_trace[idle_preload.trace_count++] =
++        (struct trace_entry){ address, value, operation, idle_preload.batches };
++    return 0;
++}
++
++int ftm_idle_read(void *opaque, u32 address, u32 *result);
++int ftm_idle_read(void *opaque, u32 address, u32 *result)
++{
++    struct native_context *ctx = opaque;
++    int rc;
++    if (address != 0x830a5e64 && address != 0x830a5e88)
++        return -EINVAL;
++    rc = idle_guard(ctx);
++    if (rc) return rc;
++    rc = native_raw_read(ctx, address, result);
++    if (rc) return rc;
++    return idle_record(address, *result, 0);
++}
++
++int ftm_idle_write(void *opaque, u32 value);
++int ftm_idle_write(void *opaque, u32 value)
++{
++    struct native_context *ctx = opaque;
++    u32 offset, actual;
++    int rc = idle_guard(ctx);
++    if (rc) return rc;
++    /* Only the two original coefficient command forms. No sample,
++     * stage, reset or other register write can enter this backend. */
++    if ((value & 0x1e) != 0x14 && (value & 0x1e) != 4)
++        return -EINVAL;
++    rc = native_map(ctx, 0x830a5e64, &offset);
++    if (rc) return rc;
++    rc = idle_record(0x830a5e64, value, 1);
++    if (rc) return rc;
++    writel(value, ctx->bar + offset);
++    actual = readl(ctx->bar + offset);
++    rc = idle_record(0x830a5e64, actual, 0);
++    if (rc) return rc;
++    if (actual != (value & ~BIT(4)))
++        return -EIO;
++    idle_preload.verified_writes++;
++    return idle_guard(ctx);
++}
++
++struct idle_batch_context {
++    struct native_context *native;
++    void *state;
++    u64 deadline;
++};
++
++static int idle_batch(void *opaque)
++{
++    struct idle_batch_context *batch = opaque;
++    struct native_context *ctx = batch->native;
++    u64 start = ktime_get_ns();
++    u32 l1 = readl(ctx->bar + L1), l2 = readl(ctx->bar + L2);
++    u32 values[IDLE_WORDS];
++    int rc;
++    if (l1 == U32_MAX || l2 == U32_MAX || start >= batch->deadline)
++        return -ETIMEDOUT;
++    writel((l1 & 0xffff) | L2_BASE, ctx->bar + L1);
++    if ((readl(ctx->bar + L1) & 0xffff0000) != L2_BASE) {
++        rc = -EIO;
++        goto restore;
++    }
++    ctx->mapped_valid = false;
++    ctx->phy_page = false; /* exact original remaps, not inferred offset mode */
++    ctx->remap_live = true;
++    rc = idle_verify(ctx, values, idle_preload.batches == 0);
++    if (rc) goto restore;
++    if (!idle_preload.batches)
++        memcpy(idle_preload.before, values, sizeof(values));
++    idle_preload.batches++;
++    rc = ftm_preload_step(batch->state, ctx, native_batch_units, &idle_preload.polls);
++    if (rc >= 0) {
++        int verify = idle_verify(ctx, values, rc > 0);
++        if (verify) rc = verify;
++        else memcpy(idle_preload.after, values, sizeof(values));
++    }
++restore:
++    ctx->remap_live = false;
++    writel(l2, ctx->bar + L2);
++    writel(l1, ctx->bar + L1);
++    if (readl(ctx->bar + L1) != l1 || readl(ctx->bar + L2) != l2)
++        rc = -EIO;
++    idle_preload.max_batch_ns = max(idle_preload.max_batch_ns, ktime_get_ns() - start);
++    return rc;
++}
++
++static int idle_execute(struct native_context *ctx)
++{
++    struct idle_batch_context batch = { .native = ctx };
++    int rc;
++    idle_preload.mode = native_idle_preload;
++    idle_preload.start_ns = ktime_get_ns();
++    batch.deadline = idle_preload.start_ns + 3000000000ULL;
++    batch.state = kzalloc(ftm_preload_size(), GFP_KERNEL);
++    if (!batch.state) return -ENOMEM;
++    rc = ftm_preload_start(batch.state, native_idle_preload);
++    if (rc) goto done;
++    idle_ready = 0;
++    idle_preload_active = true;
++    do {
++        rc = stop_machine(idle_batch, &batch, NULL);
++        cond_resched();
++    } while (rc == 0);
++    idle_preload_active = false;
++    if (rc > 0 && (rc != native_idle_preload || idle_preload.verified_writes != 4032))
++        rc = -EIO;
++done:
++    kfree(batch.state);
++    idle_preload.end_ns = ktime_get_ns();
++    idle_preload.result = rc;
++    pr_info("ftm_active: idle preload mode=%u rc=%d batches=%u guards=%u writes=%u polls_left=%u duration=%llu max_batch=%llu\n",
++            idle_preload.mode, rc, idle_preload.batches, idle_preload.guards,
++            idle_preload.verified_writes, idle_preload.polls,
++            idle_preload.end_ns - idle_preload.start_ns, idle_preload.max_batch_ns);
++    return rc > 0 ? 0 : rc;
++}
++
+ static int native_guard_impl(struct native_context *ctx)
+ {
+     if (!ctx->remap_live || !native_active ||
+@@ -1099,9 +1320,13 @@
+     int rc;
+     if (native_repeat > 7)
+         return -EINVAL;
+-    rc = native_execute(!counter_control_active() && native_repeated &&
+-        (native_repeat == 3 || native_repeat == 5 || native_burst_active) ?
+-        repeat_resident_image : 0);
++    /* The first result is prospective only. Always reload the real
++     * geometry on the same held latch before physical retirement.
++     * Mode 2 is the explicitly labelled mismatched-image control. */
++    rc = native_execute(native_idle_preload ? 1 :
++        (!counter_control_active() && native_repeated &&
++         (native_repeat == 3 || native_repeat == 5 || native_burst_active) ?
++         repeat_resident_image : 0));
+     if (rc > 0 && native_result.status == 1 && !native_result.cleanup &&
+         (native_repeat == 1 || native_repeat == 2)) {
+         u32 resident = native_repeat == 2 ? native_result.reserved : 0;
+--- a/native.rs
++++ b/native.rs
+@@ -417,3 +417,85 @@
+     if s.owner.restore(&mut s.registers, ROUTE_SESSION).is_err() { return -14; }
+     0
+ }
++
++// Lab-only idle-geometry experiment. CoefficientProgram performs the same
++// bounded command/poll sequence as the report owner. The C backend checks
++// the idle PHY and restricts writes to the original indexed port; this
++// does not create a production ownership or residency certificate.
++use wireless_mt7925::ftm::engine::{CoefficientIo, CoefficientProgram};
++
++unsafe extern "C" {
++    fn ftm_idle_read(ctx: *mut c_void, addr: u32, result: *mut u32) -> i32;
++    fn ftm_idle_write(ctx: *mut c_void, value: u32) -> i32;
++}
++
++struct IdleIo(*mut c_void);
++
++impl IdleIo {
++    fn read(&mut self, address: u32) -> Result<u32, EngineFault<i32>> {
++        let mut value = 0;
++        let rc = unsafe { ftm_idle_read(self.0, address, &mut value) };
++        if rc == 0 { Ok(value) } else { Err(EngineFault::Io(rc)) }
++    }
++}
++
++impl CoefficientIo for IdleIo {
++    type Error = i32;
++
++    fn selector(&mut self) -> Result<u32, EngineFault<i32>> {
++        self.read(0x830a5e64)
++    }
++
++    fn write_selector(&mut self, value: u32) -> Result<(), EngineFault<i32>> {
++        let rc = unsafe { ftm_idle_write(self.0, value) };
++        if rc == 0 { Ok(()) } else { Err(EngineFault::Io(rc)) }
++    }
++
++    fn busy(&mut self) -> Result<bool, EngineFault<i32>> {
++        Ok(self.read(Banks::BUSY_STATUS)? & 0x1ff != 0)
++    }
++
++    fn delay(&mut self, microseconds: u32) {
++        unsafe { ftm_lab_delay(microseconds) };
++    }
++}
++
++struct PreloadState {
++    program: CoefficientProgram,
++    polls: u32,
++}
++
++#[unsafe(no_mangle)]
++extern "C" fn ftm_preload_size() -> usize { size_of::<PreloadState>() }
++
++#[unsafe(no_mangle)]
++unsafe extern "C" fn ftm_preload_start(state: *mut PreloadState, image: u32) -> i32 {
++    let (width, primary) = match image {
++        1 => (0, 0),
++        2 => (1, 1),
++        _ => return -22,
++    };
++    let Some(program) = CoefficientProgram::new(width, primary) else { return -22 };
++    let expected = if image == 1 { CoefficientImage::Normal } else { CoefficientImage::Inverted };
++    if program.image() != expected { return -22; }
++    unsafe { ptr::write(state, PreloadState { program, polls: 30_000 }); }
++    0
++}
++
++#[unsafe(no_mangle)]
++unsafe extern "C" fn ftm_preload_step(state: *mut PreloadState, ctx: *mut c_void,
++                                    units: u32, polls: *mut u32) -> i32 {
++    let s = unsafe { &mut *state };
++    let mut io = IdleIo(ctx);
++    for _ in 0..units {
++        let result = s.program.step(&mut io, &mut s.polls);
++        unsafe { *polls = s.polls; }
++        match result {
++            Ok(None) => {}
++            Ok(Some(CoefficientImage::Normal)) => return 1,
++            Ok(Some(CoefficientImage::Inverted)) => return 2,
++            Err(error) => return fault(error),
++        }
++    }
++    0
++}

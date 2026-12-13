@@ -11,9 +11,10 @@ mod preparation;
 mod transaction;
 
 pub use transaction::{
-    EngineFailure, EngineFault, EngineHistory, EngineIo, EngineMeasurement, EngineOwner,
-    EngineProgress, EngineTransaction, ReportInput, ReportIo, ReportMeasurement, ReportProgress,
-    ReportTransaction, RetiredReport, RetirementError, SelectorReadback, measure,
+    CoefficientIo, CoefficientProgram, CoefficientSequence, EngineFailure, EngineFault,
+    EngineHistory, EngineIo, EngineMeasurement, EngineOwner, EngineProgress, EngineTransaction,
+    ReportInput, ReportIo, ReportMeasurement, ReportProgress, ReportTransaction, RetiredReport,
+    RetirementError, SelectorReadback, measure,
 };
 
 pub use preparation::{PassConfig, Preparation};
@@ -132,17 +133,23 @@ impl Banks {
         self.phy_register(0x830a_5e9c)
     }
 
-    /// Exact enable/disable transformations of e00ac8dc.
+    /// Gate transformations of e00ac8dc with clock-safe ordering.
     ///
-    /// The caller controls ordering and must not apply them until it owns
-    /// both affected banks. This function performs no MMIO.
-    #[must_use = "preserve unrelated register bits"]
+    /// Hardware controls show that logical +4 bit 1 set while +8 bit 1
+    /// is clear stops the TX timing counter. Enable +8 first and
+    /// disable +4 first, preserving both original masks and values.
+    /// The caller must own both banks and verify each logical write
+    /// before advancing to the next. This function performs no MMIO.
+    #[must_use = "preserve unrelated register bits and gate ordering"]
     pub const fn enable(self, enabled: bool) -> [RegisterChange; 4] {
         let logical = if enabled { 0x2000_0002 } else { 0 };
         let physical = if enabled { 0xc } else { 0 };
+        let a = RegisterChange::new(self.logical_register(0x8308_0004), 0x2000_0002, logical);
+        let b = RegisterChange::new(self.logical_register(0x8308_0008), 0x2000_0002, logical);
+        let (first, second) = if enabled { (b, a) } else { (a, b) };
         [
-            RegisterChange::new(self.logical_register(0x8308_0004), 0x2000_0002, logical),
-            RegisterChange::new(self.logical_register(0x8308_0008), 0x2000_0002, logical),
+            first,
+            second,
             RegisterChange::new(self.phy_register(0x830a_3050), 0xc, physical),
             RegisterChange::new(self.phy_register(0x830a_3054), 0xc, physical),
         ]
@@ -380,6 +387,26 @@ impl CoefficientUpload {
         }
     }
 
+    fn final_coefficient(&self, index: usize) -> Option<Coefficient> {
+        let coefficient = *FINAL_FILTER.get(index)?;
+        let value = if self.invert_filter {
+            coefficient.wrapping_neg()
+        } else {
+            coefficient
+        };
+        Some(Coefficient {
+            value: value.cast_unsigned() & 0x1fff,
+            index: u16::try_from(index + 224).ok()?,
+        })
+    }
+
+    // Reissue an original nonzero explicit-index filter entry, not an
+    // auto-incremented differential row. This distinguishes the final
+    // selector from an ordinary complete upload without changing the image.
+    pub(crate) fn marker(&self) -> Option<Coefficient> {
+        self.final_coefficient(0)
+    }
+
     /// Total number of indexed writes, each followed by a set/clear pulse.
     pub const COUNT: usize = 1_344;
 
@@ -406,17 +433,7 @@ impl Iterator for CoefficientUpload {
         }
         self.position += 1;
         if position >= 1_120 {
-            let index = position - 1_120;
-            let coefficient = *FINAL_FILTER.get(index)?;
-            let value = if self.invert_filter {
-                coefficient.wrapping_neg()
-            } else {
-                coefficient
-            };
-            return Some(Coefficient {
-                value: value.cast_unsigned() & 0x1fff,
-                index: u16::try_from(index + 224).ok()?,
-            });
+            return self.final_coefficient(position - 1_120);
         }
         let row = position / 224;
         let step = position % 224;

@@ -1,0 +1,27 @@
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -15,0 +16,4 @@
++omit=${11:?experimental gate omission mode}
++[[ "$omit" == 1 || "$omit" == 2 ]]
++[[ "$repeat" == 7 ]]
++
+@@ -103 +107 @@
+-module=/home/jan/analysis/mt7925-ftm-20261207/timing-handoff/engine-ownership/native-module/ftm_active_fast.ko
++module=/home/jan/build/wireless-redox/quality/ftm-logical-bit-2357/modified/ftm_active_fast.ko
+@@ -106 +110 @@
+-[[ "$expected" == 4759ad5da45fee22255ef4fff0c39ac4a34299d29e9ee0e2b7c22de53d0358eb ]]
++[[ "$expected" == 26d34fad29d3a00dac4ebf3f7c5ff50a28f41f944698d7ef04e8dedaad6ccfb5 ]]
+@@ -138 +142 @@
+-wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat" 2>&1 | tee "$out/insmod.txt"
++wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat native_omit_gate_bit=$omit lean_admission=1" 2>&1 | tee "$out/insmod.txt"
+@@ -141,0 +146 @@
++[[ $rc == 0 ]]
+@@ -156,0 +162,3 @@
++  wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/retire-events' >"$out/retire-events.bin"
++  printf '%s\n' "$omit" >"$out/omit-gate-mode.txt"
++
+--- a/run-native-engine-stock.sh
++++ b/run-native-engine-stock.sh
+@@ -44 +44 @@
+-bash test-leased-native-engine.sh monitor "${6:-6}" "${5:-8}" "${7:-255}" 0x3802 0x1000 "${1:-32}" "${2:-0}" "${3:-0}" "${4:-0}"
++bash test-leased-native-engine.sh monitor "${6:-6}" "${5:-8}" "${7:-255}" 0x3802 0x1000 "${1:-32}" "${2:-0}" "${3:-0}" "${4:-0}" "${8:?gate omission mode}"
