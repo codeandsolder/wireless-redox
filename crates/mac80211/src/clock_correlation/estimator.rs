@@ -205,7 +205,10 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Estimator<S> {
         }
         let first = self.point(f)?.x;
         let last = self.point(n - 1 - f)?.x;
-        let span = last.lo.checked_sub(first.hi).ok_or(Error::Overflow)?;
+        let span = last
+            .lower()
+            .checked_sub(first.upper())
+            .ok_or(Error::Overflow)?;
         if span <= 0 || span < i128::from(self.limits.min_span_ns) {
             return Err(Error::InsufficientEvidence);
         }
@@ -215,13 +218,13 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Estimator<S> {
         let slope = self.fit_slope(scratch)?;
         let offset = self.fit_offset(slope, scratch)?;
         let extra = i128::from(self.limits.extrapolation_ns);
-        let validity = Interval::new(first.lo, last.hi)?.expand(extra)?;
+        let validity = Interval::new(first.lower(), last.upper())?.expand(extra)?;
         CrossTime::new(self.source, validity).tick_bounds()?;
         Ok(Mapping {
             pair: self.pair,
             source: self.source,
             target: self.target,
-            slope,
+            drift: slope.sub(Interval::point(PPB))?,
             offset,
             validity,
             wander_ppb: self.limits.wander_ppb,
@@ -254,8 +257,8 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Estimator<S> {
             let p = self.point(i)?;
             let bound = p.y.sub(product_ppb(p.x, slope)?)?;
             *dst = Workspace {
-                lo: bound.lo,
-                hi: bound.hi,
+                lo: bound.lower(),
+                hi: bound.upper(),
             };
         }
         envelope(&mut scratch[..self.len], self.limits.outliers)
@@ -277,7 +280,7 @@ pub struct Mapping {
     pair: Pair,
     source: Stamp,
     target: Stamp,
-    slope: Interval,
+    drift: Interval,
     offset: Interval,
     validity: Interval,
     wander_ppb: u32,
@@ -307,10 +310,7 @@ impl Mapping {
     /// Qualified affine drift range in ppb, relative to nominal tick rates.
     #[must_use = "use the full drift uncertainty"]
     pub const fn drift_ppb(self) -> Interval {
-        Interval {
-            lo: self.slope.lo - PPB,
-            hi: self.slope.hi - PPB,
-        }
+        self.drift
     }
 
     /// Signed offset in target nanoseconds at the source anchor.
@@ -338,11 +338,12 @@ impl Mapping {
     }
 
     fn effective_slope(self) -> Result<Interval> {
-        self.slope.expand(i128::from(self.wander_ppb))
+        let wander = i128::from(self.wander_ppb);
+        self.drift.add(Interval::new(PPB - wander, PPB + wander)?)
     }
 
     const fn check_validity(self, x: Interval) -> Result<()> {
-        if x.lo < self.validity.lo || x.hi > self.validity.hi {
+        if x.lower() < self.validity.lower() || x.upper() > self.validity.upper() {
             return Err(Error::OutsideValidity);
         }
         Ok(())

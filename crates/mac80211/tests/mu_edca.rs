@@ -112,8 +112,10 @@ fn exact_ie_codec_and_scheduler_order() -> Test {
     assert_eq!(params.record(Ac::Voice).cw_max(), 31);
     assert_eq!(params.count(), 15);
     let mut short = [0xaa; mu::IE_LEN - 1];
-    assert_eq!(params.encode_ie(&mut short), Err(Error::Space));
-    assert_eq!(short, [0xaa; mu::IE_LEN - 1]);
+    for capacity in 0..mu::IE_LEN {
+        assert_eq!(params.encode_ie(&mut short[..capacity]), Err(Error::Space));
+        assert_eq!(short, [0xaa; mu::IE_LEN - 1]);
+    }
     let payload = [
         0x9f, 3, 0x75, 8, 0x27, 0x86, 8, 0x52, 0x64, 8, 0x60, 0x53, 8,
     ];

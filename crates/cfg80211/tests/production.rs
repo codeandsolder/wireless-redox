@@ -1156,3 +1156,209 @@ fn dynamic_wiphy_report_borrows_local_capabilities_and_owned_channel_rows() -> T
     );
     Ok(())
 }
+
+#[test]
+fn reversible_pause_retains_published_inventory_and_exact_owners() -> Test {
+    use wireless_cfg80211::{
+        dispatch::replies::{Destination, Event},
+        nl80211::Multicast,
+        runtime::production::EventPhase,
+    };
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let a = add(&mut reg, &mut router, NS, nz(2)?)?;
+    let t = transport(NS, NS, 0);
+    let create_a = create(a, false)?;
+    let w = work(check(dispatch(&mut reg, &mut router, t, &create_a))?)?;
+    check(complete(&mut reg, &mut router, w))?;
+
+    let mut output = [0; 4096];
+    let mut event = Some(check(router.reserve_event(
+        &mut reg,
+        a,
+        EventPhase::Live,
+        Encoding::new(&mut output, 0, false),
+        |_, _, _| {
+            Ok((
+                Event {
+                    length: 0,
+                    destination: Destination::Multicast(NS, Multicast::Config),
+                },
+                Box::new(71u32),
+            ))
+        },
+    ))?);
+    let revision = reg.discovery_revision();
+    let pause = check(router.begin_pause(&reg, a))?;
+    assert_eq!(pause.id(), a);
+    assert_eq!(
+        check(router.inspect_retained(a, |_, phase| phase))?,
+        Phase::Quiescing(pause)
+    );
+    assert_eq!(
+        router.with_admission(&mut reg, a, |_, _| ()),
+        Err(Error::BUSY)
+    );
+    check(router.with_live(&mut reg, a, |_, _| ()))?;
+    assert_eq!(
+        dispatch(&mut reg, &mut router, t, &create_a).err(),
+        Some(Error::BUSY)
+    );
+    check(router.finish_pause(&reg, pause))?;
+    assert_eq!(
+        check(router.inspect_retained(a, |_, phase| phase))?,
+        Phase::Paused(pause)
+    );
+    assert_eq!(reg.discovery_revision(), revision);
+    assert!(reg.wiphy_live(a));
+    assert_eq!(reg.visible_interfaces(NS).count(), 1);
+    assert_eq!(router.begin_pause(&reg, a), Err(Error::BUSY));
+    let packet = Box::new([1u8, 2, 3]);
+    let allocation = core::ptr::from_ref(packet.as_ref());
+    let rejected = router
+        .with_live_owned(&mut reg, a, packet, |_, _, _| ())
+        .err()
+        .ok_or("paused device accepted new live owner")?;
+    assert_eq!(rejected.0, Error::BUSY);
+    assert_eq!(core::ptr::from_ref(rejected.1.as_ref()), allocation);
+
+    let get = request(u::NL80211_CMD_GET_WIPHY, |attrs| {
+        attrs.u32(u::NL80211_ATTR_WIPHY, a.index())
+    })?;
+    assert!(matches!(
+        check(dispatch(&mut reg, &mut router, t, &get))?.result,
+        DispatchResult::Respond(Response::Reply(_))
+    ));
+    assert_eq!(
+        dispatch(&mut reg, &mut router, t, &create_a).err(),
+        Some(Error::BUSY)
+    );
+    let rename = request(u::NL80211_CMD_SET_WIPHY, |attrs| {
+        attrs.u32(u::NL80211_ATTR_WIPHY, a.index())?;
+        attrs.string(u::NL80211_ATTR_WIPHY_NAME, b"paused-radio")
+    })?;
+    assert_eq!(
+        dispatch(&mut reg, &mut router, t, &rename).err(),
+        Some(Error::BUSY)
+    );
+    assert!(!reg.rename_pending(a));
+    assert_eq!(reg.discovery_revision(), revision);
+    let receipt = check(router.finish_event(&mut reg, &mut event, |_, _, receipt| receipt))?;
+    assert_eq!(*receipt, 71);
+    let packet = check(router.with_terminal_owned(&mut reg, a, rejected.1, |_, _, packet| packet))?;
+    assert_eq!(core::ptr::from_ref(packet.as_ref()), allocation);
+
+    assert_eq!(router.unpause(&reg, pause), Err(Error::STALE));
+    check(router.resume_internal(&reg, pause))?;
+    check(router.with_live(&mut reg, a, |_, _| ()))?;
+    assert_eq!(
+        router.with_admission(&mut reg, a, |_, _| ()),
+        Err(Error::BUSY)
+    );
+    check(router.unpause(&reg, pause))?;
+    assert_eq!(router.unpause(&reg, pause), Err(Error::STALE));
+    check(router.with_live(&mut reg, a, |_, _| ()))?;
+    check(router.close::<Profile, Vec<u8>>(&mut reg, a))?;
+    let _ = check(router.retire::<Profile, Vec<u8>>(&mut reg, a))?;
+    assert!(router.empty());
+    Ok(())
+}
+
+#[test]
+fn pause_is_per_device_and_retirement_supersedes_original_receipt() -> Test {
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let a = add(&mut reg, &mut router, NS, nz(2)?)?;
+    let b = add(&mut reg, &mut router, NS, nz(3)?)?;
+    let t = transport(NS, NS, 0);
+    let w = work(check(dispatch(
+        &mut reg,
+        &mut router,
+        t,
+        &create(a, false)?,
+    ))?)?;
+    assert_eq!(router.begin_pause(&reg, a), Err(Error::BUSY));
+    let pause_b = check(router.begin_pause(&reg, b))?;
+    check(complete(&mut reg, &mut router, w))?;
+    check(router.unpause(&reg, pause_b))?;
+    let pause = check(router.begin_pause(&reg, a))?;
+    assert_eq!(router.unpause(&reg, pause_b), Err(Error::STALE));
+    let w = work(check(dispatch(
+        &mut reg,
+        &mut router,
+        t,
+        &create(b, false)?,
+    ))?)?;
+    check(complete(&mut reg, &mut router, w))?;
+    check(router.unpause(&reg, pause))?;
+    assert_eq!(reg.visible_interfaces(NS).count(), 2);
+
+    let next = check(router.begin_pause(&reg, a))?;
+    assert_ne!(pause, next);
+    assert_eq!(router.unpause(&reg, pause), Err(Error::STALE));
+    check(router.close::<Profile, Vec<u8>>(&mut reg, a))?;
+    assert_eq!(router.unpause(&reg, next), Err(Error::STALE));
+    assert_eq!(
+        check(router.inspect_retained(a, |_, phase| phase))?,
+        Phase::Closing
+    );
+    assert_eq!(reg.visible_interfaces(NS).count(), 1);
+    let _ = check(router.retire::<Profile, Vec<u8>>(&mut reg, a))?;
+    check(router.close::<Profile, Vec<u8>>(&mut reg, b))?;
+    let _ = check(router.retire::<Profile, Vec<u8>>(&mut reg, b))?;
+    assert!(router.empty());
+    Ok(())
+}
+
+#[test]
+fn pause_rejects_unjoined_rename_and_channel_transaction() -> Test {
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+    let rename = check(reg.begin_rename(id, b"sleep-radio"))?.ok_or("rename receipt")?;
+    assert_eq!(router.begin_pause(&reg, id), Err(Error::BUSY));
+    check(reg.finish_rename(rename, true))?;
+    assert!(!reg.rename_pending(id));
+    // The physical name is committed but the original notification still
+    // owns the transition. A pause must not overtake that receipt.
+    assert_eq!(router.begin_pause(&reg, id), Err(Error::BUSY));
+    check(reg.complete_rename_notification(rename))?;
+    let change = check(reg.begin_change(id))?;
+    assert_eq!(router.begin_pause(&reg, id), Err(Error::BUSY));
+    check(reg.rollback_change_restored(change))?;
+    let pause = check(router.begin_pause(&reg, id))?;
+    check(router.unpause(&reg, pause))?;
+    Ok(())
+}
+
+#[test]
+fn quiesce_rechecks_inventory_before_final_pause_and_can_roll_back() -> Test {
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+    let pause = check(router.begin_pause(&reg, id))?;
+    // A terminal/internal operation already underway may still change
+    // inventory while the platform joins it. Do not close the live gate
+    // or lose the receipt until its actual transition has completed.
+    let change = check(router.with_live(&mut reg, id, |_, registry| registry.begin_change(id)))?;
+    let change = check(change)?;
+    assert_eq!(router.finish_pause(&reg, pause), Err(Error::BUSY));
+    assert_eq!(
+        check(router.inspect_retained(id, |_, phase| phase))?,
+        Phase::Quiescing(pause)
+    );
+    check(reg.rollback_change_restored(change))?;
+    check(router.unpause(&reg, pause))?;
+    let next = check(router.begin_pause(&reg, id))?;
+    assert_eq!(router.finish_pause(&reg, pause), Err(Error::STALE));
+    check(router.finish_pause(&reg, next))?;
+    assert_eq!(router.with_live(&mut reg, id, |_, _| ()), Err(Error::BUSY));
+    check(router.resume_internal(&reg, next))?;
+    assert_eq!(
+        router.with_admission(&mut reg, id, |_, _| ()),
+        Err(Error::BUSY)
+    );
+    check(router.unpause(&reg, next))?;
+    check(router.with_admission(&mut reg, id, |_, _| ()))?;
+    Ok(())
+}

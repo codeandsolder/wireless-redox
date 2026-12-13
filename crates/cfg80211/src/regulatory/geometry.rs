@@ -226,6 +226,48 @@ impl ChannelDef {
         (small.center == center && small.punctured == punctured).then_some(large)
     }
 
+    /// Largest contiguous, unpunctured primary-containing definition
+    /// that fits the receiver's actual contiguous width ceiling. This
+    /// projects a narrower hardware's tuning from an 80+80, 320 MHz
+    /// or punctured AP, without authorizing any RF operation.
+    ///
+    /// # Errors
+    /// The caller's ceiling is not a contiguous 20--320 MHz width or
+    /// the original primary cannot be represented.
+    pub fn primary_contiguous(self, maximum: Width) -> Result<Self, Error> {
+        if matches!(maximum, Width::Legacy20 | Width::Mhz80P80) {
+            return Err(Error::Geometry);
+        }
+        let primary = self.primary.frequency_khz().ok_or(Error::Geometry)?;
+        let mut width = self.width.segment_khz();
+        let mut center = self.center;
+        let mut punctured = self.punctured;
+        while width > maximum.segment_khz() || punctured != 0 {
+            if width <= 20_000 {
+                return Err(Error::Geometry);
+            }
+            let bits = width / 40_000;
+            if primary > center {
+                center += width / 4;
+                punctured >>= bits;
+            } else {
+                center -= width / 4;
+                punctured &= (1 << bits) - 1;
+            }
+            width /= 2;
+        }
+        let selected = match width {
+            20_000 if self.width == Width::Legacy20 => Width::Legacy20,
+            20_000 => Width::Mhz20,
+            40_000 => Width::Mhz40,
+            80_000 => Width::Mhz80,
+            160_000 => Width::Mhz160,
+            320_000 => Width::Mhz320,
+            _ => return Err(Error::Geometry),
+        };
+        Self::new(self.primary, selected, center, None, 0)
+    }
+
     /// Iterate all nominal subchannels in bitmap order, including punctures.
     ///
     /// The second 80 MHz segment, if present, follows the primary segment.

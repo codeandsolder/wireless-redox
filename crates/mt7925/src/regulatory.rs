@@ -196,6 +196,9 @@ const EMPTY: Rule = Rule {
     flags: 0,
 };
 
+// Constant initializer for the caller-owned heap workspace.
+static EMPTY_SKU: [[i8; power::SKU_LEN]; SKU_COUNT] = [[-127; power::SKU_LEN]; SKU_COUNT];
+
 /// Persistent caller-owned policy workspace. Allocate separately from
 /// the kernel stack. Entries and verified rules are private and cannot
 /// be edited while a published generation is in use.
@@ -203,6 +206,11 @@ const EMPTY: Rule = Rule {
 pub struct Table {
     entries: [Option<Entry>; MAX_CHANNELS],
     sku_ceiling: [i8; SKU_COUNT],
+    // Exact independently qualified country/board rate records, retained
+    // so a later network can replace its predecessor's temporary cap.
+    base_sku: [[i8; power::SKU_LEN]; SKU_COUNT],
+    country: Option<Country>,
+    bands: [bool; BANDS.len()],
     rules: [Rule; clc::MAX_REG_RULES],
     rule_count: usize,
     signed_required: bool,
@@ -223,6 +231,9 @@ impl Table {
         Self {
             entries: [None; MAX_CHANNELS],
             sku_ceiling: [-127; SKU_COUNT],
+            base_sku: EMPTY_SKU,
+            country: None,
+            bands: [false; BANDS.len()],
             rules: [EMPTY; clc::MAX_REG_RULES],
             rule_count: 0,
             signed_required: false,
@@ -237,6 +248,52 @@ impl Table {
 
     fn power_ceiling(&self, channel: Channel) -> Option<i8> {
         sku_index(channel).map(|index| self.sku_ceiling[index])
+    }
+
+    fn base_ceiling(&self, index: usize) -> i8 {
+        self.base_sku[index].iter().copied().max().unwrap_or(-127)
+    }
+
+    /// Replay the complete original band inventory. Every rate is the
+    /// intersection of its original independent ceiling and the selected
+    /// client's additional scalar bound. A previously tightened rate is
+    /// never reconstructed from the old maximum.
+    #[inline(never)]
+    fn program_client_band<L: Link>(
+        &self,
+        band: Band,
+        country: Country,
+        caps: &[i8; SKU_COUNT],
+        transport: &mut SessionTransport<'_, L>,
+        scratch: &mut [u8],
+    ) -> Result<(), Failure<L::Error>> {
+        for (index, channels) in power::channels(band).chunks(power::BATCH_SIZE).enumerate() {
+            let mut records =
+                core::array::from_fn::<_, { power::BATCH_SIZE }, _>(|_| power::Record {
+                    channel: 0,
+                    limits: [-127; power::SKU_LEN],
+                });
+            for (record, &number) in records.iter_mut().zip(channels) {
+                let slot = sku_index(Channel {
+                    band,
+                    number: u16::from(number),
+                })
+                .ok_or(Error::Geometry)?;
+                record.channel = number;
+                for (limit, &base) in record.limits.iter_mut().zip(&self.base_sku[slot]) {
+                    *limit = base.min(caps[slot]);
+                }
+            }
+            let len = power::batch(
+                country,
+                band,
+                index * power::BATCH_SIZE,
+                &records[..channels.len()],
+                scratch,
+            )?;
+            ack(transport, POWER_LIMIT, &scratch[..len])?;
+        }
+        Ok(())
     }
 
     fn verified(&mut self, rules: VerifiedRules<'_>) {
@@ -326,10 +383,12 @@ impl Table {
                     .restrictions()
                 | if caps.phy.supports_he() { 0 } else { f::NO_HE }
                 | if eht { 0 } else { f::NO_EHT };
-            if flags & f::INDOOR_ONLY != 0 && policy.environment != Environment::Indoor {
-                continue;
-            }
-            let mut access = host.access.min(restriction.access);
+            let mut access =
+                if flags & f::INDOOR_ONLY != 0 && policy.environment != Environment::Indoor {
+                    Access::Listen
+                } else {
+                    host.access.min(restriction.access)
+                };
             if flags & f::NO_IR != 0 {
                 access = access.min(Access::Client);
             }
@@ -506,11 +565,15 @@ impl Restriction {
         let bits = rule.flags;
         // NL80211 regulatory rule flags differ from Linux channel flags.
         // Unknown restrictive flags cannot become transmit authorization.
-        if bits & !0x07ff_f9ff != 0
-            || bits & (1 << 2) != 0 && environment != Environment::Outdoor
+        if bits & !0x07ff_f9ff != 0 {
+            return None;
+        }
+        // Installation restrictions govern emission, not reception.
+        // Retain the occupied spectrum and clamp both TX classes.
+        if bits & (1 << 2) != 0 && environment != Environment::Outdoor
             || bits & (1 << 3) != 0 && environment != Environment::Indoor
         {
-            return None;
+            self.access = Access::Listen;
         }
         self.no_cck |= bits & (1 << 1) != 0;
         if bits & ((1 << 5) | (1 << 6)) != 0 {
@@ -629,6 +692,16 @@ pub fn primary_channels(band: Band) -> impl Iterator<Item = Channel> {
     (start..=end)
         .map(move |number| Channel { band, number })
         .filter(|channel| primary(*channel))
+}
+
+/// Resolve an exact center frequency against the physical primary inventory.
+/// The generic IEEE channel arithmetic permits out-of-band numbers; those
+/// must not shadow a real primary on another band.
+#[must_use = "use the physical primary rather than a generic channel grid"]
+pub fn primary_from_frequency_khz(frequency: u32) -> Option<Channel> {
+    BANDS.into_iter().find_map(|band| {
+        Channel::from_frequency_khz(band, frequency).filter(|channel| primary(*channel))
+    })
 }
 
 pub(crate) fn primary_index(channel: Channel) -> Option<usize> {
@@ -761,6 +834,72 @@ impl Permit {
     #[must_use = "check the actual transmitted PHY"]
     pub const fn phy(self) -> Phy {
         self.phy
+    }
+}
+
+/// Additional power constraints for the selected original client
+/// connection.
+///
+/// Firmware SKU records are indexed by band and center, not
+/// by the host's fallback width or PHY; intersect all their constraints.
+/// This private plan does not itself authorize any RF publication.
+#[derive(Debug)]
+pub struct ClientPowerPlan {
+    first: Permit,
+    caps: [i8; SKU_COUNT],
+}
+
+impl ClientPowerPlan {
+    /// Start with the actual current native permit and shared conducted
+    /// ceiling for one waveform. Independent board and signed-regulatory
+    /// bounds remain in the original SKU, not in this transient plan.
+    /// # Errors
+    /// Non-client permit, missing or unrepresentable transmit power.
+    pub fn new(permit: Permit, conducted_mbm: i32) -> Result<Self, Error> {
+        let mut plan = Self {
+            first: permit,
+            caps: [126; SKU_COUNT],
+        };
+        plan.constrain(permit, conducted_mbm)?;
+        Ok(plan)
+    }
+
+    /// Original primary waveform. Re-resolve it after the acknowledged
+    /// power transaction; this old permit is not renewed implicitly.
+    #[must_use = "retain the primary channel permit"]
+    pub const fn primary(&self) -> Permit {
+        self.first
+    }
+
+    /// Convert a ceiling to signed half-dBm, rounding toward lower power
+    /// (including negative limits). -127 is the unavailable rate sentinel,
+    /// not a usable transmit power; never round an impossible bound up.
+    /// # Errors
+    /// No usable firmware value is at or below the requested ceiling.
+    pub fn ceiling(conducted_mbm: i32) -> Result<i8, Error> {
+        let half_dbm = conducted_mbm.div_euclid(50).min(126);
+        if half_dbm <= -127 {
+            return Err(Error::Denied);
+        }
+        i8::try_from(half_dbm).map_err(|_| Error::Denied)
+    }
+
+    /// Include another possible original firmware waveform.
+    /// # Errors
+    /// Foreign generation/primary/network class, passive or disabled
+    /// permit, invalid SKU center or unrepresentable ceiling.
+    pub fn constrain(&mut self, permit: Permit, conducted_mbm: i32) -> Result<(), Error> {
+        if permit.generation != self.first.generation
+            || permit.usage != self.first.usage
+            || !matches!(permit.usage, Usage::Client(_))
+            || permit.channel.control != self.first.channel.control
+            || permit.limit.is_none_or(|limit| limit <= -127)
+        {
+            return Err(Error::Denied);
+        }
+        let slot = sku_index(permit.channel.center).ok_or(Error::Geometry)?;
+        self.caps[slot] = self.caps[slot].min(Self::ceiling(conducted_mbm)?);
+        Ok(())
     }
 }
 
@@ -937,6 +1076,79 @@ impl Regulatory {
         Ok(generation)
     }
 
+    /// Replace the previous client's additional power constraints with
+    /// the exact selected complete waveform plan. Preserve original
+    /// per-rate board/CLC limits and the original band inventory.
+    ///
+    /// The caller must exclusively own the radio, have no installed peer
+    /// or autonomous transmitting producer, and join old publications
+    /// before entering. Every changed band is acknowledged in full; a
+    /// partial/uncertain transaction faults the entire generation.
+    /// # Errors
+    /// Stale plan or table, unavailable original policy/transport, or
+    /// rejected/uncertain firmware command.
+    #[inline(never)]
+    pub fn apply_client_power<L: Link>(
+        &mut self,
+        table: &mut Table,
+        plan: &ClientPowerPlan,
+        transport: &mut SessionTransport<'_, L>,
+        scratch: &mut [u8],
+    ) -> Result<Generation, Failure<L::Error>> {
+        let old = self.generation().ok_or(Error::State)?;
+        if table.generation != Some(old)
+            || plan.first.generation != old
+            || transport.epoch() != self.epoch
+            || !transport.is_idle()
+            || scratch.len() < power::MAX_BATCH
+            || self.permit(table, plan.first.channel, plan.first.usage, plan.first.phy)?
+                != plan.first
+        {
+            return Err(Error::State.into());
+        }
+        let country = table.country.ok_or(Error::State)?;
+        let mut desired = [-127; SKU_COUNT];
+        let mut changed = [false; BANDS.len()];
+        for (band_index, band) in BANDS.into_iter().enumerate() {
+            if !table.bands[band_index] {
+                continue;
+            }
+            for &number in power::channels(band) {
+                let slot = sku_index(Channel {
+                    band,
+                    number: u16::from(number),
+                })
+                .ok_or(Error::Geometry)?;
+                desired[slot] = table.base_ceiling(slot).min(plan.caps[slot]);
+                changed[band_index] |= desired[slot] != table.sku_ceiling[slot];
+            }
+        }
+        if !changed.into_iter().any(core::convert::identity) {
+            return Ok(old);
+        }
+        let serial = self.serial.checked_add(1).ok_or(Error::State)?;
+        self.serial = serial;
+        self.state = State::Applying;
+        table.generation = None;
+        for (band_index, band) in BANDS.into_iter().enumerate() {
+            if changed[band_index]
+                && let Err(error) =
+                    table.program_client_band(band, country, &desired, transport, scratch)
+            {
+                self.state = State::Faulted;
+                return Err(error);
+            }
+        }
+        table.sku_ceiling = desired;
+        let generation = Generation {
+            epoch: self.epoch,
+            serial,
+        };
+        table.generation = Some(generation);
+        self.state = State::Ready;
+        Ok(generation)
+    }
+
     /// Current acknowledged regulatory generation, if admission is open.
     #[must_use = "reject staged packets after regulatory closure or replacement"]
     pub fn generation(&self) -> Option<Generation> {
@@ -1057,11 +1269,13 @@ impl Regulatory {
             limit: if access == Access::Listen {
                 None
             } else {
-                Some(
-                    segment
-                        .limit
-                        .min(table.power_ceiling(channel.center).ok_or(Error::Denied)?),
-                )
+                let limit = segment
+                    .limit
+                    .min(table.power_ceiling(channel.center).ok_or(Error::Denied)?);
+                if limit <= -127 {
+                    return Err(Error::Denied);
+                }
+                Some(limit)
             },
         })
     }
@@ -1214,8 +1428,9 @@ impl<'a> Selection<'a> {
         }
         let len = table.domain(self.country, scratch)?;
         ack(transport, DOMAIN, &scratch[..len])?;
-        for band in BANDS {
-            if !config.capabilities.supports_band(band) {
+        for (band_index, band) in BANDS.into_iter().enumerate() {
+            table.bands[band_index] = config.capabilities.supports_band(band);
+            if !table.bands[band_index] {
                 continue;
             }
             for (index, channels) in power::channels(band).chunks(power::BATCH_SIZE).enumerate() {
@@ -1231,7 +1446,9 @@ impl<'a> Selection<'a> {
                     };
                     table.sku(policy, channel, record);
                     let ceiling = record.limits.iter().copied().max().ok_or(Error::Geometry)?;
-                    table.sku_ceiling[sku_index(channel).ok_or(Error::Geometry)?] = ceiling;
+                    let slot = sku_index(channel).ok_or(Error::Geometry)?;
+                    table.sku_ceiling[slot] = ceiling;
+                    table.base_sku[slot] = record.limits;
                 }
                 let len = power::batch(
                     self.country,
@@ -1243,6 +1460,7 @@ impl<'a> Selection<'a> {
                 ack(transport, POWER_LIMIT, &scratch[..len])?;
             }
         }
+        table.country = Some(self.country);
         Ok(())
     }
 }

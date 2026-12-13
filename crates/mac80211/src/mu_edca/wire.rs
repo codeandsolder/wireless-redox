@@ -4,7 +4,7 @@
 use super::{Error, Result};
 use crate::tx_scheduler::Ac;
 use core::num::NonZeroU8;
-use wireless_ieee80211::element::{Element, ElementId};
+use wireless_ieee80211::element::{Element, ElementId, write_element};
 
 /// HE MU EDCA extension element identifier.
 pub const EXTENSION_ID: u8 = 38;
@@ -192,9 +192,8 @@ impl Parameters {
     /// # Errors
     /// Insufficient output space.
     pub fn encode_ie(self, out: &mut [u8]) -> Result<usize> {
-        let out = out.get_mut(..IE_LEN).ok_or(Error::Space)?;
-        out[..3].copy_from_slice(&[255, 14, EXTENSION_ID]);
-        out[3..].copy_from_slice(&self.payload());
-        Ok(IE_LEN)
+        write_element(ElementId::Extension(EXTENSION_ID), &self.payload(), out)
+            .map(|wire| wire.len())
+            .map_err(|_| Error::Space)
     }
 }

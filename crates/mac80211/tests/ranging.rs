@@ -1166,3 +1166,34 @@ mod peer_feedback {
 
 #[path = "ranging/burst.rs"]
 mod burst_tests;
+
+#[test]
+fn signed_picosecond_bounds_keep_extreme_midpoints() -> Result<()> {
+    assert_eq!(Bounds::new(1, 0), Err(Error::Invalid));
+    assert_eq!(Bounds::new(i64::MIN, i64::MAX)?.midpoint(), 0);
+    assert_eq!(
+        Bounds::new(i64::MIN, i64::MIN + 1)?.midpoint(),
+        i64::MIN + 1
+    );
+    assert_eq!(
+        Bounds::new(i64::MAX - 1, i64::MAX)?.midpoint(),
+        i64::MAX - 1
+    );
+    assert_eq!(Bounds::point(i64::MIN).lower(), i64::MIN);
+    assert_eq!(Bounds::point(i64::MAX).upper(), i64::MAX);
+    Ok(())
+}
+
+#[test]
+fn elapsed_corrections_cancel_before_final_narrowing() -> Result<()> {
+    let mut fixture = Fixture::new([0, 0, 0, 1])?;
+    fixture.observations[0].uncertainty_ps = Bounds::point(i64::MAX);
+    fixture.observations[3].uncertainty_ps = Bounds::point(i64::MAX);
+    let exchange = fixture.exchange()?;
+    assert_eq!(exchange.measure(nz(1_000))?.rtt_ps(), Bounds::point(100));
+
+    fixture.observations[0].uncertainty_ps = Bounds::point(0);
+    let exchange = fixture.exchange()?;
+    assert!(matches!(exchange.measure(nz(1_000)), Err(Error::Overflow)));
+    Ok(())
+}

@@ -13,6 +13,7 @@ use crate::{
     wmi_vdev,
 };
 use core::{marker::PhantomData, num::NonZeroU64};
+use wireless_ieee80211::element::{Element, ElementId, RawTlv};
 use wireless_mac80211::{
     link_reconfiguration::{Authority, Id, LinkState, wire},
     mlme::topology::{Address, LINK_COUNT, Link},
@@ -287,13 +288,14 @@ pub fn encode_removal(target: RemovalTarget, ie: &[u8], out: &mut [u8]) -> Resul
     if target.vdev > u32::from(u8::MAX) || usize::from(target.number) >= LINK_COUNT {
         return Err(Error::Identity);
     }
-    let ([255, len, wire::EXTENSION], data) = ie.split_first_chunk::<3>().ok_or(Error::Wire)?
-    else {
-        return Err(Error::Wire);
-    };
-    if usize::from(*len) != data.len() + 1 {
+    let mut rest = ie;
+    let element = Element::read(&mut rest)
+        .map_err(|_| Error::Wire)?
+        .ok_or(Error::Wire)?;
+    if element.id != ElementId::Extension(wire::EXTENSION) || !rest.is_empty() {
         return Err(Error::Wire);
     }
+    let data = element.payload;
     let element = wire::Element::parse(data).map_err(|_| Error::Wire)?;
     // The recovered command parser accepts a single unfragmented profile,
     // with an optional MLD address and link address/countdown. No extension
@@ -307,14 +309,14 @@ pub fn encode_removal(target: RemovalTarget, ie: &[u8], out: &mut [u8]) -> Resul
         return Err(Error::Wire);
     }
     let common_len = usize::from(*data.get(2).ok_or(Error::Wire)?);
-    let profile = data.get(2 + common_len..).ok_or(Error::Wire)?;
-    let ([0, len], profile) = profile.split_first_chunk::<2>().ok_or(Error::Wire)? else {
-        return Err(Error::Wire);
-    };
-    if usize::from(*len) != profile.len() {
+    let mut rest = data.get(2 + common_len..).ok_or(Error::Wire)?;
+    let profile = RawTlv::read(&mut rest)
+        .map_err(|_| Error::Wire)?
+        .ok_or(Error::Wire)?;
+    if profile.tag != 0 || !rest.is_empty() {
         return Err(Error::Wire);
     }
-    let profile = wire::Profile::parse(profile).map_err(|_| Error::Wire)?;
+    let profile = wire::Profile::parse(profile.payload).map_err(|_| Error::Wire)?;
     if profile.link != target.number
         || profile.operation != wire::Operation::ApRemoval
         || profile.control & !0x006f != 0

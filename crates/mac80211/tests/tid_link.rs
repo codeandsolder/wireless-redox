@@ -427,12 +427,15 @@ fn complete_information_element_uses_shared_parser() -> Result<(), String> {
         Ok(mapping)
     );
     assert!(elements.next().is_none());
+    assert!(buffer[length..].iter().all(|byte| *byte == 0xa5));
     let mut short = [0xa5; MAX_LEN + 3];
-    assert_eq!(
-        mapping.encode_ie(&mut short[..length - 1]),
-        Err(WireError::Space)
-    );
-    assert_eq!(short, [0xa5; MAX_LEN + 3]);
+    for capacity in 0..length {
+        assert_eq!(
+            mapping.encode_ie(&mut short[..capacity]),
+            Err(WireError::Space)
+        );
+        assert_eq!(short, [0xa5; MAX_LEN + 3]);
+    }
     buffer[2] = 110;
     assert_eq!(
         Element::from_ie(check(

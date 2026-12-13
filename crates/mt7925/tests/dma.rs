@@ -10,6 +10,7 @@ const GLOBAL: u32 = 0xd_4208;
 const ENABLE: u32 = 0xd_4204;
 const STATUS: u32 = 0xd_4200;
 const MCU_STATUS: u32 = 0xd_41f0;
+const MCU_ENABLE: u32 = 0xd_41f4;
 const OUTER: u32 = 0x1_0188;
 const TX: u32 = (0x7fff << 4) | (7 << 25);
 const RX_MCU: u32 = 1;
@@ -128,6 +129,7 @@ fn init_order_and_exact_geometry() -> Result<(), String> {
     assert_eq!(backend.get(GLOBAL), 0x5020_b875);
     assert_eq!(backend.get(ENABLE), ALL);
     assert_eq!(backend.get(OUTER), 0xff);
+    assert_eq!(backend.get(MCU_ENABLE) & 0x3f, 0x3f);
     assert_eq!(backend.get(0xd_42b4), 1 << 28);
     assert_eq!(backend.get(0xd_4298), 0x0f00);
     assert_eq!(backend.get(0x2120), 2);
@@ -269,6 +271,57 @@ fn poll_masks_wake_and_stale_tickets() -> Result<(), String> {
     post_rx(&mut regs)?;
     check(ctrl.start(&mut regs))?;
     assert_eq!(ctrl.complete(&mut regs, next), Err(Error::WrongTicket));
+    Ok(())
+}
+
+#[test]
+fn firmware_recovery_never_schedules_ordinary_completions() -> Result<(), String> {
+    for recovery in (1..32_u32).map(|bits| bits << 1) {
+        let (mut ctrl, regs) = running()?;
+        let mut regs = mutate(regs, |io| {
+            io.set(STATUS, SW | RX_MCU | RX_DATA | (1 << 4));
+            io.set(MCU_STATUS, recovery | 1);
+            io.events.clear();
+        });
+        assert_eq!(
+            ctrl.interrupt(&mut regs),
+            Err(Error::FirmwareRecovery(recovery | 1))
+        );
+        assert_eq!(ctrl.state(), State::Faulted);
+        assert!(ctrl.interrupt(&mut regs).is_err());
+        let bus = regs.into_backend();
+        assert_eq!(bus.get(MCU_STATUS), 0);
+        assert_eq!(bus.get(ENABLE), 0);
+        assert_eq!(bus.get(OUTER), 0);
+        assert!(bus.events.iter().all(|event| !matches!(
+            event, Event::Write(ENABLE | OUTER, value) if *value != 0
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_during_retained_suspend_prevents_resume() -> Result<(), String> {
+    for bit in 1..=5 {
+        let (mut ctrl, regs) = suspended()?;
+        let status = 1 << bit;
+        let mut regs = mutate(regs, |bus| {
+            bus.set(MCU_STATUS, status);
+            bus.events.clear();
+        });
+        assert_eq!(
+            ctrl.resume_retained(&mut regs),
+            Err(Error::FirmwareRecovery(status))
+        );
+        assert_eq!(ctrl.state(), State::Faulted);
+        let bus = regs.into_backend();
+        assert_eq!(bus.get(MCU_STATUS), status);
+        assert_eq!(bus.get(ENABLE), 0);
+        assert_eq!(bus.get(OUTER), 0);
+        assert!(bus.events.iter().all(|event| !matches!(
+            event, Event::Write(GLOBAL, value) if value & 5 != 0
+        )));
+    }
     Ok(())
 }
 
@@ -498,6 +551,31 @@ mod plane {
             io.set(MCU_STATUS, u32::from(wake));
         }
         check(plane.interrupt())?.ok_or_else(|| "interrupt not admitted".to_owned())
+    }
+
+    #[test]
+    fn recovery_closes_epoch_and_joins_existing_workers() -> Result<(), String> {
+        let (mut plane, bus) = setup()?;
+        inject(&mut plane, &bus, RX_DATA | RX_MCU, false)?;
+        let active = check(plane.begin(Poll::RxData))?.ok_or("data")?;
+        {
+            let mut io = bus.0.borrow_mut();
+            io.set(STATUS, SW | (1 << 4));
+            io.set(MCU_STATUS, 4);
+        }
+        assert_eq!(
+            plane.interrupt(),
+            Err(PlaneError::Dma(Error::FirmwareRecovery(4)))
+        );
+        // The adapter closes the plane and mailbox under its IRQ lock.
+        check(plane.close())?;
+        assert!(plane.is_closed());
+        assert_eq!(check(plane.begin(Poll::RxMcu))?, None);
+        assert_eq!(check(plane.finish(active, Disposition::More))?, None);
+        assert_eq!(check(plane.interrupt())?, None);
+        assert_eq!(bus.0.borrow().get(ENABLE), 0);
+        assert_eq!(bus.0.borrow().get(OUTER), 0);
+        Ok(())
     }
 
     #[test]
