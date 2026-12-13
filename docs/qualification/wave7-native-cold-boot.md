@@ -1160,6 +1160,9 @@ manually or treat sorted variable equality as final raw restoration.
 Evidence is under the above admission: `batch-stage`, `batch-arm`,
 `batch-first/start/diagnostic/diagnostic.sha256`,
 `batch-second/second-boot.sha256`, and
-`batch-restock/restored/restoration.sha256`. Complete bounded NAND
-cleanup and hold release must separately pass before another issue
-uses the board.
+`batch-restock/restored/restoration.sha256`. Bounded NAND cleanup verified the complete original erased partition
+SHA256 `258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6`,
+zero bad blocks and uncorrectable ECC, corrected_bits=8. Original
+strict SSH trust and same stock boot verified after cleanup. Final
+`batch-restock/recovery.sha256` binds all restoration/cleanup seals.
+The issue hold and exclusive lease were released.
