@@ -512,7 +512,7 @@ pub struct Completed {
 
 impl Completed {
     /// Match the exact retained original member, partner and recovery serial.
-    #[must_use]
+    #[must_use = "validate the original member pair and recovery serial"]
     pub fn contains(self, setup: Setup, peer: Setup, serial: NonZeroU64) -> bool {
         self.serial == serial && (self.members == [setup, peer] || self.members == [peer, setup])
     }

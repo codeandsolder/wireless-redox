@@ -113,50 +113,50 @@ pub enum FetchControl {
 
 impl FetchWrite {
     /// Original member in group order.
-    #[must_use]
+    #[must_use = "route the write to its original member"]
     pub const fn member(self) -> usize {
         self.member
     }
 
     /// Original service incarnation.
-    #[must_use]
+    #[must_use = "validate the original service incarnation"]
     pub const fn origin(self) -> Identity {
         self.origin
     }
 
     /// Exact local ring.
-    #[must_use]
+    #[must_use = "access the original local ring"]
     pub const fn ring(self) -> MloRing {
         self.ring
     }
 
     /// Proposed operation type.
-    #[must_use]
+    #[must_use = "qualify the exact fetch operation"]
     pub const fn kind(self) -> FetchControl {
         self.kind
     }
 
     /// Complete original target word expected immediately before publication.
-    #[must_use]
+    #[must_use = "compare the full original word before writing"]
     pub const fn before(self) -> u32 {
         self.before
     }
 
     /// Check that the target has not changed since the paired observation.
     /// No rebasing of the write on an unexpected hardware word.
-    #[must_use]
+    #[must_use = "do not publish after unexpected hardware progress"]
     pub const fn matches_before(self, actual: u32) -> bool {
         self.before == actual
     }
 
     /// Full expected register word after the operation.
-    #[must_use]
+    #[must_use = "compare the full expected readback"]
     pub const fn word(self) -> u32 {
         self.word
     }
 
     /// Register belonging to the operation, if it is valid on this ring.
-    #[must_use]
+    #[must_use = "validate that the operation has a register on this ring"]
     pub const fn register(self) -> Option<RegisterWord> {
         match self.kind {
             FetchControl::Timer => match self.ring.consumer_prefetch() {
@@ -308,19 +308,19 @@ impl FetchSession {
     }
 
     /// Retain the original admitted inventory; never rebaseline after a write.
-    #[must_use]
+    #[must_use = "retain the admitted inventory without rebasing"]
     pub const fn original(&self) -> &[Sample; 2] {
         self.session.original()
     }
 
     /// Original complete consumer timer words.
-    #[must_use]
+    #[must_use = "retain the original timer words"]
     pub const fn original_timers(&self) -> &Timers {
         &self.original_timers
     }
 
     /// Original operation awaiting independent readback.
-    #[must_use]
+    #[must_use = "reconcile the original pending operation"]
     pub fn pending(&self) -> Option<Step> {
         self.pending
             .map(Step::Fetch)
@@ -328,7 +328,7 @@ impl FetchSession {
     }
 
     /// All configured fetch controls and enables have been checked closed.
-    #[must_use]
+    #[must_use = "require every fetch control and enable to close"]
     pub fn complete(&self) -> bool {
         self.pending.is_none() && self.session.complete()
     }

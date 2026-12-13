@@ -163,13 +163,13 @@ impl Teardown {
     }
 
     /// The original firmware radio, not an arbitrary PDEV selector.
-    #[must_use]
+    #[must_use = "route teardown to the original firmware radio"]
     pub const fn radio(self) -> Radio {
         self.0.permit.0.setup.radio
     }
 
     /// Exact stock067 host-initiated teardown fixed command.
-    #[must_use]
+    #[must_use = "publish the exact typed teardown command"]
     pub fn encode(self) -> [u8; 24] {
         let words = [
             MessageId::MLO_TEARDOWN.get(),
@@ -225,7 +225,7 @@ impl TeardownReceipt {
     }
 
     /// Original one-shot local teardown publication ticket.
-    #[must_use]
+    #[must_use = "retain the original one-shot publication ticket"]
     pub const fn ticket(self) -> ControlTicket {
         self.ticket
     }

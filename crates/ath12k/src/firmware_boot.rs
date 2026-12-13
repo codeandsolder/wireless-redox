@@ -125,7 +125,7 @@ pub enum PairOffError<E> {
 
 impl PairedOff {
     /// Bind the original two identities before any gate changes.
-    #[must_use]
+    #[must_use = "retain the original two identities through OFF"]
     pub const fn new(origins: [Identity; 2], chips: [ce_hw::Chip; 2]) -> Self {
         Self {
             origins,
@@ -138,19 +138,19 @@ impl PairedOff {
     }
 
     /// Retained acknowledgement inventory, including a partial OFF.
-    #[must_use]
+    #[must_use = "retain partial OFF acknowledgement evidence"]
     pub const fn receipts(&self) -> [Option<Off>; 2] {
         self.receipts
     }
 
     /// Whether a member's original OFF may have reached firmware.
-    #[must_use]
+    #[must_use = "account for uncertain OFF publication"]
     pub const fn attempted(&self) -> [bool; 2] {
         self.attempted
     }
 
     /// A completed pair, not a physical DMA-fence witness.
-    #[must_use]
+    #[must_use = "require both original OFF receipts"]
     pub fn completed(&self) -> Option<[Off; 2]> {
         self.complete.then_some(())?;
         Some([self.receipts[0]?, self.receipts[1]?])

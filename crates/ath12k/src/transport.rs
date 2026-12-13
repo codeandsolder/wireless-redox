@@ -2118,7 +2118,7 @@ impl Transport {
 
     /// Primary WMI endpoint for terminal control only, after upper admission
     /// has closed. Does not expose a runtime-ready radio after teardown.
-    #[must_use]
+    #[must_use = "use only the retained terminal control endpoint"]
     pub fn terminal_endpoint(&self) -> Option<Endpoint> {
         if matches!(self.lane, Lane::Running | Lane::MloTornDown) {
             self.radio_ready.map(|ready| ready.plan().endpoint())
@@ -2163,7 +2163,7 @@ impl Transport {
     }
 
     /// The exact original teardown receipt still owns the terminal lane.
-    #[must_use]
+    #[must_use = "require the exact teardown receipt before terminal suspension"]
     pub fn mlo_teardown_acknowledged(&self, ticket: ControlTicket) -> bool {
         self.lane == Lane::MloTornDown
             && self
@@ -2194,7 +2194,7 @@ impl Transport {
 
     /// Terminal control owns the original receive lane. Ordinary service
     /// payloads cannot enter runtime consumers once retirement is prepared.
-    #[must_use]
+    #[must_use = "exclude ordinary runtime consumers during terminal control"]
     pub const fn terminal_control_active(&self) -> bool {
         matches!(
             self.lane,
@@ -2211,7 +2211,7 @@ impl Transport {
 
     /// Whether this exact original publication received an HTC suspend ACK
     /// and has not subsequently received an invalidating event.
-    #[must_use]
+    #[must_use = "require the exact still-valid suspend acknowledgement"]
     pub fn suspend_acknowledged(&self, ticket: ControlTicket) -> bool {
         self.lane == Lane::Suspended(ticket)
     }

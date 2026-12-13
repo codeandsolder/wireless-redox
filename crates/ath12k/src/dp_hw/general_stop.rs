@@ -19,7 +19,7 @@ pub enum Gate {
 
 impl Gate {
     /// Original register.
-    #[must_use]
+    #[must_use = "access only the original gate register"]
     pub const fn register(self) -> Register {
         match self {
             Self::Wbm => device(WBM_BASE),
@@ -28,7 +28,7 @@ impl Gate {
     }
 
     /// Exact firmware clear mask, preserving every other bit.
-    #[must_use]
+    #[must_use = "preserve unrelated register bits"]
     pub const fn mask(self) -> u32 {
         match self {
             Self::Wbm => 0x1d,
@@ -122,7 +122,7 @@ pub struct Session {
 
 impl Session {
     /// Construct against the original physical pair.
-    #[must_use]
+    #[must_use = "retain the original pair before gate writes"]
     pub const fn new(boots: [BootIdentity; 2]) -> Self {
         Self {
             boots,
@@ -134,19 +134,19 @@ impl Session {
     }
 
     /// Exact original epochs.
-    #[must_use]
+    #[must_use = "validate the original pair epochs"]
     pub const fn boots(&self) -> [BootIdentity; 2] {
         self.boots
     }
 
     /// Retained original two-word samples.
-    #[must_use]
+    #[must_use = "retain the original samples for comparison"]
     pub const fn original(&self) -> Option<[Sample; 2]> {
         self.original
     }
 
     /// Expected held words, including partial-operation evidence.
-    #[must_use]
+    #[must_use = "verify the held words without rebasing"]
     pub const fn expected(&self) -> Option<[Sample; 2]> {
         self.expected
     }

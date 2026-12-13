@@ -393,7 +393,7 @@ impl Session {
 
     /// Original retained endpoint inventory, for diagnosis without re-reading
     /// or replacing any hardware owner.
-    #[must_use]
+    #[must_use = "diagnose against the original retained endpoints"]
     pub const fn original(&self) -> &[Sample; 2] {
         &self.original
     }

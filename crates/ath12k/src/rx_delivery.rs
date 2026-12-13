@@ -80,7 +80,7 @@ impl<T, S: DerefMut<Target = [Option<T>]>> Queue<T, S> {
     /// Pause the original FIFO for same-boot recovery. Pending complete
     /// MPDUs can be discarded after joining the checked-out consumer.
     /// A terminally closed queue cannot be paused or reopened.
-    #[must_use]
+    #[must_use = "join the exact paused consumer only after success"]
     pub fn pause(&mut self) -> bool {
         if self.admission != Admission::Open {
             return false;
@@ -91,7 +91,7 @@ impl<T, S: DerefMut<Target = [Option<T>]>> Queue<T, S> {
 
     /// Reopen only an empty paused FIFO after the sole consumer joins.
     /// The caller must establish that join and the same-boot readmission.
-    #[must_use]
+    #[must_use = "require successful same-boot readmission"]
     pub fn resume(&mut self) -> bool {
         if self.admission != Admission::Paused || !self.is_empty() {
             return false;

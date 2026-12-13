@@ -115,13 +115,13 @@ impl RegisterPredicate {
     }
 
     /// The original firmware register offset.
-    #[must_use]
+    #[must_use = "read the original firmware register"]
     pub const fn register(self) -> RegisterWord {
         self.register
     }
 
     /// Evaluate only accessible words; unavailable/refused is not false.
-    #[must_use]
+    #[must_use = "distinguish unavailable words from a false predicate"]
     pub const fn evaluate(self, value: ReadResult) -> Option<bool> {
         match value {
             ReadResult::Word(word) => Some(word & self.mask == self.expected),
@@ -221,7 +221,7 @@ impl WsiInterruptSample {
 
     /// The firmware's raw bit-one predicate precedes interrupt masking.
     /// False means not observed in this read, not that recovery did not run.
-    #[must_use]
+    #[must_use = "retain uncertainty when the raw status is unavailable"]
     pub const fn fast_recovery_pending(self) -> Option<bool> {
         match self.words[0] {
             ReadResult::Word(value) => Some(value & 2 != 0),
@@ -231,7 +231,7 @@ impl WsiInterruptSample {
 
     /// Status AND mask for each bank, as in the firmware handler.
     /// Unavailable or refused operands leave the corresponding result unknown.
-    #[must_use]
+    #[must_use = "retain each bank independently of unavailable operands"]
     pub const fn masked_status(self) -> [Option<u32>; 2] {
         const fn masked(status: ReadResult, mask: ReadResult) -> Option<u32> {
             match (status, mask) {
@@ -308,7 +308,7 @@ impl MxiSample {
     /// individual register read. Unlike the vendor's four-read
     /// comparison, this does not mistake intervening pointer
     /// advancement for an imbalance. Neither is a fabric fence.
-    #[must_use]
+    #[must_use = "interpret the four original FIFO samples"]
     pub fn fifo_balanced_words(self) -> [Option<bool>; 4] {
         self.fifo.map(|value| match value {
             ReadResult::Word(word) => {
@@ -324,7 +324,7 @@ impl MxiSample {
         clippy::verbose_bit_mask,
         reason = "Preserve the vendor six-bit FIFO pointer comparison."
     )]
-    #[must_use]
+    #[must_use = "preserve unknown predicates as unknown"]
     pub const fn matches(self) -> [Option<bool>; 3] {
         let fifo = match self.fifo {
             [
@@ -393,7 +393,7 @@ pub enum PreResetGate {
 
 impl PreResetGate {
     /// Firmware-relative register, not a host MMIO route.
-    #[must_use]
+    #[must_use = "access the original firmware-relative register"]
     pub const fn register(self) -> RegisterWord {
         match self {
             Self::Dmac => RegisterWord(0x0094_4078),
@@ -413,7 +413,7 @@ impl PreResetGate {
 
     /// Construct a typed operation only from an accessible word that
     /// actually needs changing. Already-held words do not authorize writes.
-    #[must_use]
+    #[must_use = "only publish a qualified gate change"]
     pub const fn prepare(self, original: u32) -> Option<PreResetWrite> {
         let held = self.held_word(original);
         if matches!(original, u32::MAX | 0xdead_c0de) || held == original {
@@ -436,7 +436,7 @@ pub struct PreResetWrite {
 
 impl PreResetWrite {
     /// Expected complete register readback.
-    #[must_use]
+    #[must_use = "verify the complete expected readback"]
     pub const fn word(self) -> u32 {
         self.word
     }
@@ -680,14 +680,14 @@ impl MloRing {
     }
 
     /// Original producer/consumer MLO engine register.
-    #[must_use]
+    #[must_use = "read the original MLO engine register"]
     pub const fn engine(self) -> RegisterWord {
         RegisterWord(self.base() + 0x74)
     }
 
     /// Consumer prefetch timer and status, in that order.
     /// Producers do not have these consumer registers.
-    #[must_use]
+    #[must_use = "use prefetch registers only on consumers"]
     pub const fn consumer_prefetch(self) -> Option<[RegisterWord; 2]> {
         match self {
             Self::ReoIn1 | Self::ReoIn2 | Self::TqmIn1(_) | Self::TqmIn2(_) => Some([
@@ -714,7 +714,7 @@ pub struct MloEngineWord(u32);
 
 impl MloEngineWord {
     /// Decode one accessible full engine word.
-    #[must_use]
+    #[must_use = "reject inaccessible engine words"]
     pub const fn new(word: u32) -> Option<Self> {
         if matches!(word, u32::MAX | 0xdead_c0de) {
             None
@@ -724,26 +724,26 @@ impl MloEngineWord {
     }
 
     /// Original full word.
-    #[must_use]
+    #[must_use = "preserve the complete original register word"]
     pub const fn raw(self) -> u32 {
         self.0
     }
 
     /// Configured pointer-fetch interval field, not a time in seconds.
-    #[must_use]
+    #[must_use = "interpret the configured interval field"]
     pub const fn interval(self) -> u32 {
         (self.0 >> 4) & 7
     }
 
     /// Third SRNG state-machine field.
-    #[must_use]
+    #[must_use = "interpret the original SRNG state"]
     pub const fn state3(self) -> u32 {
         (self.0 >> 7) & 3
     }
 
     /// Value produced by the vendor interval-clear operation.
     /// This is a proposed register value, not authority to write it.
-    #[must_use]
+    #[must_use = "qualify the proposed word before writing"]
     pub const fn without_interval(self) -> u32 {
         self.0 & !0x70
     }
@@ -777,7 +777,7 @@ impl ConsumerPrefetch {
     }
 
     /// Configured timer mode (three bits).
-    #[must_use]
+    #[must_use = "retain unavailable timer mode as unknown"]
     pub const fn mode(self) -> Option<u32> {
         match self.timer {
             ReadResult::Word(word) => Some(word & 7),
@@ -786,7 +786,7 @@ impl ConsumerPrefetch {
     }
 
     /// Outstanding prefetched entries (eight-bit count).
-    #[must_use]
+    #[must_use = "retain unavailable prefetched count as unknown"]
     pub const fn count(self) -> Option<u32> {
         match self.status {
             ReadResult::Word(word) => Some((word >> 16) & 0xff),
@@ -795,7 +795,7 @@ impl ConsumerPrefetch {
     }
 
     /// Internal tail pointer, not a host DMA address.
-    #[must_use]
+    #[must_use = "interpret the internal tail rather than a DMA address"]
     pub const fn tail(self) -> Option<u32> {
         match self.status {
             ReadResult::Word(word) => Some(word & 0xffff),
@@ -907,7 +907,7 @@ impl MloEnable {
 
     /// Check the target immediately before a proposed enable-bit change.
     /// The idle indication is independently sampled and may change.
-    #[must_use]
+    #[must_use = "refuse changed target bits before writing"]
     pub const fn matches_before(self, current: u32) -> bool {
         current & !0x80 == self.before & !0x80
     }

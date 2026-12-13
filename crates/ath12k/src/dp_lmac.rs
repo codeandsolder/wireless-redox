@@ -193,7 +193,7 @@ impl RefillReset {
     }
 
     /// The original ring and coherent pointer extents.
-    #[must_use]
+    #[must_use = "use the original ring and coherent pointer extents"]
     pub const fn ring(&self) -> Ring {
         self.ring
     }

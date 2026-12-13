@@ -41,7 +41,7 @@ pub enum Abort<'a> {
 
 impl Abort<'_> {
     /// Check that this scope names the exact original packet's boot.
-    #[must_use]
+    #[must_use = "validate the original packet boot before retiring it"]
     pub fn contains(self, boot: BootIdentity) -> bool {
         match self {
             Self::Terminal(proof) => proof.contains(boot),
