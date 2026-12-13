@@ -53,8 +53,8 @@ pub(super) fn relative_ns(stamp: Stamp, base: Stamp) -> Result<Interval> {
 
 pub(super) fn relative_ticks(interval: Interval, hz: u64) -> Result<Interval> {
     Interval::new(
-        scale(interval.lo, hz, 1_000_000_000, false)?,
-        scale(interval.hi, hz, 1_000_000_000, true)?,
+        scale(interval.lower(), hz, 1_000_000_000, false)?,
+        scale(interval.upper(), hz, 1_000_000_000, true)?,
     )
 }
 
@@ -63,18 +63,18 @@ pub(super) fn relative_ticks(interval: Interval, hz: u64) -> Result<Interval> {
 // outward bound; an impossible fractional-only tick interval is empty.
 pub(super) fn integral_ticks(interval: Interval, hz: u64) -> Result<Interval> {
     Interval::new(
-        scale(interval.lo, hz, 1_000_000_000, true)?,
-        scale(interval.hi, hz, 1_000_000_000, false)?,
+        scale(interval.lower(), hz, 1_000_000_000, true)?,
+        scale(interval.upper(), hz, 1_000_000_000, false)?,
     )
     .map_err(|_| Error::OutsideValidity)
 }
 
 pub(super) fn product_ppb(x: Interval, slope: Interval) -> Result<Interval> {
     let values = [
-        x.lo.checked_mul(slope.lo),
-        x.lo.checked_mul(slope.hi),
-        x.hi.checked_mul(slope.lo),
-        x.hi.checked_mul(slope.hi),
+        x.lower().checked_mul(slope.lower()),
+        x.lower().checked_mul(slope.upper()),
+        x.upper().checked_mul(slope.lower()),
+        x.upper().checked_mul(slope.upper()),
     ];
     let mut lo = i128::MAX;
     let mut hi = i128::MIN;
@@ -87,17 +87,31 @@ pub(super) fn product_ppb(x: Interval, slope: Interval) -> Result<Interval> {
 }
 
 pub(super) fn inverse_ppb(y: Interval, slope: Interval) -> Result<Interval> {
-    let low = y.lo.checked_mul(PPB).ok_or(Error::Overflow)?;
-    let high = y.hi.checked_mul(PPB).ok_or(Error::Overflow)?;
+    let low = y.lower().checked_mul(PPB).ok_or(Error::Overflow)?;
+    let high = y.upper().checked_mul(PPB).ok_or(Error::Overflow)?;
     // Positive slope is guaranteed by the validated oscillator limits.
     Interval::new(
-        floor_div(low, if low < 0 { slope.lo } else { slope.hi })?,
-        ceil_div(high, if high < 0 { slope.hi } else { slope.lo })?,
+        floor_div(
+            low,
+            if low < 0 {
+                slope.lower()
+            } else {
+                slope.upper()
+            },
+        )?,
+        ceil_div(
+            high,
+            if high < 0 {
+                slope.upper()
+            } else {
+                slope.lower()
+            },
+        )?,
     )
 }
 
 pub(super) fn wander(x: Interval, rate: u32) -> Result<i128> {
-    let extent = x.lo.unsigned_abs().max(x.hi.unsigned_abs());
+    let extent = x.lower().unsigned_abs().max(x.upper().unsigned_abs());
     let extent = i128::try_from(extent).map_err(|_| Error::Overflow)?;
     ceil_div(
         extent
@@ -108,23 +122,29 @@ pub(super) fn wander(x: Interval, rate: u32) -> Result<i128> {
 }
 
 pub(super) fn slope_between(x: Interval, y: Interval, prior: Interval) -> Result<(i128, i128)> {
-    if x.lo <= 0 {
+    if x.lower() <= 0 {
         // Overlapping source intervals do not establish an ordered baseline.
-        return Ok((prior.lo, prior.hi));
+        return Ok((prior.lower(), prior.upper()));
     }
-    let lo = if y.lo <= 0 {
-        prior.lo
+    let lo = if y.lower() <= 0 {
+        prior.lower()
     } else {
-        floor_div(y.lo.checked_mul(PPB).ok_or(Error::Overflow)?, x.hi)?
+        floor_div(
+            y.lower().checked_mul(PPB).ok_or(Error::Overflow)?,
+            x.upper(),
+        )?
     };
-    let hi = if y.hi < 0 {
-        prior.lo - 1
+    let hi = if y.upper() < 0 {
+        prior.lower() - 1
     } else {
-        ceil_div(y.hi.checked_mul(PPB).ok_or(Error::Overflow)?, x.lo)?
+        ceil_div(
+            y.upper().checked_mul(PPB).ok_or(Error::Overflow)?,
+            x.lower(),
+        )?
     };
     // Preserve impossible constraints, including those caused by an outlier.
     Ok((
-        lo.clamp(prior.lo, prior.hi + 1),
-        hi.clamp(prior.lo - 1, prior.hi),
+        lo.clamp(prior.lower(), prior.upper() + 1),
+        hi.clamp(prior.lower() - 1, prior.upper()),
     ))
 }

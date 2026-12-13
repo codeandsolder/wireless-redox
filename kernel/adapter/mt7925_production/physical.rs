@@ -23,7 +23,7 @@ use crate::{
     mt7925::ReceiveSink,
     mt7925_cqm, mt7925_device,
     mt7925_driver::{self, DeviceRetirement, Frontend, Live, Port},
-    mt7925_netdev::scheduled::{Account, terminal},
+    mt7925_netdev::scheduled::{Account, pump::Pump, terminal},
     mt7925_service,
     mt7925_station::Stations,
     mt7925_wiphy::Published,
@@ -160,6 +160,10 @@ pub(crate) unsafe trait Host: Sized + Send + 'static {
         id: WiphyId,
         port: &Arc<Port<Physical<Self>>>,
     ) -> Result;
+    /// Stop original management and regulatory work, retaining the
+    /// actual receipts. Restore must be retryable after a partial pause.
+    fn pause_join(&mut self) -> Result;
+    fn resume(&mut self) -> Result;
     fn close(&mut self) -> Result;
     fn retired(&mut self, retired: &DeviceRetirement<'_, Physical<Self>>) -> Result;
 }
@@ -224,6 +228,34 @@ fn wake<H: Host>(core: &FamilyCore<H>, id: WiphyId) {
     });
 }
 
+/// Reclaimed capacity must wake only the original live frontend.
+fn wake_data<H: Host>(core: &FamilyCore<H>, id: WiphyId, epoch: Epoch) {
+    let _ = core.inspect_retained(id, |frontend, phase| {
+        // Capacity can return after the host producer has paused. Remember
+        // it in the original FIFO; pause prevents actual dispatch.
+        use wireless_cfg80211::runtime::production::Phase;
+        if !matches!(phase, Phase::Live | Phase::Quiescing(_) | Phase::Paused(_)) {
+            return Ok(());
+        }
+        let device = H::project(frontend)?;
+        if device.data.epoch() != epoch {
+            return Err(dispatch::Error::STALE);
+        }
+        device.interfaces.credit();
+        if let Some(binding) = &device.binding {
+            Pump::kick(&binding.pump);
+        }
+        Ok(())
+    });
+}
+
+struct CreditWake<S: terminal::Sink>(Arc<terminal::Deferred<S>>);
+impl<S: terminal::Sink> Wake for CreditWake<S> {
+    fn kick(&self) {
+        terminal::Deferred::request_data(&self.0);
+    }
+}
+
 /// Actual original physical frontend. The callback Arcs exist before
 /// boot; no device is visible until they bind the same private wiphy.
 pub(crate) struct Physical<H: Host> {
@@ -234,6 +266,7 @@ pub(crate) struct Physical<H: Host> {
     publication: Option<NativePublication<H>>,
     scan: Option<Arc<NativeScan<H>>>,
     deadline: Option<Arc<NativeDeadline<H>>>,
+    upper_paused: bool,
     closed: bool,
     retired: bool,
 }
@@ -311,7 +344,21 @@ impl<H: Host> Physical<H> {
             admin,
         )?;
         self.sink
-            .bind(family.core.clone(), id, family.publisher, data::<H>)
+            .bind(
+                family.core.clone(),
+                id,
+                family.publisher,
+                data::<H>,
+                wake_data::<H>,
+            )
+            .map_err(errno)?;
+        let credit: Arc<dyn Wake> = Arc::new(CreditWake(self.status.clone()), GFP_KERNEL)?;
+        family
+            .core
+            .preparing(id, |frontend| {
+                data::<H>(frontend)?.install_credit_wake(credit)
+            })
+            .map_err(errno)?
             .map_err(errno)?;
         self.rx
             .bind(Ingress::new(
@@ -366,6 +413,57 @@ impl<H: Host> Physical<H> {
         NativeDeadline::<H>::bind(slot.as_ref().ok_or(ENODEV)?)
     }
 
+    /// Block external work, join upper producers while internal callbacks
+    /// can still finish, then close internal admission. The PCI owner
+    /// must keep the original Port open until all these joins return.
+    /// On failure, retain the exact partial pause for rollback.
+    #[inline(never)]
+    pub(crate) fn pause_upper(&mut self) -> Result {
+        if self.closed || self.upper_paused {
+            return Err(EBUSY);
+        }
+        let publication = self.publication.as_mut().ok_or(ENODEV)?;
+        publication.begin_pause()?;
+        self.upper_paused = true;
+        if let Some(deadline) = &self.deadline {
+            deadline.pause_join().map_err(errno)?;
+        }
+        if let Some(scan) = &self.scan {
+            scan.pause_join().map_err(errno)?;
+        }
+        self.host.pause_join()?;
+        publication.pause_hosts()?;
+        self.rx.pause_join().map_err(errno)?;
+        publication.finish_pause()
+    }
+
+    /// Restore after a completed native resume or a verified awake
+    /// rollback. Internal callbacks must be admitted before their
+    /// workers rearm; new external commands are admitted last.
+    #[inline(never)]
+    pub(crate) fn resume_upper(&mut self) -> Result {
+        if self.closed {
+            return Err(ENODEV);
+        }
+        if !self.upper_paused {
+            return Ok(());
+        }
+        let publication = self.publication.as_mut().ok_or(ENODEV)?;
+        publication.resume_internal()?;
+        publication.resume_hosts()?;
+        self.rx.resume().map_err(errno)?;
+        self.host.resume()?;
+        if let Some(scan) = &self.scan {
+            NativeScan::<H>::resume(scan).map_err(errno)?;
+        }
+        if let Some(deadline) = &self.deadline {
+            NativeDeadline::<H>::resume(deadline).map_err(errno)?;
+        }
+        publication.unpause()?;
+        self.upper_paused = false;
+        Ok(())
+    }
+
     fn close_native(&mut self) -> Result {
         if self.closed {
             return Ok(());
@@ -386,7 +484,9 @@ impl<H: Host> Physical<H> {
         self.host.close()?;
         if let Some(publication) = &mut self.publication {
             publication.close()?;
+            publication.drain_software(&self.status)?;
         }
+        self.upper_paused = false;
         self.closed = true;
         Ok(())
     }
@@ -406,6 +506,9 @@ impl<H: Host> Physical<H> {
         // MLME may retain a BSS hold even after all scanning is fenced.
         // The host releases those original references before cache removal.
         self.host.retired(retired)?;
+        if let Some(publication) = &mut self.publication {
+            publication.release_interfaces(retired)?;
+        }
         if let Some(scan) = &self.scan {
             scan.retire_cache(retired).map_err(errno)?;
         }
@@ -448,6 +551,7 @@ unsafe impl<H: Host> Frontend for Physical<H> {
             publication: None,
             scan: None,
             deadline: None,
+            upper_paused: false,
             closed: false,
             retired: false,
         })
@@ -475,6 +579,14 @@ unsafe impl<H: Host> Frontend for Physical<H> {
 
     fn publish(&mut self, port: Arc<Port<Self>>) -> Result {
         self.publish_native(port)
+    }
+
+    fn pause_upper(&mut self) -> Result {
+        Physical::pause_upper(self)
+    }
+
+    fn resume_upper(&mut self) -> Result {
+        Physical::resume_upper(self)
     }
 
     fn unpublish(&mut self) -> Result {

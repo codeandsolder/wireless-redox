@@ -163,6 +163,9 @@ fn responses() -> Result<(), Error> {
         id: 3,
         operation: Operation::Set,
     };
+    assert_eq!(cmd.response(seq, &packet), Err(Error::WrongCommand));
+    packet[38] = 2;
+    assert_eq!(patch.response(seq, &packet[..41]), Err(Error::WrongCommand));
     for len in 0..52 {
         assert_eq!(
             cmd.response(seq, &packet[..len]),
@@ -201,4 +204,45 @@ fn raw_scatter_has_one_representation() {
         alias.response(Sequence::FIRST, &[]),
         Err(Error::ScatterAlias)
     );
+}
+
+#[test]
+fn register_query_geometry_matches_physical_batch_capacity() -> Result<(), Error> {
+    use wireless_mt7925::mcu::RegisterQuery;
+    let mut storage = vec![0xff; RegisterQuery::MAX_REQUEST_LEN + 1];
+    let addresses: Vec<_> = (0..124).map(|i| 0x820d_8000 + i * 4).collect();
+    for count in [1, 2, 20, 123, 124] {
+        let query = RegisterQuery::encode(&addresses[..count], &mut storage)?;
+        assert_eq!(query.request().len(), 4 + 12 * count);
+        let mut response = query.request().to_vec();
+        let values: Vec<_> = (0..count)
+            .map(|i| if i % 2 == 0 { u32::MAX } else { 0x7eff })
+            .collect();
+        for (entry, value) in response[4..]
+            .as_chunks_mut::<12>()
+            .0
+            .iter_mut()
+            .zip(&values)
+        {
+            entry[8..].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(query.decode(&response)?.iter().collect::<Vec<_>>(), values);
+    }
+    for addresses in [
+        &[][..],
+        &[0x820d_811d][..],
+        &[0x0221_bfbc][..],
+        &[0x9900_0000][..],
+    ] {
+        assert_eq!(
+            RegisterQuery::encode(addresses, &mut storage),
+            Err(Error::InvalidRegisterRequest)
+        );
+    }
+    assert_eq!(RegisterQuery::request_len(125), None);
+    assert_eq!(
+        RegisterQuery::encode(&addresses[..2], &mut storage[..27]),
+        Err(Error::BufferTooShort)
+    );
+    Ok(())
 }

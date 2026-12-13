@@ -32,6 +32,9 @@ done
 limit=$(sed -n 's/^CONFIG_FRAME_WARN=//p' "$config")
 case "$limit" in ''|*[!0-9]*) echo "invalid target frame threshold" >&2; exit 1;; esac
 test "$limit" -gt 0
+# The native target contract caps frames at 2048 bytes even when a
+# kernel configuration permits a larger warning threshold.
+test "$limit" -le 2048 || limit=2048
 work=$(mktemp -d "$scratch/native-mt7925-production.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -54,7 +57,10 @@ if rg '(__[us]?(div|mod)(ti3|modti4)|__multi3|__muloti4| U (cfg80211_|ieee80211_
     echo "unexpected arithmetic or legacy wireless symbol" >&2
     exit 1
 fi
-"$repo/kernel/probe/check-stack.sh" "$limit" "$work/module.o" "$work/wireless_mt7925.o" "$work/wireless_mac80211.o"
+# Check all target-metadata Rust objects and the actual final linked ELF.
+"$repo/kernel/probe/check-stack.sh" "$limit" \
+    "$work/module.o" "$work/wireless_mt7925.o" "$work/wireless_mac80211.o" \
+    "$work/wireless_cfg80211.o" "$work/wireless_ieee80211.o" "$module"
 sha256sum -c "$work/inputs.sha256"
 test "$(git -C "$repo" rev-parse HEAD)" = "$revision"
 printf 'revision: %s\narchitecture: %s\nvermagic: %s\n' "$revision" "$arch" "$vermagic"

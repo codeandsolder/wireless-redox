@@ -2,7 +2,7 @@
 //! Checked TTLM extension payload (excluding the extension identifier).
 
 use core::num::NonZeroU16;
-use wireless_ieee80211::element::{Element as Ie, ElementId};
+use wireless_ieee80211::element::{Element as Ie, ElementId, write_element};
 
 /// The eight `QoS` data traffic identifiers.
 pub const TIDS: usize = 8;
@@ -144,17 +144,14 @@ impl Element {
     /// # Errors
     /// Insufficient output space; output remains unchanged.
     pub fn encode_ie(self, output: &mut [u8]) -> Result<usize, WireError> {
-        let mut storage = [0; MAX_LEN + 3];
-        let payload = self.encode(&mut storage[3..])?;
-        storage[0] = 255;
-        storage[1] = u8::try_from(payload + 1).map_err(|_| WireError::Space)?;
-        storage[2] = EXTENSION_ID;
-        let length = payload + 3;
-        output
-            .get_mut(..length)
-            .ok_or(WireError::Space)?
-            .copy_from_slice(&storage[..length]);
-        Ok(length)
+        let (payload, length) = self.payload();
+        write_element(
+            ElementId::Extension(EXTENSION_ID),
+            &payload[..length],
+            output,
+        )
+        .map(|wire| wire.len())
+        .map_err(|_| WireError::Space)
     }
 
     /// Decode exactly one payload.
@@ -255,6 +252,15 @@ impl Element {
     /// # Errors
     /// Insufficient output space; output remains unchanged.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, WireError> {
+        let (payload, length) = self.payload();
+        output
+            .get_mut(..length)
+            .ok_or(WireError::Space)?
+            .copy_from_slice(&payload[..length]);
+        Ok(length)
+    }
+
+    fn payload(self) -> ([u8; MAX_LEN], usize) {
         let mut storage = [0; MAX_LEN];
         let mut control = self.direction.bits();
         if self.width == Width::One {
@@ -293,16 +299,12 @@ impl Element {
                 cursor += width;
             }
         }
-        output
-            .get_mut(..cursor)
-            .ok_or(WireError::Space)?
-            .copy_from_slice(&storage[..cursor]);
-        Ok(cursor)
+        (storage, cursor)
     }
 }
 
 fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], WireError> {
-    let (field, rest) = bytes.split_at_checked(N).ok_or(WireError::Truncated)?;
+    let (field, rest) = bytes.split_first_chunk().ok_or(WireError::Truncated)?;
     *bytes = rest;
-    field.try_into().map_err(|_| WireError::Truncated)
+    Ok(*field)
 }

@@ -4,7 +4,7 @@
 //! Checked management exchange wire layouts. The frame owner remains external.
 
 use core::num::NonZeroU16;
-use wireless_ieee80211::element::{ElementId, Elements};
+use wireless_ieee80211::element::{ElementId, Elements, write_element};
 
 use super::policy::{self, Algorithm};
 
@@ -308,8 +308,9 @@ pub fn auth_frame_parts<'a>(
     body[used..used + ies.len()].copy_from_slice(ies);
     if append {
         let mle = &mut body[used + ies.len()..];
-        mle[..6].copy_from_slice(&[255, 10, 107, 0, 0, 7]);
-        mle[6..].copy_from_slice(&target.local().bytes());
+        let mut payload = [0, 0, 7, 0, 0, 0, 0, 0, 0];
+        payload[3..].copy_from_slice(&target.local().bytes());
+        write_element(ElementId::Extension(107), &payload, mle).map_err(|_| Error::Capacity)?;
     }
     write_header(header, 11, target.local().bytes(), target.peer().bytes())?;
     Ok(frame)

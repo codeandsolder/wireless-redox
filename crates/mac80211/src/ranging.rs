@@ -18,7 +18,7 @@ use core::num::{NonZeroU64, NonZeroU128};
 use crate::{
     clock_correlation::{Class, Direction, Domain, Radio},
     telemetry::{Scope, Stamp},
-    wide_math,
+    wide_math::{self, ClosedInterval},
 };
 
 pub use calibration::{
@@ -51,47 +51,41 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 /// Inclusive signed picosecond bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Bounds {
-    lo: i64,
-    hi: i64,
-}
+pub struct Bounds(ClosedInterval<i64>);
 
 impl Bounds {
     /// Exact point without additional uncertainty.
     #[must_use = "retain the constructed exact uncertainty interval"]
     pub const fn point(value: i64) -> Self {
-        Self {
-            lo: value,
-            hi: value,
-        }
+        Self(ClosedInterval::point(value))
     }
 
     /// Construct inclusive bounds.
     /// # Errors
     /// Reversed bounds.
     pub const fn new(lo: i64, hi: i64) -> Result<Self> {
-        if lo > hi {
-            return Err(Error::Invalid);
+        match ClosedInterval::<i64>::new(lo, hi) {
+            Some(interval) => Ok(Self(interval)),
+            None => Err(Error::Invalid),
         }
-        Ok(Self { lo, hi })
     }
 
     /// Inclusive lower endpoint.
     #[must_use = "use the conservative lower endpoint"]
     pub const fn lower(self) -> i64 {
-        self.lo
+        self.0.lower()
     }
 
     /// Inclusive upper endpoint.
     #[must_use = "use the conservative upper endpoint"]
     pub const fn upper(self) -> i64 {
-        self.hi
+        self.0.upper()
     }
 
     /// Midpoint, rounded toward zero.
     #[must_use = "retain the computed interval midpoint"]
     pub const fn midpoint(self) -> i64 {
-        i64::midpoint(self.lo, self.hi)
+        self.0.midpoint()
     }
 
     fn from_wide(lo: i128, hi: i128) -> Result<Self> {
@@ -101,18 +95,16 @@ impl Bounds {
         )
     }
 
+    fn narrow(interval: ClosedInterval<i128>) -> Result<Self> {
+        interval.narrow().map(Self).ok_or(Error::Overflow)
+    }
+
     fn add(self, other: Self) -> Result<Self> {
-        Self::new(
-            self.lo.checked_add(other.lo).ok_or(Error::Overflow)?,
-            self.hi.checked_add(other.hi).ok_or(Error::Overflow)?,
-        )
+        self.0.add(other.0).map(Self).ok_or(Error::Overflow)
     }
 
     fn sub(self, other: Self) -> Result<Self> {
-        Self::new(
-            self.lo.checked_sub(other.hi).ok_or(Error::Overflow)?,
-            self.hi.checked_sub(other.lo).ok_or(Error::Overflow)?,
-        )
+        self.0.sub(other.0).map(Self).ok_or(Error::Overflow)
     }
 }
 
@@ -234,7 +226,7 @@ fn counter_duration(
         i64::try_from(scaled_duration(numerator, high_div, true).ok_or(Error::Overflow)?)
             .map_err(|_| Error::Overflow)?,
     )?;
-    if u64::try_from(bounds.hi).map_err(|_| Error::Duration)? > max_ps.get() {
+    if u64::try_from(bounds.upper()).map_err(|_| Error::Duration)? > max_ps.get() {
         return Err(Error::Duration);
     }
     Ok(bounds)
@@ -497,9 +489,13 @@ impl<'a> Timestamp<'a> {
             _ => return Err(Error::Calibration),
         };
         let uncertainty = observation.uncertainty_ps;
-        let offset_ps = Bounds::from_wide(
-            i128::from(uncertainty.lo) + i128::from(fine.lo) + i128::from(group.lo),
-            i128::from(uncertainty.hi) + i128::from(fine.hi) + i128::from(group.hi),
+        let offset_ps = Bounds::narrow(
+            uncertainty
+                .0
+                .widen()
+                .add(fine.0.widen())
+                .and_then(|sum| sum.add(group.0.widen()))
+                .ok_or(Error::Overflow)?,
         )?;
         Ok(Self {
             observation,
@@ -542,12 +538,17 @@ impl<'a> Timestamp<'a> {
             end.observation.reported,
             max_ps,
         )?;
-        let delta = Bounds::from_wide(
-            i128::from(raw.lo) + i128::from(end.offset_ps.lo) - i128::from(self.offset_ps.hi),
-            i128::from(raw.hi) + i128::from(end.offset_ps.hi) - i128::from(self.offset_ps.lo),
+        let delta = Bounds::narrow(
+            raw.0
+                .widen()
+                .add(end.offset_ps.0.widen())
+                .and_then(|sum| sum.sub(self.offset_ps.0.widen()))
+                .ok_or(Error::Overflow)?,
         )?;
         // Bound both the original duration and its corrected interval.
-        if delta.hi < 0 || u64::try_from(delta.hi).map_err(|_| Error::Duration)? > max_ps.get() {
+        if delta.upper() < 0
+            || u64::try_from(delta.upper()).map_err(|_| Error::Duration)? > max_ps.get()
+        {
             return Err(Error::Duration);
         }
         Ok(delta)
@@ -744,14 +745,14 @@ fn distance_mm(rtt_ps: Bounds) -> Result<DistanceMm> {
     let scale = 299_792_458;
     let denominator = 2_000_000_000;
     let bounds = Bounds::from_wide(
-        wide_math::signed_div(i128::from(rtt_ps.lo) * scale, denominator, false)
+        wide_math::signed_div(i128::from(rtt_ps.lower()) * scale, denominator, false)
             .ok_or(Error::Overflow)?,
-        wide_math::signed_div(i128::from(rtt_ps.hi) * scale, denominator, true)
+        wide_math::signed_div(i128::from(rtt_ps.upper()) * scale, denominator, true)
             .ok_or(Error::Overflow)?,
     )?;
     Ok(DistanceMm {
-        lo: bounds.lo,
-        hi: bounds.hi,
+        lo: bounds.lower(),
+        hi: bounds.upper(),
     })
 }
 

@@ -33,14 +33,45 @@ pub enum ElementError {
     MissingExtensionId,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RawTlv<'a> {
-    pub(crate) tag: u8,
-    pub(crate) bytes: &'a [u8],
-    pub(crate) payload: &'a [u8],
+/// One raw one-byte type/length/value record, before extension-ID interpretation.
+///
+/// This framing is also used by nested IEEE 802.11 subelements, where tag 255
+/// is not necessarily an extension discriminator. Reassembly and payload
+/// validation remain the responsibility of the enclosing protocol.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RawTlv<'a> {
+    /// Original type octet.
+    pub tag: u8,
+    /// Complete original record, including the two-byte header.
+    pub bytes: &'a [u8],
+    /// Original payload, including any extension discriminator.
+    pub payload: &'a [u8],
 }
 
 impl<'a> RawTlv<'a> {
+    /// Borrow and consume one complete record, or return None at end of input.
+    ///
+    /// # Errors
+    /// Truncated header or payload; the input cursor is unchanged on failure.
+    pub fn read(rest: &mut &'a [u8]) -> Result<Option<Self>, ElementError> {
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let (header, after) = rest
+            .split_first_chunk::<2>()
+            .ok_or(ElementError::TruncatedHeader)?;
+        let (payload, tail) = after
+            .split_at_checked(usize::from(header[1]))
+            .ok_or(ElementError::TruncatedPayload)?;
+        let bytes = &rest[..payload.len() + 2];
+        *rest = tail;
+        Ok(Some(Self {
+            tag: header[0],
+            bytes,
+            payload,
+        }))
+    }
+
     pub(crate) fn key(self) -> Result<ElementId, ElementError> {
         if self.tag == 255 {
             self.payload
@@ -74,39 +105,36 @@ impl<'a> RawTlvs<'a> {
     }
 
     pub(crate) fn take(&mut self) -> Result<Option<RawTlv<'a>>, ElementError> {
-        if self.rest.is_empty() {
-            return Ok(None);
-        }
-        let (header, after) = self
-            .rest
-            .split_first_chunk::<2>()
-            .ok_or(ElementError::TruncatedHeader)?;
-        let (payload, tail) = after
-            .split_at_checked(usize::from(header[1]))
-            .ok_or(ElementError::TruncatedPayload)?;
-        let bytes = &self.rest[..payload.len() + 2];
-        self.rest = tail;
-        Ok(Some(RawTlv {
-            tag: header[0],
-            bytes,
-            payload,
-        }))
+        RawTlv::read(&mut self.rest)
+    }
+}
+
+impl<'a> Element<'a> {
+    /// Borrow and consume one complete information element, interpreting the
+    /// extension discriminator. Returns None at end of input.
+    ///
+    /// # Errors
+    /// Truncated record or missing extension ID; the cursor is unchanged on
+    /// failure.
+    pub fn read(rest: &mut &'a [u8]) -> Result<Option<Self>, ElementError> {
+        let mut tail = *rest;
+        let element = RawTlv::read(&mut tail)?.map(RawTlv::element).transpose()?;
+        *rest = tail;
+        Ok(element)
     }
 }
 
 /// Fused, fallible information-element iterator.
 #[derive(Clone, Debug)]
 pub struct Elements<'a> {
-    raw: RawTlvs<'a>,
+    rest: &'a [u8],
 }
 
 impl<'a> Elements<'a> {
     /// Start iterating over a borrowed information-element stream.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            raw: RawTlvs::new(bytes),
-        }
+        Self { rest: bytes }
     }
 }
 
@@ -114,14 +142,10 @@ impl<'a> Iterator for Elements<'a> {
     type Item = Result<Element<'a>, ElementError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let result = self
-            .raw
-            .take()
-            .and_then(|element| element.map(RawTlv::element).transpose());
-        match result {
+        match Element::read(&mut self.rest) {
             Ok(element) => element.map(Ok),
             Err(error) => {
-                self.raw.rest = &[];
+                self.rest = &[];
                 Some(Err(error))
             }
         }
@@ -134,7 +158,8 @@ impl core::iter::FusedIterator for Elements<'_> {}
 ///
 /// # Errors
 /// Returns an error if the identifier is not representable, the payload exceeds
-/// the wire length field, or the destination is too short.
+/// the wire length field, or the destination is too short. The destination
+/// is unchanged on every error; bytes after the encoded element are retained.
 pub fn write_element<'a>(
     id: ElementId,
     payload: &[u8],
@@ -153,17 +178,13 @@ pub fn write_element<'a>(
     let (output, _) = destination
         .split_at_mut_checked(usize::from(len) + 2)
         .ok_or(WriteError::BufferTooShort)?;
-    let (header, rest) = output
-        .split_first_chunk_mut::<2>()
-        .ok_or(WriteError::BufferTooShort)?;
-    *header = [tag, len];
-    let body = if let Some(ext) = extension {
-        let (first, body) = rest.split_first_mut().ok_or(WriteError::BufferTooShort)?;
-        *first = ext;
-        body
-    } else {
-        rest
-    };
+    // Every fallible geometry check precedes the first write.
+    let (header, rest) = output.split_at_mut(2);
+    let (discriminator, body) = rest.split_at_mut(usize::from(extension.is_some()));
+    header.copy_from_slice(&[tag, len]);
+    if let Some(ext) = extension {
+        discriminator[0] = ext;
+    }
     body.copy_from_slice(payload);
     Ok(output)
 }

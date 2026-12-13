@@ -8,6 +8,7 @@
 use super::{Agreement, Announcement, Error, Flow, Owner, Recurrence, Result, Schedule};
 use crate::telemetry::{Clock, Stamp};
 use core::num::NonZeroU64;
+use wireless_ieee80211::element::{Element, ElementId};
 
 /// S1G action category used by the original TWT action path.
 pub const CATEGORY: u8 = 22;
@@ -303,15 +304,18 @@ impl Setup {
     /// # Errors
     /// Invalid action/category/IE, truncation or unsupported agreement layout.
     pub fn parse(body: &[u8]) -> Result<(Self, &[u8])> {
-        let (header, bytes) = body.split_first_chunk::<5>().ok_or(Error::Invalid)?;
-        let &[category, action, token, element, length] = header;
-        if category != CATEGORY || action != SETUP_ACTION || element != ELEMENT {
+        let (&[category, action, token], mut rest) =
+            body.split_first_chunk::<3>().ok_or(Error::Invalid)?;
+        if category != CATEGORY || action != SETUP_ACTION {
             return Err(Error::Invalid);
         }
-        let (payload, rest) = bytes
-            .split_at_checked(usize::from(length))
+        let element = Element::read(&mut rest)
+            .map_err(|_| Error::Invalid)?
             .ok_or(Error::Invalid)?;
-        let individual = Individual::parse(payload)?;
+        if element.id != ElementId::Standard(ELEMENT) {
+            return Err(Error::Invalid);
+        }
+        let individual = Individual::parse(element.payload)?;
         Ok((Self { token, individual }, rest))
     }
 

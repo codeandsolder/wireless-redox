@@ -5,7 +5,7 @@ use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 
 use crate::clock_correlation::{Direction, Radio};
 
-use super::{Bounds, Error, Result};
+use super::{Bounds, ClosedInterval, Error, Result};
 
 /// Actual physical bandwidth, rather than a vendor bandwidth selector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -320,15 +320,16 @@ impl<'a> Calibration<'a> {
     pub fn new(key: CalibrationKey, contributions: &'a [Contribution]) -> Result<Self> {
         key.validate()?;
         let mut seen = 0;
-        let (mut lo, mut hi) = (0_i128, 0_i128);
+        let mut total = ClosedInterval::point(0_i128);
         for contribution in contributions {
             let bit = contribution.stage.bit();
             if seen & bit != 0 || !key.stages.contains(contribution.stage) {
                 return Err(Error::Calibration);
             }
             seen |= bit;
-            lo += i128::from(contribution.correction_ps.lower());
-            hi += i128::from(contribution.correction_ps.upper());
+            total = total
+                .add(contribution.correction_ps.0.widen())
+                .ok_or(Error::Overflow)?;
         }
         if seen != key.stages.0 {
             return Err(Error::Calibration);
@@ -336,7 +337,7 @@ impl<'a> Calibration<'a> {
         Ok(Self {
             key,
             contributions,
-            total_ps: Bounds::from_wide(lo, hi)?,
+            total_ps: Bounds::narrow(total)?,
         })
     }
 

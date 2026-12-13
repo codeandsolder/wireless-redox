@@ -14,11 +14,14 @@ use wireless_cfg80211::{
     dispatch::Error as DError,
     inventory::{ProfileSource, Registry, WiphyId},
     regulatory as rf,
-    runtime::production::{EventPhase, EventWork},
+    runtime::{
+        production::{EventPhase, EventWork},
+        work::{Gate, Schedule},
+    },
     scan::Ticket,
 };
-use wireless_ieee80211::channel::{Band, Channel};
-use wireless_mt7925::offchannel;
+use wireless_ieee80211::channel::Channel;
+use wireless_mt7925::{offchannel, scan::retirement::Layout};
 
 use super::{DResult, Device, Wake, scan::ScanState};
 use crate::{
@@ -50,14 +53,20 @@ impl Requests {
 ///
 /// # Safety
 /// requests supplies real board power/antenna/class evidence and bounds
-/// the complete firmware waveform set. fence may return true only after
-/// the exact native operation ceased autonomous transmission and all old
-/// events/frames were published into host-visible rings. A response ACK,
-/// timer, quiet RX queue or scan-done event alone is not that guarantee.
+/// the complete firmware waveform set. The layout qualifies autonomous
+/// cleanup and the ordered scan receive stream. transmit_fence is called
+/// only for initiating scans and may return true only when all autonomous
+/// probe TX has ceased and its original hardware ownership is retired.
 /// Callbacks must not acquire the original Core or reenter the Port.
 pub(crate) unsafe trait Qualification<P: Frontend>: Send + 'static {
+    /// The actual original firmware images must qualify this layout.
+    fn retirement_layout(&self) -> Layout;
     fn requests(&mut self, channel: Channel, passive: bool, now_ms: u64) -> DResult<Requests>;
-    fn fence(&mut self, live: &mut Live<'_, P>, ticket: offchannel::Ticket) -> Result<bool>;
+    fn transmit_fence(
+        &mut self,
+        live: &mut Live<'_, P>,
+        ticket: offchannel::Ticket,
+    ) -> Result<bool>;
 }
 
 type Project<P, I, F, G, S> = fn(&mut F) -> DResult<&mut Device<P, I, F, G, S>>;
@@ -108,10 +117,7 @@ fn kernel_error(error: DError) -> Error {
 }
 
 fn channel(frequency: u32) -> DResult<Channel> {
-    [Band::Ghz2, Band::Ghz5, Band::Ghz6]
-        .into_iter()
-        .find_map(|band| Channel::from_frequency_khz(band, frequency))
-        .ok_or(DError::INVALID)
+    wireless_mt7925::regulatory::primary_from_frequency_khz(frequency).ok_or(DError::INVALID)
 }
 
 impl<P, I, F, G, S, Q> Runner<P, I, F, G, S, Q>
@@ -248,7 +254,8 @@ where
         let requests = self.qualified.requests(channel, passive, monotonic_ms())?;
         if passive
             && requests.with(|rs| {
-                rs.iter().any(|r| !matches!(r.operation, rf::Operation::Listen(_)))
+                rs.iter()
+                    .any(|r| !matches!(r.operation, rf::Operation::Listen(_)))
             })
         {
             return Err(DError::INVALID);
@@ -277,7 +284,11 @@ where
         revision: wireless_mt7925::regulatory_gate::Ticket,
     ) -> DResult<()> {
         let session = Session::prepare::<P>(live, ticket, input, revision).map_err(errno)?;
-        self.batch = Some(Batch::new(session, self.timing.drain_ms));
+        self.batch = Some(Batch::new(
+            session,
+            self.timing.drain_ms,
+            self.qualified.retirement_layout(),
+        ));
         Ok(())
     }
 
@@ -308,16 +319,20 @@ where
             .with_live(|live| {
                 let attempt = self.prepare_attempt(&live, ticket, channel, passive);
                 match attempt {
-                    Err(error) if !passive &&
-                        (error == DError::PERMISSION || error.linux() == EACCES.to_errno()) =>
+                    Err(error)
+                        if !passive
+                            && (error == DError::PERMISSION
+                                || error.linux() == EACCES.to_errno()) =>
                     {
                         // Both shared admission and native permit preparation
                         // occur before any hardware publication. Join the
                         // exact original grant prefix even if closing raced.
                         self.with_scan(|device, _| {
-                            device.scan.as_mut().ok_or(DError::STALE)?.release_unpublished(
-                                &mut device.data.rf, ticket, monotonic_ms(),
-                            )
+                            device
+                                .scan
+                                .as_mut()
+                                .ok_or(DError::STALE)?
+                                .release_unpublished(&mut device.data.rf, ticket, monotonic_ms())
                         })?;
                         self.prepare_attempt(&live, ticket, channel, true)
                     }
@@ -430,7 +445,7 @@ where
                             .and_then(core::convert::identity)
                             .map_err(kernel_error)
                     },
-                    |live, ticket| self.qualified.fence(live, ticket),
+                    |live, ticket| self.qualified.transmit_fence(live, ticket),
                 )
             }
         });
@@ -577,12 +592,6 @@ where
     }
 }
 
-struct Gate {
-    sealed: bool,
-    requested: bool,
-    armed: bool,
-}
-
 /// Original scan workqueue owner. The route and the shared scan state
 /// reference this same wake gate; the physical Host retains it through
 /// seal_join and retired, which break the original reference cycles.
@@ -639,7 +648,7 @@ where
                     port, core, id, project, routes, net, publisher, qualified,
                     timing, antennas, batch: None, pending: None, faulted: false, bound: false, joined: false,
                 }, "mt7925-scan-runner"),
-                gate <- kernel::new_mutex!(Gate { sealed: false, requested: false, armed: false }, "mt7925-scan-wake"),
+                gate <- kernel::new_mutex!(Gate::new(), "mt7925-scan-wake"),
                 work <- DelayedWork::new(
                     kernel::c_str!("mt7925-scan-work"), kernel::static_lock_class!(),
                     kernel::c_str!("mt7925-scan-timer"), kernel::static_lock_class!(),
@@ -689,12 +698,34 @@ where
         result.map_err(kernel_error)
     }
 
+    /// Reversibly stop and join the original scheduled worker. The caller
+    /// must not hold any lock acquired by its callback.
+    pub(crate) fn pause_join(&self) -> DResult<()> {
+        if !self.gate.lock().pause() {
+            return Err(DError::BUSY);
+        }
+        flush(&self.work);
+        if !self.gate.lock().joined() {
+            return Err(DError::BUSY);
+        }
+        Ok(())
+    }
+
+    /// Reevaluate retained work immediately after a joined pause.
+    pub(crate) fn resume(this: &Arc<Self>) -> DResult<()> {
+        let mut gate = this.gate.lock();
+        if gate.resume().map_err(|_| DError::BUSY)? == Schedule::Immediate {
+            reschedule(this.clone(), 0);
+        }
+        Ok(())
+    }
+
     /// Close all actual wake ingress, then synchronously join queued work
     /// outside Port, RTNL, Core and the worker itself.
     pub(crate) fn seal_join(&self) -> DResult<()> {
-        self.gate.lock().sealed = true;
+        self.gate.lock().seal();
         flush(&self.work);
-        if self.gate.lock().armed {
+        if !self.gate.lock().joined() {
             return Err(DError::BUSY);
         }
         Ok(())
@@ -703,7 +734,7 @@ where
     pub(crate) fn join_retired(&self, proof: &DeviceRetirement<'_, P>) -> DResult<()> {
         {
             let gate = self.gate.lock();
-            if !gate.sealed || gate.armed {
+            if !gate.sealed() || !gate.joined() {
                 return Err(DError::BUSY);
             }
         }
@@ -726,12 +757,7 @@ where
 {
     fn kick(&self) {
         let mut gate = self.gate.lock();
-        if gate.sealed {
-            return;
-        }
-        gate.requested = true;
-        if !gate.armed {
-            gate.armed = true;
+        if gate.request(false) == Schedule::Immediate {
             reschedule(self.clone(), 0);
         }
     }
@@ -765,9 +791,7 @@ where
     fn run(this: Arc<Self>) {
         {
             let mut gate = this.gate.lock();
-            gate.requested = false;
-            if gate.sealed {
-                gate.armed = false;
+            if !gate.begin() {
                 return;
             }
         }
@@ -782,15 +806,10 @@ where
             }
         };
         let mut gate = this.gate.lock();
-        gate.armed = false;
-        if !gate.sealed && (gate.requested || pending) {
-            let delay = if gate.requested {
-                0
-            } else {
-                msecs_to_jiffies(this.poll_ms.get())
-            };
-            gate.armed = true;
-            reschedule(this.clone(), delay);
+        match gate.finish(pending) {
+            Schedule::None => {}
+            Schedule::Immediate => reschedule(this.clone(), 0),
+            Schedule::Delayed => reschedule(this.clone(), msecs_to_jiffies(this.poll_ms.get())),
         }
     }
 }

@@ -160,6 +160,26 @@ fn command_preserves_full_extension_ie_and_zero_padding() -> Test {
         );
         assert_eq!(guard, [0xaa; 64]);
     }
+    // The local removal command requires one unfragmented outer IE and
+    // exactly one profile, not a permissive IE/subelement stream.
+    for extra in [[0, 0], [242, 0], [255, 0]] {
+        let mut trailing = [0; 27];
+        trailing[..ie.len()].copy_from_slice(&ie);
+        trailing[ie.len()..].copy_from_slice(&extra);
+        let mut guard = [0xaa; 64];
+        assert_eq!(
+            dynamic_link::encode_removal(removal_target(&a, routes[1])?, &trailing, &mut guard),
+            Err(Error::Wire)
+        );
+        assert_eq!(guard, [0xaa; 64]);
+        // Now the extra subelement is inside the declared outer extent.
+        trailing[1] += 2;
+        assert_eq!(
+            dynamic_link::encode_removal(removal_target(&a, routes[1])?, &trailing, &mut guard),
+            Err(Error::Wire)
+        );
+        assert_eq!(guard, [0xaa; 64]);
+    }
     assert_eq!(
         dynamic_link::encode_removal(removal_target(&a, routes[0])?, &ie, &mut out),
         Err(Error::Wire)

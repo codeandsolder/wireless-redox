@@ -9,6 +9,9 @@
 
 use core::num::NonZeroU128;
 
+mod interval;
+pub(crate) use interval::ClosedInterval;
+
 /// Exact unsigned quotient and remainder for every nonzero divisor.
 #[must_use = "retain the exact quotient and remainder"]
 pub fn div_rem(numerator: u128, divisor: NonZeroU128) -> (u128, u128) {

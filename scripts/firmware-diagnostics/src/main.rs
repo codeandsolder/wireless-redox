@@ -1,7 +1,8 @@
-//! Offline, identity-qualified Qualcomm WLAN diagnostic catalog and word decoder.
+//! Offline, identity-qualified WLAN firmware diagnostics.
 
 mod catalog;
 mod format;
+mod hmlo;
 mod identity;
 mod words;
 
@@ -141,6 +142,13 @@ fn decode(
 
 fn run() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [mode, rest @ ..] = args.as_slice()
+        && mode == "hmlo"
+    {
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        hmlo::run(rest, &mut out)?;
+        return out.flush();
+    }
     let (binding_path, image, dictionary, export, capture) = match args.as_slice() {
         [mode, binding, image, dictionary, export] if mode == "verify" => {
             (binding, image, dictionary, export, None)

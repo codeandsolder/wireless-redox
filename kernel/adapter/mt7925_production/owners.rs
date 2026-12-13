@@ -28,7 +28,8 @@ use super::{
 
 type DResult<T> = dispatch::Result<T>;
 
-struct Metadata {
+struct Metadata<T: Transmit> {
+    retirement_endpoint: Option<Arc<Endpoint<T>>>,
     namespace: Namespace,
     name: [u8; 16],
     ifindex: Option<NonZeroU32>,
@@ -40,9 +41,10 @@ struct Metadata {
     station_closed: bool,
 }
 
-impl Metadata {
+impl<T: Transmit> Metadata<T> {
     fn new(namespace: Namespace) -> Self {
         Self {
+            retirement_endpoint: None,
             namespace,
             name: [0; 16],
             ifindex: None,
@@ -101,11 +103,17 @@ impl Metadata {
     }
 }
 
-type Record<P, T> = interface::Record<Metadata, Creation<P, T>, Child<P, T>>;
+type Record<P, T> = interface::Record<Metadata<T>, Creation<P, T>, Child<P, T>>;
 type Table<P, T> =
-    interface::Owners<Metadata, Creation<P, T>, Child<P, T>, Arena<Option<Record<P, T>>>>;
+    interface::Owners<Metadata<T>, Creation<P, T>, Child<P, T>, Arena<Option<Record<P, T>>>>;
 pub(crate) type Create<P, T> = interface::Create<Creation<P, T>>;
 pub(crate) type Cleanup<P, T> = interface::Cleanup<Creation<P, T>, Child<P, T>>;
+
+/// Original terminal interface resources destroyed outside Core.
+pub(crate) struct RetiredInterface<T: Transmit> {
+    _metadata: Metadata<T>,
+    _station: Option<KBox<StationOwner>>,
+}
 
 /// Preallocated per-device original interface resource records. Never
 /// drop a Linux registration, firmware owner or retained connection while
@@ -166,6 +174,7 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
             .join_create(receipt, executed, |metadata, creation| {
                 let (index, name) = creation.registered_identity()?;
                 let child = creation.publish(registry, data)?;
+                metadata.retirement_endpoint = child.endpoint();
                 metadata.ifindex = Some(index);
                 metadata.name = name;
                 Ok(child)
@@ -174,6 +183,38 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
 
     pub(crate) fn endpoint(&self, id: InterfaceId) -> Option<Arc<Endpoint<T>>> {
         self.table.get(id).ok()?.live()?.endpoint()
+    }
+
+    /// Snapshot only published host endpoints. The physical caller
+    /// blocks new interface commands and joins lifecycle before copying
+    /// these references; it never pauses an endpoint under Core.
+    pub(crate) fn sleep_endpoints(&self) -> impl Iterator<Item = Arc<Endpoint<T>>> + '_ {
+        self.table
+            .iter()
+            .filter_map(|record| record.live()?.endpoint())
+    }
+
+    /// Original endpoint reference remains accessible during and after
+    /// unlocked unregister. It cannot authorize new host admission.
+    pub(crate) fn retirement_endpoint(&self, id: InterfaceId) -> Option<Arc<Endpoint<T>>> {
+        self.table
+            .get(id)
+            .ok()?
+            .metadata
+            .retirement_endpoint
+            .clone()
+    }
+
+    /// Wake only retained live host FIFOs. Endpoint::credit never enters
+    /// Core, Port or RTNL and holds the original registration during enqueue.
+    pub(crate) fn credit(&self) {
+        for endpoint in self
+            .table
+            .iter()
+            .filter_map(|record| record.live()?.endpoint())
+        {
+            Endpoint::credit(&endpoint);
+        }
     }
 
     pub(crate) fn discovery_netdev(
@@ -475,9 +516,12 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
             .finish_down(id, registry, data, scan_drained)
     }
 
+    /// Whether this original record owns an inserted shared station.
+    pub(crate) fn has_published_station(&self, id: InterfaceId) -> DResult<bool> {
+        Ok(self.table.get(id)?.published())
+    }
+
     /// IDs whose original resource is available for external cleanup.
-    /// Callers may select independently rather than repeatedly retrying
-    /// a blocked first interface.
     pub(crate) fn cleanup_candidates(&self) -> impl Iterator<Item = InterfaceId> + '_ {
         self.table
             .iter()
@@ -485,12 +529,11 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
             .map(Record::id)
     }
 
-    /// Transfer physical retirement only after original host/scan and
-    /// station producers have joined. The caller still supplies the actual
-    /// firmware old-event fence, or the whole-device retirement proof.
-    pub(crate) fn take_retirement<R: PolicyProvider>(
+    /// Transfer the exact interface to terminal whole-device retirement.
+    /// The caller already holds the original PCI retirement proof, so an
+    /// unresolved ordinary connection drain is no longer a prerequisite.
+    pub(crate) fn take_device_retirement(
         &mut self,
-        data: &Datapath<R>,
         id: InterfaceId,
         scan_drained: bool,
     ) -> DResult<Cleanup<P, T>> {
@@ -498,17 +541,14 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         if !record.metadata.host_removed {
             return Err(dispatch::Error::BUSY);
         }
-        if record.published() {
-            if !record.metadata.inventory_closed
+        if record.published()
+            && (!record.metadata.inventory_closed
                 || !record.metadata.station_closed
                 || !record.metadata.host_joined
-                || record.metadata.activation.is_some()
                 || record.metadata.ifindex.is_some()
-                || !scan_drained
-            {
-                return Err(dispatch::Error::BUSY);
-            }
-            data.station_idle(id)?;
+                || !scan_drained)
+        {
+            return Err(dispatch::Error::BUSY);
         }
         self.table.take_cleanup(id)
     }
@@ -528,12 +568,12 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
     /// # Safety
     /// Actual original WCID deletion and old-event fence completed, not
     /// merely a command ACK or the host join.
-    pub(crate) unsafe fn release_after_fence(work: &mut Cleanup<P, T>) -> Result {
+    pub(crate) unsafe fn release_after_producer_exclusion(work: &mut Cleanup<P, T>) -> Result {
         match work.resource_mut() {
             // SAFETY: exact physical evidence supplied by caller.
             Resource::Private(creation) => unsafe { creation.release_private_after_fence() },
             // SAFETY: same exact evidence for original published child.
-            Resource::Live(child) => unsafe { child.release_after_fence() },
+            Resource::Live(child) => unsafe { child.release_after_producer_exclusion() },
         }
     }
 
@@ -557,34 +597,55 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         matches!(work.resource(), Resource::Private(creation) if creation.cancellable())
     }
 
-    /// Complete original inventory retirement only after actual physical
-    /// resource release. Return the original station to the worker for
-    /// destruction outside Core, not in this callback.
-    pub(crate) fn finish_retirement<I: ProfileSource, R: PolicyProvider>(
+    /// Cancel an unstarted or fully released private creation.
+    pub(crate) fn finish_private<I: ProfileSource>(
+        &mut self,
+        registry: &mut Registry<'_, I>,
+        receipt: &mut Option<Cleanup<P, T>>,
+    ) -> DResult<RetiredInterface<T>> {
+        let metadata = self
+            .table
+            .finish_cleanup(receipt, |_, resource| match resource {
+                Resource::Private(creation) => creation.cancel(registry),
+                Resource::Live(_) => Err(dispatch::Error::BUSY),
+            })?;
+        Ok(RetiredInterface {
+            _metadata: metadata,
+            _station: None,
+        })
+    }
+
+    /// The exact original child has already been released with the PCI
+    /// retirement proof. No still-live WCID or link is reused. Keep both
+    /// the old endpoint Arc and station until outside Core destruction.
+    pub(crate) fn finish_device_retirement<I: ProfileSource, R: PolicyProvider>(
         &mut self,
         registry: &mut Registry<'_, I>,
         data: &mut Datapath<R>,
         receipt: &mut Option<Cleanup<P, T>>,
-    ) -> DResult<Option<KBox<StationOwner>>> {
+    ) -> DResult<RetiredInterface<T>> {
         let id = receipt.as_ref().ok_or(dispatch::Error::INVALID)?.id();
         let mut station = None;
-        let _metadata =
-            self.table
-                .finish_cleanup(receipt, |metadata, resource| match resource {
-                    Resource::Private(creation) => creation.cancel(registry),
-                    Resource::Live(child) => {
-                        if !child.physically_retired()
-                            || metadata.ifindex.is_some()
-                            || metadata.activation.is_some()
-                            || !metadata.host_joined
-                        {
-                            return Err(dispatch::Error::BUSY);
-                        }
-                        station = Some(data.retire_station(registry, id)?);
-                        Ok(())
+        let metadata = self
+            .table
+            .finish_cleanup(receipt, |metadata, resource| match resource {
+                Resource::Private(creation) => creation.cancel(registry),
+                Resource::Live(child) => {
+                    if !child.physically_retired()
+                        || metadata.ifindex.is_some()
+                        || !metadata.host_joined
+                        || !metadata.host_removed
+                    {
+                        return Err(dispatch::Error::BUSY);
                     }
-                })?;
-        Ok(station)
+                    station = Some(data.retire_station_after_device(registry, id)?);
+                    Ok(())
+                }
+            })?;
+        Ok(RetiredInterface {
+            _metadata: metadata,
+            _station: station,
+        })
     }
 }
 
@@ -609,7 +670,7 @@ where
 {
     fn up(&self, id: InterfaceId) -> Result {
         self.core
-            .live(id.wiphy(), |frontend, registry| {
+            .admit(id.wiphy(), |frontend, registry| {
                 (self.up)(frontend, registry, id)
             })
             .and_then(core::convert::identity)
