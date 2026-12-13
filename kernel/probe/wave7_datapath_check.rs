@@ -282,8 +282,14 @@ static WAVE_CLOSE: fn(
     &mut Staged,
     &mut wireless_core::Radio<HostSkb>,
     u64,
-) -> core::result::Result<(), wave::Failure> =
-    |cursor, staged, radio, now| cursor.close(staged, radio, now);
+) -> core::result::Result<(), wave::Failure> = |cursor, staged, radio, now| {
+    cursor.join_private(
+        staged,
+        radio,
+        wireless_mac80211::tx_scheduler::Cancel::Return,
+        now,
+    )
+};
 
 #[used]
 static WAVE_CONTROL_ENQUEUE: fn(
@@ -520,6 +526,17 @@ static WAVE_PUMP_KICK: fn(&kernel::sync::Arc<Pump>) = Pump::kick;
 static WAVE_PUMP_CLOSE: fn(&kernel::sync::Arc<Pump>) -> core::result::Result<(), wave::Failure> =
     Pump::close_join;
 #[used]
+static WAVE_PUMP_PAUSE: fn(
+    &kernel::sync::Arc<Pump>,
+    &wireless_ath12k::htt::umac_recovery::StagePermit,
+    &kernel::sync::Arc<dyn super::wlfw_group::Kick>,
+) -> core::result::Result<bool, wave::Failure> = Pump::pause_recovery;
+#[used]
+static WAVE_PUMP_RESUME: fn(
+    &kernel::sync::Arc<Pump>,
+    wireless_ath12k::htt::umac_recovery::Completed,
+) -> core::result::Result<(), wave::Failure> = Pump::resume_recovery;
+#[used]
 static WAVE_PUMP_ENQUEUE: fn(&PumpTx, Act, HostSkb) -> super::netdev::Submission =
     <PumpTx as super::netdev::Transmit>::submit;
 #[used]
@@ -576,6 +593,17 @@ static WAVE_RX_PUSH: fn(
     &kernel::sync::Arc<RxWorker>,
     Deferred,
 ) -> core::result::Result<(), wave::receive::IngressRejected> = RxWorker::push;
+#[used]
+static WAVE_RX_PAUSE: fn(
+    &kernel::sync::Arc<RxWorker>,
+    &wireless_ath12k::htt::umac_recovery::StagePermit,
+    &kernel::sync::Arc<dyn super::wlfw_group::Kick>,
+) -> Result<bool> = RxWorker::pause_recovery;
+#[used]
+static WAVE_RX_RESUME: fn(
+    &kernel::sync::Arc<RxWorker>,
+    wireless_ath12k::htt::umac_recovery::Completed,
+) -> Result = RxWorker::resume_recovery;
 #[used]
 static WAVE_RX_CLOSE: fn(&kernel::sync::Arc<RxWorker>) -> Result = RxWorker::close_join;
 

@@ -408,7 +408,7 @@ fn finish_recovery(pair: &mut Pair, f: &mut Fixture) -> Result<(), String> {
     f.fw.words[0][8..12].fill(0);
     assert_eq!(f.advance(pair)?, PairProgress::Pending);
     f.fw.words[1][8..12].fill(0);
-    assert_eq!(f.advance(pair)?, PairProgress::Recovered);
+    assert!(matches!(f.advance(pair)?, PairProgress::Recovered(_)));
     check(f.sequence.recovered())?;
 
     // A genuinely new firmware initiation can re-use these same owners.

@@ -19,8 +19,8 @@ use wireless_ath12k::{
     ce_hw::Chip,
     htt::umac_host::{self, Operations, Sequence},
     htt::umac_recovery::{
-        Acknowledgement, Observation, Pair, PairFailure, PairOps, PairProgress, Setup, Stage,
-        StagePermit, Start,
+        Acknowledgement, Completed, Observation, Pair, PairFailure, PairOps, PairProgress, Setup,
+        Stage, StagePermit, Start,
     },
     platform_lifecycle::RuntimeRecovery,
 };
@@ -470,6 +470,10 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         permit: &StagePermit,
         members: &Members<'_, P>,
     ) -> Result<HostProgress<()>>;
+
+    /// Reopen original upper software admissions only after both firmware
+    /// members consume their final ACKs. Never reenter the group gate.
+    fn recovered(&mut self, completed: Completed, members: &Members<'_, P>) -> Result;
 }
 
 #[derive(Default)]
@@ -517,13 +521,12 @@ impl HostState {
         Ok(progress.complete)
     }
 
-    fn recovered(&mut self) -> Result {
-        if !self.physical.pause.as_ref().is_some_and(|p| p.resumed) {
+    fn recovered(&mut self, completed: Completed) -> Result {
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        if !pause.resumed || !completed.contains(pause.setups[0], pause.setups[1], pause.serial) {
             return Err(EINVAL);
         }
-        self.sequence.recovered().map_err(|_| EINVAL)?;
-        self.physical = PhysicalState::default();
-        Ok(())
+        self.sequence.recovered().map_err(|_| EINVAL)
     }
 
     fn invalidate(&mut self) {
@@ -1050,9 +1053,11 @@ impl<P: htc::Protocol> Owner<P> {
                 };
                 let event = pair.advance(&mut ops).map_err(Failure::Protocol)?;
                 let host_wake = ops.host_wake;
-                if event == PairProgress::Recovered {
-                    self.host_state.recovered()?;
-                    gate.complete().map_err(|_| Failure::State)?;
+                if let PairProgress::Recovered(completed) = event {
+                    ops.state.recovered(completed)?;
+                    ops.host.recovered(completed, &ops.members)?;
+                    ops.members.gate.complete().map_err(|_| Failure::State)?;
+                    ops.state.physical = PhysicalState::default();
                 }
                 let deadline = pair.deadline_ns();
                 let now = now_ns()?;

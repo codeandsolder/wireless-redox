@@ -277,7 +277,12 @@ fn paired_recovery_waits_for_both_real_host_operations_before_acknowledgement() 
     fw.words[0][8..12].fill(0);
     assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
     fw.words[1][8..12].fill(0);
-    assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Recovered);
+    let PairProgress::Recovered(completed) = advance(&mut pair, &mut fw)? else {
+        return Err("missing paired readmission receipt".into());
+    };
+    assert!(completed.contains(a, b, start_a.serial()));
+    assert!(completed.contains(b, a, start_a.serial()));
+    assert!(!completed.contains(a, a, start_a.serial()));
 
     // Repeated recovery must come from another firmware initiation. It
     // uses a new serial and the actual new initiating member and reason.
@@ -292,6 +297,7 @@ fn paired_recovery_waits_for_both_real_host_operations_before_acknowledgement() 
     assert_eq!(next_b.encode(), [0x22, 0, 0, 0]);
     assert!(next_a.serial() > start_a.serial());
     assert_eq!(next_a.serial(), next_b.serial());
+    assert!(!completed.contains(a, b, next_a.serial()));
     Ok(())
 }
 

@@ -50,3 +50,32 @@ fn malformed_storage_returns_its_original_owners() {
     let empty: Box<[Option<u8>]> = Vec::new().into_boxed_slice();
     assert!(Queue::new(empty).unwrap_err().is_empty());
 }
+
+#[test]
+fn same_boot_pause_discards_old_whole_mpdus_and_reuses_original_storage() {
+    let mut fifo = Queue::new(vec![None, None].into_boxed_slice()).unwrap();
+    fifo.push(Box::new(1)).unwrap();
+    fifo.push(Box::new(2)).unwrap();
+    let checked_out = fifo.pop().unwrap();
+    assert!(fifo.pause());
+    assert!(!fifo.pause());
+    assert!(fifo.pop().is_none());
+    let refused = Box::new(3);
+    let addr = core::ptr::from_ref(refused.as_ref());
+    let Err(Rejected::Closed(refused)) = fifo.push(refused) else {
+        panic!("paused queue accepted new owner");
+    };
+    assert_eq!(core::ptr::from_ref(refused.as_ref()), addr);
+    assert!(!fifo.resume());
+    assert_eq!(*fifo.discard().unwrap(), 2);
+    assert_eq!(*checked_out, 1);
+    drop(checked_out);
+    assert!(fifo.resume());
+    assert!(!fifo.resume());
+    fifo.push(refused).unwrap();
+    assert_eq!(*fifo.pop().unwrap(), 3);
+    assert!(fifo.pause());
+    fifo.close();
+    assert!(!fifo.resume());
+    assert!(fifo.closed());
+}

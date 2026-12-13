@@ -460,10 +460,11 @@ impl Cursor {
     /// Retire the private selected owner during close or recovery. A
     /// successfully published owner remains exclusively with the cookie
     /// pool and is retired by WBM or fenced drain.
-    pub(crate) fn close<P: htc::Protocol>(
+    pub(crate) fn join_private<P: htc::Protocol>(
         &mut self,
         staged: &mut Staged<P>,
         radio: &mut wireless_core::Radio<HostSkb>,
+        how: Cancel,
         now: u64,
     ) -> core::result::Result<(), Failure>
     where
@@ -477,7 +478,7 @@ impl Cursor {
             staged.return_unpublished(radio, &mut self.pending)?;
         }
         if self.pending.is_some() {
-            self.cancel(radio, Cancel::Return, now)?;
+            self.cancel(radio, how, now)?;
         }
         self.release(radio, now)
     }

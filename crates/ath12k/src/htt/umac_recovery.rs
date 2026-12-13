@@ -501,6 +501,23 @@ enum PairPhase {
     Faulted,
 }
 
+/// Exact original pair whose final host acknowledgements were consumed.
+/// Only the paired mailbox sequencer can issue this receipt. It permits
+/// same-boot software readmission, never terminal DMA retirement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Completed {
+    members: [Setup; 2],
+    serial: NonZeroU64,
+}
+
+impl Completed {
+    /// Match the exact retained original member, partner and recovery serial.
+    #[must_use]
+    pub fn contains(self, setup: Setup, peer: Setup, serial: NonZeroU64) -> bool {
+        self.serial == serial && (self.members == [setup, peer] || self.members == [peer, setup])
+    }
+}
+
 /// Progress from one serialized event-driven recovery advancement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PairProgress {
@@ -514,7 +531,7 @@ pub enum PairProgress {
     Acknowledged(Stage),
     /// Both firmware members consumed the final acknowledgements.
     /// This is resumed service, not a terminal DMA fence.
-    Recovered,
+    Recovered(Completed),
 }
 
 /// Failure closes the pair for its original boot incarnations.
@@ -701,7 +718,10 @@ impl Pair {
                 if finished {
                     self.phase = PairPhase::Idle;
                     self.deadline_ns = None;
-                    Ok(PairProgress::Recovered)
+                    Ok(PairProgress::Recovered(Completed {
+                        members: self.members,
+                        serial: NonZeroU64::new(self.serial).ok_or(PairFailure::Protocol)?,
+                    }))
                 } else {
                     self.retry_observation = true;
                     Ok(PairProgress::Pending)
