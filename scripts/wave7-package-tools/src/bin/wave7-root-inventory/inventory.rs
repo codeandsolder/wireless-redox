@@ -9,11 +9,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-pub(super) type Inventory = BTreeMap<String, Entry>;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub type Inventory = BTreeMap<String, Entry>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(super) struct Entry {
+pub struct Entry {
     mode: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<String>,
@@ -26,12 +26,12 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    pub(super) const fn directory(&self) -> bool {
+    pub const fn directory(&self) -> bool {
         self.mode & 0o170_000 == 0o040_000
     }
 }
 
-pub(super) fn root(path: &Path) -> Result<PathBuf> {
+pub fn root(path: &Path) -> Result<PathBuf> {
     let path = path.canonicalize()?;
     if path == Path::new("/") || !path.is_dir() {
         return Err(io::Error::other(format!("invalid image root: {}", path.display())).into());
@@ -51,7 +51,7 @@ fn file_hash(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-pub(super) fn inventory(path: &Path) -> Result<Inventory> {
+pub fn inventory(path: &Path) -> Result<Inventory> {
     let root = root(path)?;
     let mut pending = vec![root.clone()];
     let mut entries = BTreeMap::new();
@@ -102,7 +102,7 @@ pub(super) fn inventory(path: &Path) -> Result<Inventory> {
 
 /// Canonical receipt encoding: sorted JSON keys, compact separators and ASCII
 /// escape sequences, including UTF-16 surrogate pairs for non-BMP scalars.
-pub(super) fn digest(entries: &Inventory) -> Result<String> {
+pub fn digest(entries: &Inventory) -> Result<String> {
     use std::fmt::Write as _;
     let json = serde_json::to_string(&serde_json::to_value(entries)?)?;
     let mut canonical = String::new();
@@ -118,7 +118,7 @@ pub(super) fn digest(entries: &Inventory) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(canonical.as_bytes())))
 }
 
-pub(super) fn verify_payload(root: &Path, entries: &Inventory) -> Result<()> {
+pub fn verify_payload(root: &Path, entries: &Inventory) -> Result<()> {
     for (name, entry) in entries {
         let path = root.join(name);
         let info = path.symlink_metadata()?;

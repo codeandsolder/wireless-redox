@@ -8,7 +8,7 @@ use std::{
 };
 
 #[derive(Debug, Deserialize)]
-pub(super) struct Package {
+pub struct Package {
     pub name: String,
     pub version: String,
     pub source: Option<String>,
@@ -26,17 +26,17 @@ struct Manifest {
 }
 
 #[derive(Deserialize)]
-pub(super) struct Checksums {
+pub struct Checksums {
     pub package: String,
     pub files: BTreeMap<PathBuf, String>,
 }
 
-pub(super) fn lock(root: &Path) -> Result<Vec<Package>> {
+pub fn lock(root: &Path) -> Result<Vec<Package>> {
     let value: Lockfile = toml::from_str(&fs::read_to_string(root.join("Cargo.lock"))?)?;
     Ok(value.package)
 }
 
-pub(super) fn crate_identity(crate_dir: &Path) -> Result<(Package, Checksums)> {
+pub fn crate_identity(crate_dir: &Path) -> Result<(Package, Checksums)> {
     require(tree::regular_directory(crate_dir), || {
         format!("invalid vendor crate: {}", crate_dir.display())
     })?;
@@ -56,7 +56,7 @@ pub(super) fn crate_identity(crate_dir: &Path) -> Result<(Package, Checksums)> {
     Ok((manifest.package, checksums))
 }
 
-pub(super) fn crates(vendor: &Path) -> Result<Vec<PathBuf>> {
+pub fn crates(vendor: &Path) -> Result<Vec<PathBuf>> {
     let mut dirs = fs::read_dir(vendor)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -127,14 +127,13 @@ fn verify_archive(pinned: &Path, archived: &Path) -> Result<usize> {
                 metadata.is_dir()
             } else if path == config_rel {
                 metadata.is_file()
-            } else if path == Path::new(".cargo") {
-                metadata.is_dir()
+            } else {
+                path == Path::new(".cargo")
+                    && metadata.is_dir()
                     && fs::read_dir(archived.join(path))?
                         .map(|entry| entry.map(|entry| entry.file_name()))
                         .collect::<std::io::Result<Vec<_>>>()?
                         == [std::ffi::OsString::from("config.toml")]
-            } else {
-                false
             })
         },
         Some(config_rel),
@@ -157,12 +156,7 @@ fn verify_archive(pinned: &Path, archived: &Path) -> Result<usize> {
     Ok(count)
 }
 
-pub(super) fn verify_dfs(
-    pinned: &Path,
-    archived: &Path,
-    prepared: &Path,
-    arch: &str,
-) -> Result<()> {
+pub fn verify_dfs(pinned: &Path, archived: &Path, prepared: &Path, arch: &str) -> Result<()> {
     tree::validate_arch(arch)?;
     let count = verify_archive(pinned, archived)?;
     let expected = counts(
@@ -209,7 +203,7 @@ struct ResolvedPackage {
     manifest_path: PathBuf,
 }
 
-pub(super) fn verify_metadata(archived: &Path, cargo: &Path, report: &Path) -> Result<()> {
+pub fn verify_metadata(archived: &Path, cargo: &Path, report: &Path) -> Result<()> {
     use serde_json::json;
     let archived = archived.canonicalize()?;
     let vendor = archived.join("vendor");

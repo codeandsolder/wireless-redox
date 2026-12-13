@@ -144,7 +144,7 @@ fn retained_files(
     Ok(retained)
 }
 
-pub(super) fn verify(archived: &Path, cache: &Path, report: &Path) -> Result<()> {
+pub fn verify(archived: &Path, cache: &Path, report: &Path) -> Result<()> {
     let mut packages = registry_packages(archived)?;
     let mut results = Vec::new();
     let mut total_files = 0;

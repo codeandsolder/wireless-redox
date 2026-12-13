@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn entries(root: &Path) -> Result<BTreeMap<PathBuf, Metadata>> {
+pub fn entries(root: &Path) -> Result<BTreeMap<PathBuf, Metadata>> {
     let mut result = BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -25,12 +25,12 @@ pub(super) fn entries(root: &Path) -> Result<BTreeMap<PathBuf, Metadata>> {
     Ok(result)
 }
 
-pub(super) fn regular_directory(path: &Path) -> bool {
+pub fn regular_directory(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|metadata| metadata.is_dir())
 }
 
-pub(super) fn regular_file(path: &Path) -> bool {
+pub fn regular_file(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|metadata| metadata.is_file())
 }
@@ -87,7 +87,7 @@ fn compare_entry(
     Ok(())
 }
 
-pub(super) fn verify_tree(
+pub fn verify_tree(
     pinned: &Path,
     prepared: &Path,
     extra: impl Fn(&Path, &Metadata) -> Result<bool>,
@@ -121,14 +121,14 @@ pub(super) fn verify_tree(
     Ok(expected.len())
 }
 
-pub(super) fn identifier(value: &str, extra: &[u8]) -> bool {
+pub fn identifier(value: &str, extra: &[u8]) -> bool {
     !value.is_empty()
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(&byte))
 }
 
-pub(super) fn validate_arch(arch: &str) -> Result<()> {
+pub fn validate_arch(arch: &str) -> Result<()> {
     require(identifier(arch, b"_+-"), || "invalid package architecture")
 }
 
@@ -151,12 +151,7 @@ fn kbuild_output(mut name: &str, module: &str) -> bool {
             .is_some_and(|stem| identifier(stem, b"_"))
 }
 
-pub(super) fn packaging_output(
-    path: &Path,
-    metadata: &Metadata,
-    arch: &str,
-    additional: &[&str],
-) -> bool {
+pub fn packaging_output(path: &Path, metadata: &Metadata, arch: &str, additional: &[&str]) -> bool {
     if path.parent() != Some(Path::new("")) {
         return false;
     }
@@ -194,7 +189,7 @@ pub(super) fn packaging_output(
         })
 }
 
-pub(super) fn verify(pinned: &Path, prepared: &Path, module: &str, arch: &str) -> Result<()> {
+pub fn verify(pinned: &Path, prepared: &Path, module: &str, arch: &str) -> Result<()> {
     require(
         module
             .strip_prefix("wireless_")
