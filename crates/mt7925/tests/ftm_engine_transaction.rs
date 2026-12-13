@@ -15,10 +15,10 @@ const EPOCH: Epoch = Epoch {
 };
 
 use wireless_mt7925::ftm::engine::{
-    Banks, CoefficientImage, CoefficientIo, CoefficientProgram, EngineFailure, EngineFault,
-    EngineHistory, EngineInput, EngineIo, EngineOwner, EngineProgress, EngineTransaction,
-    ReportInput, ReportIo, ReportProgress, ReportTransaction, RetirementError, SelectorReadback,
-    measure,
+    Banks, Coefficient, CoefficientImage, CoefficientIo, CoefficientProgram, CoefficientSequence,
+    CoefficientUpload, EngineFailure, EngineFault, EngineHistory, EngineInput, EngineIo,
+    EngineOwner, EngineProgress, EngineTransaction, ReportInput, ReportIo, ReportProgress,
+    ReportTransaction, RetirementError, SelectorReadback, measure,
 };
 
 const STATUS: u32 = 0x830a_5e88;
@@ -355,6 +355,72 @@ fn coefficient_program_does_not_depend_on_report_specific_setup() -> Result<(), 
     );
     assert_eq!(device.writes, writes);
     Ok(())
+}
+
+#[test]
+fn explicit_filter_command_sequence_uses_original_strobe_and_polls() -> Result<(), String> {
+    let mut device = Device::new();
+    let marker = CoefficientUpload::new(0, 0)
+        .ok_or("geometry")?
+        .nth(1120)
+        .ok_or("filter")?;
+    assert_eq!((marker.value, marker.index), (7952, 224));
+    let mut sequence = CoefficientSequence::new(core::iter::once(marker));
+    let mut polls = 20;
+    while !sequence
+        .step(&mut device, &mut polls)
+        .map_err(|error| format!("{error:?}"))?
+    {}
+    assert_eq!(device.uploads, 1);
+    assert_eq!(
+        device.write_log,
+        [
+            (SELECTOR, 0x3e201c14),
+            (SELECTOR, 0x3e201c05),
+            (SELECTOR, 0x3e201c04),
+        ]
+    );
+    assert_eq!(device.register(SELECTOR), 0x3e201c04);
+    assert_eq!(polls, 17);
+    assert_eq!(device.waits, [2, 2, 2]);
+    assert_eq!(device.stages, 0);
+    assert_eq!(device.retired, []);
+    assert_eq!(device.resident, None);
+    assert_eq!(
+        sequence.step(&mut device, &mut polls),
+        Err(EngineFault::Terminated)
+    );
+    device.idle();
+    Ok(())
+}
+
+#[test]
+fn invalid_coefficient_command_terminates_without_physical_access() {
+    for coefficient in [
+        Coefficient {
+            value: 0x2000,
+            index: 0,
+        },
+        Coefficient {
+            value: 0,
+            index: 0x1000,
+        },
+    ] {
+        let mut device = Device::new();
+        let mut sequence = CoefficientSequence::new(core::iter::once(coefficient));
+        let mut polls = 20;
+        assert_eq!(
+            sequence.step(&mut device, &mut polls),
+            Err(EngineFault::Input)
+        );
+        assert_eq!(device.selector_reads, 0);
+        assert_eq!(device.writes, 0);
+        assert_eq!(polls, 20);
+        assert_eq!(
+            sequence.step(&mut device, &mut polls),
+            Err(EngineFault::Terminated)
+        );
+    }
 }
 
 #[test]
