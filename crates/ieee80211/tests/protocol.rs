@@ -398,7 +398,7 @@ fn element_write_failures_and_unused_suffix_never_modify_storage() -> Result<(),
         }
         let mut storage = [0xa5; 258];
         assert_eq!(
-            write_element(id, &payload[..max + 1], &mut storage),
+            write_element(id, &payload[..=max], &mut storage),
             Err(WriteError::PayloadTooLong)
         );
         assert_eq!(storage, [0xa5; 258]);
