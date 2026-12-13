@@ -11,10 +11,12 @@ source "$here/wave7-production-package.sh"
 profile=$1
 shift
 original_name=wireless_ath12k_coldboot_native
+pas=0
 case "$profile" in
     coldboot) module=$original_name; powered=0; idle=0 ;;
     powered-reo) module=wireless_ath12k_powered_diagnostic; powered=1; idle=0 ;;
     powered-idle) module=wireless_ath12k_powered_diagnostic; powered=1; idle=1 ;;
+    powered-pas) module=wireless_ath12k_powered_diagnostic; powered=1; idle=1; pas=1 ;;
     *) fail 'unknown development module profile' ;;
 esac
 tree=$(realpath -e "$1")
@@ -96,12 +98,12 @@ cat > "$work/development.mk" <<'MAKE'
 .PHONY: wave7-development-module
 wave7-development-module:
 	test "$(LINUX_DIR)" -ef "$(DEV_KERNEL)"
-	$(KERNEL_MAKE) -j8 M="$(DEV_SOURCE)" MO="$(DEV_OUTPUT)" WIRELESS_REDOX_COLD_BOOT=1 WIRELESS_REDOX_POWERED_DIAGNOSTIC=$(DEV_POWERED) WIRELESS_REDOX_POWERED_IDLE_TRIAL=$(DEV_IDLE) modules
+	$(KERNEL_MAKE) -j8 M="$(DEV_SOURCE)" MO="$(DEV_OUTPUT)" WIRELESS_REDOX_COLD_BOOT=1 WIRELESS_REDOX_POWERED_DIAGNOSTIC=$(DEV_POWERED) WIRELESS_REDOX_POWERED_IDLE_TRIAL=$(DEV_IDLE) WIRELESS_REDOX_POWERED_PAS_TRIAL=$(DEV_PAS) modules
 MAKE
 make -C "$tree/package/kernel/wireless-redox" "TOPDIR=$tree" -f Makefile \
     -f "$work/development.mk" "DEV_KERNEL=$kernel" \
     "DEV_SOURCE=$work/source/kernel/production/ath12k" \
-    "DEV_OUTPUT=$work/module" "DEV_POWERED=$powered" "DEV_IDLE=$idle" \
+    "DEV_OUTPUT=$work/module" "DEV_POWERED=$powered" "DEV_IDLE=$idle" "DEV_PAS=$pas" \
     -j8 V=s wave7-development-module > "$evidence/build.log" 2>&1
 # Verify actual Kbuild switch selection; an older source may ignore a
 # newly introduced switch instead of refusing it.
@@ -116,7 +118,11 @@ test -s "$work/module/.module.o.cmd"
 check_cfg cold_boot 1
 check_cfg powered_diagnostic "$powered"
 check_cfg powered_idle_trial "$idle"
+check_cfg powered_pas_trial "$pas"
 printf 'cold_boot=1\npowered_diagnostic=%s\npowered_idle_trial=%s\n' "$powered" "$idle" > "$evidence/module-config.txt"
+if [[ $pas == 1 ]]; then
+    printf 'powered_pas_trial=1\n' >> "$evidence/module-config.txt"
+fi
 check_kbuild_stack "$work/module" "$module" > "$evidence/stack.log"
 # Retain a smaller uncompressed ELF suitable for tmpfs insmod, preserving
 # the exact linked build ID. No package or boot policy is changed.
