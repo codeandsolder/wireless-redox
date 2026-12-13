@@ -44,6 +44,9 @@ pub enum Error {
     Envelope,
     /// Response sequence is not the original request's sequence.
     Sequence,
+    /// The nonempty station response's raw RF value does not map to the
+    /// requested firmware band discriminator.
+    Band,
 }
 
 impl From<tlv::Error> for Error {
@@ -184,6 +187,21 @@ pub enum ProbeBand {
     Two,
 }
 
+impl ProbeBand {
+    /// Classify the raw station RF value using the original Wyse firmware
+    /// selector mapping (e0040dcc). These are exact firmware values, not
+    /// channel frequencies or a general RF-frequency classification.
+    #[must_use = "retain the original diagnostic selector identity"]
+    pub const fn from_rf_band(raw: i32) -> Option<Self> {
+        match raw {
+            2_407_000 => Some(Self::Zero),
+            5_000_000 | 5_002_500 => Some(Self::One),
+            5_950_000 => Some(Self::Two),
+            _ => None,
+        }
+    }
+}
+
 impl Probe {
     /// Exact fixed diagnostic text including its NUL terminator.
     #[must_use = "retain the exact supported command text"]
@@ -219,11 +237,20 @@ impl Probe {
     ///
     /// # Errors
     /// Wrong captured envelope or sequence, incomplete diagnostic snapshot,
-    /// or unexpected transport-control response.
+    /// station RF value inconsistent with the requested discriminator, or
+    /// unexpected transport-control response.
     pub fn decode_response(self, packet: &[u8], sequence: Sequence) -> Result<Record<'_>, Error> {
         let record = captured_response(packet, sequence)?;
         if let Some(selector) = self.selector() {
-            record.snapshot(selector)?;
+            let snapshot = record.snapshot(selector)?;
+            if let (Self::Station(requested), Snapshot::Complete(mut lines)) = (self, snapshot) {
+                let Some(Ok(Line::Station([_, rf_band, _]))) = lines.next() else {
+                    return Err(Error::Snapshot);
+                };
+                if ProbeBand::from_rf_band(rf_band) != Some(requested) {
+                    return Err(Error::Band);
+                }
+            }
         } else if record.data != b"string\0" {
             return Err(Error::Snapshot);
         }
