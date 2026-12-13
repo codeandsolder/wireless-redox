@@ -170,20 +170,27 @@ impl<P: Protocol> Controller<P> {
     /// callback or ordinary service publication can be revived here.
     #[inline(never)]
     fn receive_terminal_suspend(&self, packet: CpuReceived<CpuPacket>) -> Option<u8> {
-        let (received, closed) = self.shared.peers.with_probe(|peers, group| {
+        let outcome = self.shared.peers.with_probe(|peers, group| {
             let mut ingress = self.shared.ingress.lock();
             if self.suspend_admission().is_err()
                 || !ingress
                     .transport_mut()
                     .is_ok_and(|transport| transport.terminal_suspend_active())
             {
-                return None;
+                return Err(packet);
             }
             let received = ingress.receive(packet, peers, group, Self::ul_stamp);
             let closed = ingress.is_closed();
             self.shared.suspend_changed.notify_all();
-            Some((received, closed))
-        })?;
+            Ok((received, closed))
+        });
+        let (received, closed) = match outcome {
+            Ok(value) => value,
+            Err(packet) => {
+                drop(packet);
+                return None;
+            }
+        };
         if let Ok(Event::Control(control)) = received.result() {
             pr_info!(
                 "Wave7 terminal HTC control: boot={:?} event={:?}\n",
