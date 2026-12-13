@@ -29,6 +29,17 @@ use super::{
 
 const CHIPS: [Chip; 2] = [Chip::Ipq5332, Chip::Qcn6432];
 
+#[cfg(wireless_redox_powered_idle_trial)]
+fn off_counters(phase: u32, member: usize) -> Result {
+    unsafe extern "C" {
+        fn wireless_redox_wave7_off_counters(phase: u32, member: u32) -> core::ffi::c_int;
+    }
+    let member = u32::try_from(member).map_err(|_| EINVAL)?;
+    // SAFETY: no borrowed storage crosses the ABI; the diagnostic helper
+    // checks the board, firmware fingerprint and reserved-memory range.
+    kernel::error::to_result(unsafe { wireless_redox_wave7_off_counters(phase, member) })
+}
+
 // Keep each failure in one bounded printk record, preserving the original
 // firmware reply or local transport error rather than logging only EIO.
 #[inline(never)]
@@ -455,10 +466,14 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
 
     fn off(&self, member: usize, origin: Identity) -> Result<Off> {
         self.powered()?;
+        #[cfg(wireless_redox_powered_idle_trial)]
+        off_counters(0, member)?;
         let StopOutcome::Off(off) = self.members.get(member).ok_or(EINVAL)?.stop_wlan()? else {
             return Err(EIO);
         };
         self.powered()?;
+        #[cfg(wireless_redox_powered_idle_trial)]
+        off_counters(1, member)?;
         if off.identity() != origin || off.chip() != CHIPS[member] {
             return Err(EINVAL);
         }
@@ -917,7 +932,10 @@ impl Owner {
             self.host_held(pair)?;
             if self.off[member].is_none() {
                 #[cfg(wireless_redox_powered_idle_trial)]
-                self.verify_early_member(pair, member, origin)?;
+                {
+                    off_counters(2, member)?;
+                    self.verify_early_member(pair, member, origin)?;
+                }
                 self.verify_peer_member(pair, member, origin)?;
                 self.off[member] = Some(pair.off(member, origin)?);
             }

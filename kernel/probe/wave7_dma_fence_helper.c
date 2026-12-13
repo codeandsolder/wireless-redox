@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/device.h>
 #include <linux/ioport.h>
+#include <linux/io.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/ktime.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -102,3 +105,71 @@ unlock:
 	put_device(&pdev->dev);
 	return ret;
 }
+
+#ifdef WIRELESS_REDOX_POWERED_IDLE_TRIAL
+/* Read-only WBE 1.4-01734 reproduction instrumentation. Same mapping
+ * attributes as q6_alloc_memory_region(). These observations are not a
+ * fence and do not imply DSP cache writeback or an atomic snapshot. */
+int wireless_redox_wave7_off_counters(unsigned int phase, unsigned int member)
+{
+	static const u32 signature[][2] = {
+		{0x4b2384a0, 0x5a027312}, {0x4b2384a4, 0xa09dc009},
+		{0x4b2384a8, 0xf5014010}, {0x4b2384ac, 0x0b05511d},
+		{0x4b85d758, 0x5a026ef6}, {0x4b85d75c, 0xa09dc009},
+		{0x4b85d760, 0xf5014010}, {0x4b85d764, 0x0d056c41},
+	};
+	static const u32 counters[] = {
+		0x4b41631c, /* PD1 fast ISR */
+		0x4ba7f5c4, /* PD2 fast ISR */
+		0x4ba90ae0, /* PD2 partner recovery entries */
+		0x4ba90ae8, 0x4ba90aec, /* entry and progress timestamps */
+		0x4b9cdc4c, 0x4b9cdc50, 0x4b9cdc54, 0x4b9cdc5c, 0x4b9cdc64,
+		0x4b44594c, /* PD1 deinit breadcrumb */
+		0x4bab222c, /* PD2 deinit breadcrumb */
+		0x4ba7f360, 0x4ba7f364, /* PD2 gate shadow and recipe context pointers */
+	};
+	struct device_node *node;
+	struct reserved_mem *rmem;
+	void __iomem *base;
+	u32 values[ARRAY_SIZE(counters)];
+	u64 t0, t1;
+	unsigned int i;
+	int ret = 0;
+
+	if (!of_machine_is_compatible("acer,wave7") || phase > 2 || member > 1)
+		return -EINVAL;
+	node = of_find_node_by_path("/reserved-memory/wcss@4a900000");
+	if (!node)
+		return -ENODEV;
+	rmem = of_reserved_mem_lookup(node);
+	if (!rmem || !of_property_read_bool(node, "no-map") ||
+	    rmem->base != 0x4a900000 || rmem->size < 0x2100000) {
+		of_node_put(node);
+		return -ENODEV;
+	}
+	of_node_put(node);
+	base = ioremap_wc(rmem->base, 0x2100000);
+	if (!base)
+		return -ENOMEM;
+	for (i = 0; i < ARRAY_SIZE(signature); i++) {
+		u32 actual = readl(base + signature[i][0] - 0x4a900000);
+
+		if (actual != signature[i][1]) {
+			pr_warn("wave7-off-counters: fingerprint pa=%08x actual=%08x expected=%08x\n",
+				signature[i][0], actual, signature[i][1]);
+			ret = -EINVAL;
+			goto unmap;
+		}
+	}
+	t0 = ktime_get_ns();
+	for (i = 0; i < ARRAY_SIZE(counters); i++)
+		values[i] = readl(base + counters[i] - 0x4a900000);
+	t1 = ktime_get_ns();
+	pr_info("wave7-off-counters: phase=%u member=%u t0=%llu t1=%llu fast1=%u fast2=%u recovery=%u entry=%08x progress=%08x no_setup=%u alternate=%u configured=%u dispatch_b5=%u dispatch_b6=%u deinit1=%x deinit2=%x shadow2=%08x recipe2=%08x\n",
+		phase, member, t0, t1, values[0], values[1], values[2], values[3], values[4],
+		values[5], values[6], values[7], values[8], values[9], values[10], values[11], values[12], values[13]);
+unmap:
+	iounmap(base);
+	return ret;
+}
+#endif
