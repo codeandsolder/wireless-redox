@@ -226,6 +226,32 @@ impl Accounting {
         Ok((link, Queues::Ap(owner.queues()?), wmm))
     }
 
+    #[inline(never)]
+    fn control_route(
+        bss: &Bss,
+        owner: &ap_owner::Owner<Key>,
+        wmm: Wmm,
+        protocol: u16,
+    ) -> dispatch::Result<(ControlBinding, mac::Route<mac::Source>)> {
+        let binding = ControlBinding::Ap(
+            bss.ap()
+                .map_err(projection_failure)
+                .and_then(|ap| ap.control_port().map_err(projection_failure))
+                .map_err(tx::Failure::dispatch)?,
+        );
+        let route = owner
+            .queues()?
+            .select(
+                protocol == owner.peer()?.policy().ethertype,
+                PriorityInput::Default,
+                wmm,
+                None,
+            )
+            .map_err(mac_error)?
+            .erase();
+        Ok((binding, route))
+    }
+
     /// Qualify the exact original controlled port and route before
     /// retaining userspace request storage; no queue is charged yet.
     #[inline(never)]
@@ -238,22 +264,7 @@ impl Accounting {
         let bss = self.bss(target.id())?;
         let (peer, owner) = self.destination(bss, frame.destination)?;
         let (link, wmm) = Self::ap_link(bss, peer, owner).map_err(tx::Failure::dispatch)?;
-        let binding = ControlBinding::Ap(
-            bss.ap()
-                .map_err(projection_failure)
-                .and_then(|ap| ap.control_port().map_err(projection_failure))
-                .map_err(tx::Failure::dispatch)?,
-        );
-        let route = owner
-            .queues()?
-            .select(
-                frame.protocol == owner.peer()?.policy().ethertype,
-                PriorityInput::Default,
-                wmm,
-                None,
-            )
-            .map_err(mac_error)?
-            .erase();
+        let (binding, route) = Self::control_route(bss, owner, wmm, frame.protocol)?;
         let qualified = binding.transmit(registry, &link, route, target, frame)?;
         Ok((qualified, binding))
     }

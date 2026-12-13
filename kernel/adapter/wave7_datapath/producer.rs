@@ -171,6 +171,7 @@ impl ControlBinding {
     }
 
     /// Qualify the exact accepted request using the resolved original peer.
+    #[inline(never)]
     pub(crate) fn transmit<
         'a,
         I: ProfileSource,
