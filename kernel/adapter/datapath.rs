@@ -1590,6 +1590,12 @@ impl ProducerPause {
             && self.radios[1].matches(&b.admission)
     }
 
+    /// Qualify the exact original shared producer pause for scoped PPE
+    /// recovery without acquiring an ordinary (currently closed) lease.
+    pub(super) fn owns_ppe_pause(&self, pools: &Pools) -> bool {
+        self.group.matches(&pools.producer) && self.drained() && pools.admission.is_open()
+    }
+
     pub(crate) fn drained(&self) -> bool {
         self.group.drained() && self.radios.iter().all(admission::Pause::drained)
     }

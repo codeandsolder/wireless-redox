@@ -141,6 +141,15 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
         Ok(())
     }
 
+    /// Whether this exact original post-reset-start still owns the
+    /// stopped, reconstructed node's refill transaction.
+    #[must_use = "qualify the retained refill operation"]
+    pub fn recovery_prepared(&self, permit: &StagePermit) -> bool {
+        self.phase == Phase::Recovering
+            && permit.stage() == Stage::PostResetStart
+            && self.recovery.is_some_and(|epoch| epoch.matches(permit))
+    }
+
     /// Consume the exact retained recovery at paired post-reset-complete.
     /// Fresh RXFILL owners must already have been published; the backend
     /// verifies the actual prefix and both original producer authorities.

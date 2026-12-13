@@ -435,3 +435,41 @@ static RECOVERY_PEER_RESTORE: unsafe fn(
 #[used]
 static RECOVERY_PEER_ABORT: fn(&mut RetainedPeer, &RecoveryPermit, &ReoAbort) -> Result =
     RetainedPeer::reo_recovery_abort;
+
+// New EDMA ABI composition witnesses. No mock route authority and no
+// physical recovery activation: these retain the actual provider calls.
+use super::page_pool::ppe_provider::runtime::{
+    RouteControl, Runtime as PpeRuntime, Service as PpeService,
+};
+
+#[used]
+static PPE_RECOVERY_SERVICE: for<'a> unsafe fn(
+    &'a super::ce::Mapping,
+    &'a mut dyn RouteControl,
+    &'a RecoveryPermit,
+    &'a datapath::ProducerPause,
+) -> PpeService<'a> = PpeService::for_recovery;
+
+#[used]
+static PPE_RECOVERY_RECONSTRUCT: fn(
+    &mut PpeRuntime,
+    &mut PpeService<'_>,
+    &RecoveryPermit,
+) -> Result = PpeRuntime::recover;
+
+#[used]
+static PPE_RECOVERY_REFILL: fn(
+    &mut PpeRuntime,
+    &PpeService<'_>,
+    &RecoveryPermit,
+) -> Result<wireless_ath12k::dp_service::Pending> = PpeRuntime::prime_recovery;
+
+#[used]
+static PPE_RECOVERY_RESTART: fn(&mut PpeRuntime, &mut PpeService<'_>, &RecoveryPermit) -> Result =
+    PpeRuntime::restart_recovery;
+
+#[used]
+static PPE_RECOVERY_READMIT: fn(
+    &mut PpeRuntime,
+    wireless_ath12k::htt::umac_recovery::Completed,
+) -> Result = PpeRuntime::readmit_recovery;
