@@ -19,7 +19,7 @@ use kernel::{
 use wireless_ath12k::{
     cookie_pool::{self, Identity},
     dp_hw::{self, Role},
-    platform_lifecycle::{Activity, GroupDrained, Quiesced},
+    platform_lifecycle::{GroupDrained, Quiesced},
     srng,
     tcl::{self, Checksums, CommandBuffer, Mapping},
     transport::BootIdentity,
@@ -381,7 +381,7 @@ impl Device {
     /// encoding have succeeded. On failure input remains the original skb.
     pub(super) fn prepare<'a, M: Copy>(
         &self,
-        activity: Activity<'a>,
+        activity: super::datapath::ProducerActivity<'a>,
         input: &mut Option<Skb>,
         context: M,
         route: tx_bank::Route,
@@ -481,7 +481,7 @@ pub(crate) struct Prepared<'a, M> {
     buffer: CommandBuffer,
     qualified: tx_bank::Qualified,
     owner: Option<Mapped<M>>,
-    activity: Option<Activity<'a>>,
+    activity: Option<super::datapath::ProducerActivity<'a>>,
 }
 
 impl<M> Prepared<'_, M> {
@@ -520,6 +520,41 @@ impl Tcl {
 
     pub(crate) const fn identity(&self) -> (BootIdentity, u8) {
         (self.boot, self.index)
+    }
+
+    pub(super) fn disable_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mapping: &ce::Mapping,
+    ) -> Result<u64> {
+        if permit.setup().boot() != self.boot {
+            return Err(EINVAL);
+        }
+        self.ring
+            .as_mut()
+            .ok_or(EINVAL)?
+            .disable_for_recovery(permit, mapping)
+            .map_err(super::datapath::recovery_access_error)
+    }
+
+    /// Rebuild the original ring after both members' descriptor owners
+    /// have reconciled and every original UMAC ring has settled.
+    pub(super) fn restore_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> Result {
+        if permit.setup().boot() != self.boot {
+            return Err(EINVAL);
+        }
+        let progress = self
+            .ring
+            .as_mut()
+            .ok_or(EINVAL)?
+            .restore_for_recovery(permit, group_ready_ns, mapping)
+            .map_err(super::datapath::recovery_access_error)?;
+        super::datapath::recovery_restored(progress)
     }
 
     /// The caller holds only this ring lease and the original TX cookie
@@ -807,7 +842,7 @@ pub(crate) struct PreparedTso<'a, M> {
     aggregate: AggregateCell<M>,
     boot: BootIdentity,
     qualified: tx_bank::Qualified,
-    activity: Option<Activity<'a>>,
+    activity: Option<super::datapath::ProducerActivity<'a>>,
 }
 
 impl<M: Copy> PreparedTso<'_, M> {
@@ -881,7 +916,7 @@ impl Device {
     /// Copy only a header whose DMA end cannot meet the hardware alignment.
     pub(super) fn prepare_tso<'a, M: Copy>(
         &self,
-        activity: Activity<'a>,
+        activity: super::datapath::ProducerActivity<'a>,
         input: &mut Option<Skb>,
         context: M,
         route: tx_bank::Route,

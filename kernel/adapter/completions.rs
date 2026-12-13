@@ -5,14 +5,17 @@
 //! callbacks run after copied ring descriptors have been released.
 
 use super::{ce, packets::RxPacket, spt};
+use core::num::NonZeroU64;
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     cookie_pool,
     dp_hw::{RINGS, Role, observation::ReoCacheBlock},
     dp_poll::{self, Fault, RxRecord, TxRecord},
+    htt::umac_recovery::{Stage, StagePermit},
     platform_lifecycle::{GroupDrained, Quiesced},
     release_layout::WAVE7,
     reo, reo_wire, ring_io, rx_compact, rx_msdu, rx_owner, rx_poll, rx_route, srng,
+    srng_hw::restore,
     transport::BootIdentity,
     tx_owner, wbm,
 };
@@ -27,6 +30,64 @@ pub(super) const RX_WINDOWS: u32 =
 type Worker = dp_poll::Worker<ce::Destination>;
 pub(super) type ReadFault = Fault<ring_io::Error<Error>>;
 pub(super) type Routing = rx_route::Group<spt::OwnedDirectory>;
+type RecoveryResult<T = ()> = core::result::Result<T, restore::Error<Error>>;
+
+/// Local completion ownership must be reconciled independently of the
+/// physical ring disable and cursor reconstruction. The original paired
+/// owner controls the global exclusion and reconstruction barriers.
+#[derive(Default)]
+struct PacketRecovery {
+    serial: Option<NonZeroU64>,
+    reconciled: bool,
+}
+
+impl PacketRecovery {
+    fn disable(
+        &mut self,
+        worker: &mut Option<Worker>,
+        permit: &StagePermit,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<u64> {
+        let ready = worker
+            .as_mut()
+            .ok_or(restore::Error::Ownership)?
+            .disable_for_recovery(permit, mapping)?;
+        if self.serial != Some(permit.serial()) {
+            self.serial = Some(permit.serial());
+            self.reconciled = false;
+        }
+        Ok(ready)
+    }
+
+    fn check(&self, worker: &Option<Worker>, permit: &StagePermit) -> RecoveryResult {
+        if permit.stage() != Stage::PostResetStart
+            || self.serial != Some(permit.serial())
+            || worker
+                .as_ref()
+                .is_none_or(|worker| worker.boot() != permit.setup().boot())
+        {
+            return Err(restore::Error::Authority);
+        }
+        Ok(())
+    }
+
+    fn restore(
+        &self,
+        worker: &mut Option<Worker>,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<restore::Progress> {
+        self.check(worker, permit)?;
+        if !self.reconciled {
+            return Err(restore::Error::Ownership);
+        }
+        worker
+            .as_mut()
+            .ok_or(restore::Error::Ownership)?
+            .restore_for_recovery(permit, group_ready_ns, mapping)
+    }
+}
 
 pub(super) fn geometry(bindings: &ce::UmacBindings<'_>, role: Role) -> Result<srng::Geometry> {
     let spec = RINGS.iter().find(|spec| spec.role == role).ok_or(EINVAL)?;
@@ -100,12 +161,50 @@ pub(crate) struct Report {
 
 pub(crate) struct RxRing {
     worker: Option<Worker>,
+    recovery: PacketRecovery,
     group: Arc<Routing>,
     assembler: rx_msdu::Assembler<RxPacket, Slots<rx_owner::CpuBuffer<RxPacket>>>,
     scratch: KVVec<Option<RxRecord>>,
 }
 
 impl RxRing {
+    /// Disable the original packet destination, preserving all local
+    /// completion ownership. The pair aggregates the returned settle time.
+    pub(crate) fn disable_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<u64> {
+        self.recovery.disable(&mut self.worker, permit, mapping)
+    }
+
+    /// Restore the original physical ring only after local reconciliation.
+    pub(crate) fn restore_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<restore::Progress> {
+        self.recovery
+            .restore(&mut self.worker, permit, group_ready_ns, mapping)
+    }
+
+    /// Join local CPU-owned continuation pages and old copied records.
+    ///
+    /// # Safety
+    /// Both members' producers are excluded and all old packet references
+    /// in the shared RX inventory have been reconciled.
+    pub(crate) unsafe fn reconcile_for_recovery(&mut self, permit: &StagePermit) -> RecoveryResult {
+        self.recovery.check(&self.worker, permit)?;
+        if !self.recovery.reconciled {
+            self.assembler.invalidate(Some(false));
+            // Copied records do not themselves own DMA buffers.
+            self.scratch.as_mut_slice().fill_with(|| None);
+            self.recovery.reconciled = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn identity(&self) -> Option<(BootIdentity, Role)> {
         self.worker
             .as_ref()
@@ -136,6 +235,7 @@ impl RxRing {
         let worker = destination(bindings, role, allocation)?;
         Ok(Self {
             worker: Some(worker),
+            recovery: PacketRecovery::default(),
             group,
             assembler,
             scratch,
@@ -249,6 +349,7 @@ pub(crate) trait TxAccess<T>: TxSink<T> {
 
 pub(crate) struct TxRing<T> {
     worker: Option<Worker>,
+    recovery: PacketRecovery,
     directory: spt::OwnedDirectory,
     records: KVVec<Option<TxRecord>>,
     terminals: KVVec<Option<wbm::Terminal>>,
@@ -256,6 +357,57 @@ pub(crate) struct TxRing<T> {
 }
 
 impl<T> TxRing<T> {
+    /// Disable the original packet destination, preserving all local
+    /// completion ownership. The pair aggregates the returned settle time.
+    pub(crate) fn disable_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<u64> {
+        self.recovery.disable(&mut self.worker, permit, mapping)
+    }
+
+    /// Restore the original physical ring only after local reconciliation.
+    pub(crate) fn restore_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<restore::Progress> {
+        self.recovery
+            .restore(&mut self.worker, permit, group_ready_ns, mapping)
+    }
+
+    /// Transfer one already-detached terminal packet to its actual
+    /// upper owner, outside the completion-ring lock. An empty result
+    /// is not proof of global TX pool reconciliation.
+    pub(crate) fn take_recovery_retirement(
+        &mut self,
+        permit: &StagePermit,
+    ) -> RecoveryResult<Option<TxResult<T>>> {
+        self.recovery.check(&self.worker, permit)?;
+        Ok(self.retired.iter_mut().find_map(Option::take))
+    }
+
+    /// Join the local old completion namespace after all detached
+    /// retirements have reached the original upper owner.
+    ///
+    /// # Safety
+    /// Both members' producers are excluded and all still-published
+    /// packet owners in the original TX pool are reconciled.
+    pub(crate) unsafe fn reconcile_for_recovery(&mut self, permit: &StagePermit) -> RecoveryResult {
+        self.recovery.check(&self.worker, permit)?;
+        if self.retired.iter().any(Option::is_some) {
+            return Err(restore::Error::Ownership);
+        }
+        if !self.recovery.reconciled {
+            self.records.as_mut_slice().fill_with(|| None);
+            self.terminals.as_mut_slice().fill_with(|| None);
+            self.recovery.reconciled = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn identity(&self) -> Option<(BootIdentity, Role)> {
         self.worker
             .as_ref()
@@ -283,6 +435,7 @@ impl<T> TxRing<T> {
         let worker = destination(bindings, role, allocation)?;
         Ok(Self {
             worker: Some(worker),
+            recovery: PacketRecovery::default(),
             directory: directory.clone(),
             records,
             terminals,
@@ -514,6 +667,72 @@ impl Command {
         Ok(())
     }
 
+    /// Join the original command and status ring namespace during
+    /// post-reset-start. The group has joined both radio service sets.
+    #[inline(never)]
+    pub(crate) fn disable_for_recovery(
+        &mut self,
+        status: &mut Status,
+        permit: &StagePermit,
+        mapping: &ce::Mapping,
+    ) -> core::result::Result<u64, restore::Error<Error>> {
+        let status = status.recovery_worker()?;
+        self.ring()
+            .map_err(restore::Error::Access)?
+            .disable_for_recovery(status, permit, mapping)
+    }
+
+    /// Restore the same two ring allocations after the group-wide settle.
+    /// No pending REO ticket is retired by physical reset alone.
+    #[inline(never)]
+    pub(crate) fn restore_for_recovery(
+        &mut self,
+        status: &mut Status,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> core::result::Result<restore::Progress, restore::Error<Error>> {
+        let status = status.recovery_worker()?;
+        self.ring()
+            .map_err(restore::Error::Access)?
+            .restore_for_recovery(status, permit, group_ready_ns, mapping)
+    }
+
+    // Copy one original ticket for upper reconciliation outside ring locks.
+    // The corresponding pending status remains retained until exact ACK.
+    pub(crate) fn next_recovery_abort(
+        &mut self,
+        permit: &StagePermit,
+    ) -> Result<Option<reo::RecoveryAbort<reo::Ticket>>> {
+        self.ring()?
+            .next_recovery_abort(permit)
+            .map_err(cache_error)
+    }
+
+    pub(crate) fn acknowledge_recovery_abort(
+        &mut self,
+        permit: &StagePermit,
+        receipt: &reo::RecoveryAbort<reo::Ticket>,
+    ) -> Result {
+        self.ring()?
+            .acknowledge_recovery_abort(permit, receipt)
+            .map_err(cache_error)
+    }
+
+    pub(crate) fn recovery_reconciled(&mut self, permit: &StagePermit) -> Result<bool> {
+        self.ring()?
+            .recovery_reconciled(permit)
+            .map_err(cache_error)
+    }
+
+    /// Ordinary submission is reopened only during post-reset-complete;
+    /// the original group controls producer admission separately.
+    pub(crate) fn resume_after_recovery(&mut self, permit: &StagePermit) -> Result {
+        self.ring()?
+            .resume_after_recovery(permit)
+            .map_err(cache_error)
+    }
+
     pub(crate) fn ring(&mut self) -> Result<&mut CommandRing> {
         self.ring.as_mut().ok_or(EINVAL)
     }
@@ -610,6 +829,13 @@ impl Status {
             worker: Some(worker),
             scratch,
         })
+    }
+
+    fn recovery_worker(&mut self) -> core::result::Result<&mut Worker, restore::Error<Error>> {
+        if self.scratch.as_slice().iter().any(Option::is_some) {
+            return Err(restore::Error::Ownership);
+        }
+        self.worker.as_mut().ok_or(restore::Error::Ownership)
     }
 
     /// Positive-budget NAPI services this finite status snapshot before
@@ -736,6 +962,7 @@ impl Status {
 /// returns and any fragment state until it explicitly resolves the entry.
 pub(crate) struct ExceptionRing {
     worker: Option<Worker>,
+    recovery: PacketRecovery,
     group: Arc<Routing>,
     pending: Option<dp_poll::Exception>,
     active: bool,
@@ -744,6 +971,56 @@ pub(crate) struct ExceptionRing {
 }
 
 impl ExceptionRing {
+    /// Disable the original packet destination, preserving all local
+    /// completion ownership. The pair aggregates the returned settle time.
+    pub(crate) fn disable_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<u64> {
+        self.recovery.disable(&mut self.worker, permit, mapping)
+    }
+
+    /// Restore the original physical ring only after local reconciliation.
+    pub(crate) fn restore_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<restore::Progress> {
+        self.recovery
+            .restore(&mut self.worker, permit, group_ready_ns, mapping)
+    }
+
+    /// Reconcile the original retained exception traversal and link
+    /// returns, including partially read chains. Do not publish old
+    /// SW2WBM descriptors into the ring being reconstructed.
+    ///
+    /// # Safety
+    /// Both members' producers are excluded and all old packet references
+    /// are reconciled. The callback reclaims each exact bank claim before
+    /// either original idle-list rebuild starts.
+    pub(crate) unsafe fn reconcile_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        reclaim: impl FnMut(
+            &wireless_ath12k::rx_link::Claim,
+        ) -> Result<wireless_ath12k::rx_link::Reclaimed>,
+    ) -> RecoveryResult {
+        self.recovery.check(&self.worker, permit)?;
+        if !self.recovery.reconciled {
+            // SAFETY: original paired producer exclusion and packet
+            // reconciliation are guaranteed by this method's caller.
+            unsafe { self.handler.reconcile_for_recovery(reclaim) }
+                .map_err(restore::Error::Access)?;
+            self.pending = None;
+            self.active = false;
+            self.faulted = false;
+            self.recovery.reconciled = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn identity(&self) -> Option<(BootIdentity, Role)> {
         self.worker
             .as_ref()
@@ -766,6 +1043,7 @@ impl ExceptionRing {
         let worker = destination(bindings, Role::Exception, allocation)?;
         Ok(Self {
             worker: Some(worker),
+            recovery: PacketRecovery::default(),
             group,
             pending: None,
             active: false,
