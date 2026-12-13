@@ -37,8 +37,9 @@ pub enum Handoff {
     Invalid,
 }
 
-/// Transfer a detached terminal record to its actual consumer. A rejected
-/// packet remains in the same original slot with its exact terminal receipt.
+/// Transfer a detached terminal record to its actual consumer.
+///
+/// A rejected packet remains in the same original slot with its exact terminal receipt.
 /// The caller stops processing that batch and retains it for recovery.
 ///
 /// # Errors

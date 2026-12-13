@@ -1044,8 +1044,9 @@ impl<P: htc::Protocol> Owner<P> {
                     next_ns: Some(now),
                 })
             }
-            Phase::Live(pair) => {
-                let mut ops = Ops {
+            Phase::Live(pair) => Self::advance_live(
+                pair,
+                Ops {
                     members: Members {
                         hifs: &self.hifs,
                         firmware,
@@ -1055,36 +1056,44 @@ impl<P: htc::Protocol> Owner<P> {
                     host,
                     state: &mut self.host_state,
                     host_wake: None,
-                };
-                let event = pair.advance(&mut ops).map_err(Failure::Protocol)?;
-                let host_wake = ops.host_wake;
-                if let PairProgress::Recovered(completed) = event {
-                    ops.state.recovered(completed)?;
-                    ops.host.recovered(completed, &ops.members)?;
-                    ops.members.gate.complete().map_err(|_| Failure::State)?;
-                    ops.state.physical = PhysicalState::default();
-                }
-                let deadline = pair.deadline_ns();
-                let now = now_ns()?;
-                let next_ns = if event == PairProgress::Pending {
-                    let observation = pair
-                        .needs_observation_retry()
-                        .then(|| now.saturating_add(self.resample_ns.get()));
-                    [deadline, observation, host_wake]
-                        .into_iter()
-                        .flatten()
-                        .min()
-                } else {
-                    // Advance after transitions without relying on a
-                    // fresh interrupt that may already have arrived.
-                    Some(now)
-                };
-                Ok(Progress {
-                    event: Event::Recovery(event),
-                    next_ns,
-                })
-            }
+                },
+                self.resample_ns,
+            ),
             Phase::Private | Phase::Faulted => Err(Failure::State),
         }
+    }
+    #[inline(never)]
+    fn advance_live(
+        pair: &mut Pair,
+        mut ops: Ops<'_, P>,
+        resample_ns: NonZeroU64,
+    ) -> core::result::Result<Progress, Failure> {
+        let event = pair.advance(&mut ops).map_err(Failure::Protocol)?;
+        let host_wake = ops.host_wake;
+        if let PairProgress::Recovered(completed) = event {
+            ops.state.recovered(completed)?;
+            ops.host.recovered(completed, &ops.members)?;
+            ops.members.gate.complete().map_err(|_| Failure::State)?;
+            ops.state.physical = PhysicalState::default();
+        }
+        let deadline = pair.deadline_ns();
+        let now = now_ns()?;
+        let next_ns = if event == PairProgress::Pending {
+            let observation = pair
+                .needs_observation_retry()
+                .then(|| now.saturating_add(resample_ns.get()));
+            [deadline, observation, host_wake]
+                .into_iter()
+                .flatten()
+                .min()
+        } else {
+            // Advance after transitions without relying on a
+            // fresh interrupt that may already have arrived.
+            Some(now)
+        };
+        Ok(Progress {
+            event: Event::Recovery(event),
+            next_ns,
+        })
     }
 }
