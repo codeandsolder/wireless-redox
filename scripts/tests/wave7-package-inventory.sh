@@ -37,12 +37,19 @@ mkdir "$work/keys" "$work/root"
 cp "$test_tree/public-key.pem" "$work/keys/"
 # Real independent package subset, with ABI-suffixed libraries, and an
 # enabled package configuration option that is not itself a package.
-rg '^CONFIG_PACKAGE_(iw|libc|libgcc|libnl-tiny|libjson-c|TAR_GZIP|kmod-crypto-hash|kmod-crypto-cmac)=y$' "$config" > "$work/subset.config"
-for name in iw libc libgcc libnl-tiny libjson-c TAR_GZIP kmod-crypto-hash kmod-crypto-cmac; do
+selected=(iw libc libgcc libnl-tiny libjson-c TAR_GZIP kmod-crypto-hash kmod-crypto-cmac
+          ucode ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus libucode libubox libubus libblobmsg-json)
+pattern=$(IFS='|'; printf '%s' "${selected[*]}")
+rg "^CONFIG_PACKAGE_($pattern)=y$" "$config" > "$work/subset.config"
+for name in "${selected[@]}"; do
     rg -Fxq "CONFIG_PACKAGE_$name=y" "$work/subset.config"
 done
+# Resolve ABI suffixes using the same actual generated package inventory as
+# the image, rather than baking library ABI numbers into the test.
+selected_names=$(selected_package_names "$work/subset.config" "$inventory")
+mapfile -t installed <<< "$selected_names"
 packages=()
-for name in kernel libc libgcc1 iw libnl-tiny1 libjson-c5 kmod-crypto-hash kmod-crypto-cmac; do
+for name in "${installed[@]}"; do
     mapfile -t matches < <(find "$test_tree/bin" -type f -name "$name-[0-9]*.apk")
     test "${#matches[@]}" -eq 1
     packages+=("${matches[0]}")
@@ -61,7 +68,7 @@ apk_root() {
     "$apk" --root "$work/root" --arch "$arch" --keys-dir "$work/keys" --network=no \
         --logfile=no --repositories-file /dev/null --repository "file://$work/repo/packages.adb" "$@"
 }
-apk_root add --initdb --usermode --no-scripts kernel libc libgcc1 iw libnl-tiny1 libjson-c5 kmod-crypto-hash kmod-crypto-cmac
+apk_root add --initdb --usermode --no-scripts "${installed[@]}"
 check_selected_packages "$work/subset.config" "$inventory" "$apk" "$work/root" "$work"
 if check_selected_packages "$config" "$inventory" "$apk" "$work/root" "$work" > "$work/rejected" 2>&1; then
     echo 'Incomplete resolved image package set was accepted' >&2
@@ -114,14 +121,15 @@ if check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/ke
 fi
 rg -q 'installed APK identity differs' "$work/rejected"
 cp "$work/original-installed" "$database"
-archive="$work/repo/${packages[3]##*/}"
+iw_archive=$(printf '%s\n' "${packages[@]}" | rg '/iw-[0-9]')
+archive="$work/repo/${iw_archive##*/}"
 rm "$archive"
 if check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work" > "$work/rejected" 2>&1; then
     echo 'Installed package with no matching archive accepted' >&2
     exit 1
 fi
 rg -q 'installed package has no build archive' "$work/rejected"
-ln -s "${packages[3]}" "$archive"
+ln -s "$iw_archive" "$archive"
 check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
 # Preserve the real signed APK in private scratch, and modify only that
 # copy immediately after the real signature check. A later receipt cannot
@@ -146,11 +154,12 @@ if check_installed_package_identities apk_mutation "$work/root" "$work/repo" "$w
 fi
 rg -q 'installed APK inputs changed during verification' "$work/rejected"
 rm "$archive"
-ln -s "${packages[3]}" "$archive"
+ln -s "$iw_archive" "$archive"
 check_installed_package_identities "$apk" "$work/root" "$work/repo" "$work/keys" "$work"
 # The built-in crypto-hash provider has no module ELF to audit, but its
 # actual signed APK still carries an exact kernel ABI dependency.
-kernel_pkg=$("$apk" adbdump --format json "${packages[0]}" | jq -er '.info.version')
+kernel_archive=$(printf '%s\n' "${packages[@]}" | rg '/kernel-[0-9]')
+kernel_pkg=$("$apk" adbdump --format json "$kernel_archive" | jq -er '.info.version')
 release=${kernel_pkg%%~*}
 abi=${kernel_pkg#*~}
 abi=${abi%-r*}

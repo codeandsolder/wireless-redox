@@ -63,6 +63,9 @@ done <<< "$admitted_inputs"
 module_dir=$(dirname "$original")
 test "${module_dir##*/}" = "$release" && test "${original##*/}" = "$original_name.ko" ||
     fail 'original module must be in the admitted release inventory'
+module_root=$(dirname "$module_dir")
+payload="$admission/kernel-payload.expected"
+check_kernel_payload_receipt "$module_root" "$payload" "$release"
 test -f "$admission/module-closure.json" || fail 'admitted module closure required'
 # Distinct names still replace the one original native radio owner.
 jq -e --arg old "$original_name" --arg new "$module" \
@@ -76,7 +79,7 @@ trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 printf '%s\n' "$inputs" > "$evidence/abi-inputs.sha256"
 printf '%s\n' "$admitted_inputs" > "$evidence/admitted-inputs.sha256"
-sha256sum "$admission/"{status,openwrt-revision,kernel-release,inputs.sha256,abi-inputs.sha256,module-closure.json} \
+sha256sum "$admission/"{status,openwrt-revision,kernel-release,inputs.sha256,abi-inputs.sha256,module-closure.json,kernel-payload.expected} \
     > "$evidence/admission-receipt.sha256"
 printf '%s\n' "$revision" > "$evidence/module-source.txt"
 printf '%s\n' "$profile" > "$evidence/module-profile.txt"
@@ -127,9 +130,10 @@ test -z "$(modinfo -F alias "$work/$module.ko")" || fail 'development module mus
 # Replay the real kernel's complete module closure with just this
 # one replacement. Reflink where available; never alter image files.
 mkdir "$work/closure"
-cp -a --reflink=auto "$module_dir/." "$work/closure/"
-rm -- "$work/closure/$original_name.ko"
-cp "$work/$module.ko" "$work/closure/"
+cp -a --reflink=auto "$module_root/." "$work/closure/"
+check_kernel_payload_receipt "$work/closure" "$payload" "$release"
+rm -- "$work/closure/$release/$original_name.ko"
+cp "$work/$module.ko" "$work/closure/$release/"
 audit="$tree/scripts/wave7/host/wmi-transport-lifetime/audit-kernel-module-closure.py"
 uv run --offline --no-project python -B "$audit" \
     --candidate "$work/closure" --kernel-symvers "$kernel/Module.symvers" \
@@ -145,6 +149,7 @@ sha256sum -c "$evidence/abi-inputs.sha256"
 sha256sum -c "$evidence/admitted-inputs.sha256"
 sha256sum -c "$evidence/admission-receipt.sha256"
 sha256sum -c "$evidence/original-module.sha256"
+check_kernel_payload_receipt "$module_root" "$payload" "$release"
 check_clean_tree "$tree"
 mv "$work/$module.ko" "$evidence/"
 mv "$work/kbuild.note" "$evidence/module.note"

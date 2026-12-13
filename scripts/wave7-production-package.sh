@@ -92,7 +92,7 @@ check_selected_packages() (
     if test -s "$scratch/unselected-packages"; then
         fail "image includes unselected packages: $(tr '\n' ' ' < "$scratch/unselected-packages")"
     fi
-    printf 'Exact set of %s selected concrete image packages installed\n' "$(wc -l < "$expected")"
+    printf 'Exact set of %s selected concrete image packages installed\n' "$(awk 'END { print NR }' "$expected")"
 )
 
 # Every installed kmod, including a package backed entirely by built-in
@@ -131,20 +131,9 @@ check_installed_kernel_abi() (
 # All original kernel module tree files have exactly one package owner.
 check_installed_kernel_payload() (
     local apk=$1 root=$2 repo=$3 scratch=$4 release=$5
-    local expected="$scratch/kernel-payload.expected"
-    local actual="$scratch/kernel-payload.actual"
-    local module_root="$root/lib/modules"
-    local name version path hash bytes actual_hash
+    local expected="$scratch/kernel-payload.expected" name version
     [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'invalid module release'
-    test -d "$root/lib" && test ! -L "$root/lib" &&
-        test -d "$module_root" && test ! -L "$module_root" ||
-        fail 'non-directory or linked module tree'
-    test -d "$module_root/$release" && test ! -L "$module_root/$release" ||
-        fail 'missing linked release module tree'
-    # No special nodes, symlinks or secondary release directories.
-    if find "$module_root" -mindepth 1 ! -type d ! -type f -print -quit | rg -q .; then
-        fail 'non-regular module tree object'
-    fi
+    test -d "$root/lib" && test ! -L "$root/lib" || fail 'non-directory or linked module tree'
     : > "$expected"
     while IFS=$'\t' read -r name version _; do
         case "$name" in kernel|kmod-*) ;; *) continue ;; esac
@@ -170,18 +159,37 @@ check_installed_kernel_payload() (
     LC_ALL=C sort -t $'\t' -k1,1 "$expected" -o "$expected"
     awk -F '\t' 'seen[$1]++ {print "duplicate module payload owner: "$1 > "/dev/stderr"; exit 1}' "$expected" ||
         fail 'ambiguous module payload ownership'
-    # A sorted exact path inventory catches both injected modules and
-    # missing built-in module tables. The bytes are checked separately.
-    (cd "$root" && find lib/modules -type f -print | LC_ALL=C sort) > "$actual"
-    cut -f1 "$expected" | cmp -s - "$actual" ||
-        fail 'installed module payload paths differ from authenticated APKs'
-    while IFS=$'\t' read -r path hash bytes name; do
-        test -f "$root/$path" && test ! -L "$root/$path" &&
-            test "$(stat -c %s "$root/$path")" = "$bytes" ||
+    check_kernel_payload_receipt "$root/lib/modules" "$expected" "$release"
+)
+
+# Reuse the complete authenticated module payload receipt, including the
+# built-in tables, for a retained diagnostic module's original inventory.
+# A closure report only describes ELF modules, not every loader input.
+check_kernel_payload_receipt() (
+    local module_root=$1 expected=$2 release=$3 actual paths path hash bytes name actual_hash
+    [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'invalid module release'
+    test -d "$module_root" && test ! -L "$module_root" || fail 'non-directory or linked module tree'
+    test -d "$module_root/$release" && test ! -L "$module_root/$release" || fail 'missing linked release module tree'
+    test -s "$expected" && test ! -L "$expected" || fail 'missing authenticated module payload receipt'
+    # Validate the receipt grammar before resolving any relative path.
+    awk -F '\t' -v prefix="lib/modules/$release/" '
+        NF!=4 || index($1,prefix)!=1 || $2 !~ /^[0-9a-f]{64}$/ ||
+        $3 !~ /^[0-9]+$/ || $4 !~ /^[a-zA-Z0-9_.+-]+$/ || seen[$1]++ { exit 1 }
+        { n=split(substr($1,length(prefix)+1), parts, "/");
+          for (i=1;i<=n;i++) if (parts[i] !~ /^[a-zA-Z0-9_.+-]+$/ || parts[i]=="." || parts[i]=="..") exit 1 }
+    ' "$expected" || fail 'invalid authenticated module payload receipt'
+    paths=$(find "$module_root" -mindepth 1 ! -type d ! -type f -print) || fail 'unable to enumerate module tree'
+    test -z "$paths" || fail 'non-regular module tree object'
+    actual=$(find "$module_root" -type f -printf 'lib/modules/%P\n' | LC_ALL=C sort) || fail 'unable to enumerate module payload'
+    paths=$(cut -f1 "$expected" | LC_ALL=C sort) || fail 'unable to read module receipt'
+    test "$paths" = "$actual" || fail 'installed module payload paths differ from authenticated APKs'
+    while IFS=$'\t' read -r path hash bytes name || [[ -n $path ]]; do
+        path="$module_root/${path#lib/modules/}"
+        test -f "$path" && test ! -L "$path" &&
+            test "$(stat -c %s "$path")" = "$bytes" ||
             fail "module payload size/type mismatch: $path ($name)"
-        actual_hash=$(sha256sum "$root/$path")
-        test "${actual_hash%% *}" = "$hash" ||
-            fail "module payload digest mismatch: $path ($name)"
+        actual_hash=$(sha256sum "$path") || fail "unable to hash module payload: $path"
+        test "${actual_hash%% *}" = "$hash" || fail "module payload digest mismatch: $path ($name)"
     done < "$expected"
     printf 'All %s kernel module payload files match signed APKs\n' "$(wc -l < "$expected")"
 )
