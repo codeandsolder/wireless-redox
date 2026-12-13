@@ -1151,7 +1151,7 @@ fn firmware_refill_reconstruction_preserves_the_original_coherent_extents() -> R
             check(reset.restore(permit, ready, &mut io))?,
             Progress::WaitUntil(ready)
         );
-        assert!(io.hw.events.is_empty());
+        assert_eq!(io.hw.events, [] as [Event; 0]);
         assert_ne!(io.host, 0);
         clock.set(ready);
 
