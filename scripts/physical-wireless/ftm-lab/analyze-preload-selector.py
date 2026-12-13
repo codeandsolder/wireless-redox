@@ -11,12 +11,15 @@ import struct
 RECEIPT = struct.Struct('<IIi5I3Q26I')
 ROW = struct.Struct('<2Q124I')
 CAPTURE = struct.Struct('<6Q')
+TRACE = struct.Struct('<4I')
+SELECTOR = 0x830A5E64
 
 
 def analyze(directory):
     receipt_path = directory/'idle-preload.bin'
     capture_path = directory/'repeat-first-capture.bin'
     snapshot_path = directory/'snapshots.bin'
+    trace_path = directory/'repeat-first-trace.bin'
     receipt = RECEIPT.unpack(receipt_path.read_bytes())
     version, mode, result, *_ = receipt
     assert version in (1, 2) and mode in (1, 2) and result == mode
@@ -50,14 +53,25 @@ def analyze(directory):
     assert samples, 'no complete samples between upload and service'
     assert samples[-1]['ready_before']==samples[-1]['ready_after']==15
     assert samples[-1]['route_before']==samples[-1]['route_after']==0xd001
+    # Observe the first estimator selector access itself, before the host
+    # changes it. This extends the marker witness through preparation, but
+    # does not observe every firmware access or establish RAM contents.
+    selector_ops = [(i, v, op, batch) for i,(addr,v,op,batch) in
+                    enumerate(TRACE.iter_unpack(trace_path.read_bytes())) if addr==SELECTOR]
+    assert len(selector_ops)>=2 and selector_ops[0][2]==0 and selector_ops[1][2]==1
+    first_read = selector_ops[0][1]
+    first_write = selector_ops[1][1]
     return dict(capture=str(directory), version=version, mode=mode, start_after_idle_ns=start-idle_end,
                 selector_at_upload_end=selector, status_at_upload_end=status,
                 sample_count=len(samples), excluded_overlapping=overlap,
+                first_estimator_selector_read=first_read,
+                first_estimator_selector_write=first_write,
+                marker_matches_first_estimator_read=first_read==selector,
                 observed_selector_changes=sum(s['selector']!=selector for s in samples),
                 observed_unavailable_or_busy=sum(not s['status']&(1<<27) or bool(s['status']&511) for s in samples),
                 observed_words=[dict(selector=k[0],status=k[1],count=v) for k,v in sorted(counts.items())],
                 samples=samples, sha256={p.name:hashlib.sha256(p.read_bytes()).hexdigest()
-                                        for p in (receipt_path,capture_path,snapshot_path)})
+                                        for p in (receipt_path,capture_path,snapshot_path,trace_path)})
 
 
 def main():
