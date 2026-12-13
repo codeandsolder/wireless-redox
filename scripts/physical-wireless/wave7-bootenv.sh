@@ -99,8 +99,9 @@ bootloader_check() {
 capture() (
     local campaign=$1 worker=$2 lease=$3 out=$4 before after original_config=${5:-} config status=captured
     [[ -f $lease && ! -L $lease ]] || die 'canonical lease required'
-    [[ $(rg -Fxc "owner=$worker" "$lease") == 1 && $(rg -Fxc issue=404 "$lease") == 1 ]] ||
-        die 'bootloader capture requires a #404 lease'
+    [[ $(rg -Fxc "owner=$worker" "$lease") == 1 ]] &&
+        wave7_cold_trial_issue "$(awk -F= '$1=="issue" {n++; value=$2} END {if(n!=1)exit 1;print value}' "$lease")" ||
+        die 'bootloader capture requires a #354 or #404 lease'
     mkdir -- "$out" || die 'cannot create capture receipt'
     printf 'incomplete\n' >"$out/status"
     run() { "$campaign" hardware-run "$worker" "$lease" ssh wave7-openwrt "$@" || die 'read-only bootloader capture failed'; }
