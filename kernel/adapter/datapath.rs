@@ -1689,11 +1689,27 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         route: wireless_ath12k::tx_bank::Route,
         metadata: wireless_ath12k::tx_bank::Packet,
         dynamic: Option<wireless_ath12k::sawf::dynamic_owner::Selection>,
-    ) -> Result<tx_skb::Prepared<'_, M>> {
+    ) -> Result<tx_skb::Prepared<M>> {
         let _group = self.pools.enter().map_err(|_| EBUSY)?;
-        let activity = self.admission.enter().map_err(|_| EBUSY)?;
+        let activity = self.admission.enter_retained().map_err(|_| EBUSY)?;
         self.device
             .prepare(activity, input, context, route, metadata, dynamic)
+    }
+
+    /// The same group/local admission and physical cookie pool own the
+    /// firmware-directed control exception, not an independent TX ring.
+    pub(crate) fn prepare_clear_control(
+        &self,
+        input: &mut Option<tx_skb::Skb>,
+        context: M,
+        route: wireless_ath12k::tx_bank::Route,
+        tid: Option<wireless_ieee80211::qos::Tid>,
+        sequence: wireless_ieee80211::sequence::SequenceControl,
+    ) -> Result<tx_skb::Prepared<M>> {
+        let _group = self.pools.enter().map_err(|_| EBUSY)?;
+        let activity = self.admission.enter_retained().map_err(|_| EBUSY)?;
+        self.device
+            .prepare_clear_control(activity, input, context, route, tid, sequence)
     }
 
     pub(crate) fn prepare_tso(
@@ -1703,9 +1719,9 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         route: wireless_ath12k::tx_bank::Route,
         metadata: wireless_ath12k::tx_bank::Packet,
         dynamic: Option<wireless_ath12k::sawf::dynamic_owner::Selection>,
-    ) -> Result<tx_skb::PreparedTso<'_, M>> {
+    ) -> Result<tx_skb::PreparedTso<M>> {
         let _group = self.pools.enter().map_err(|_| EBUSY)?;
-        let activity = self.admission.enter().map_err(|_| EBUSY)?;
+        let activity = self.admission.enter_retained().map_err(|_| EBUSY)?;
         self.device
             .prepare_tso(activity, input, context, route, metadata, dynamic)
     }
@@ -1716,7 +1732,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
     pub(crate) fn submit(
         &self,
         index: u8,
-        packet: &mut tx_skb::Prepared<'_, M>,
+        packet: &mut tx_skb::Prepared<M>,
         account: impl FnOnce(tx_skb::Charge<M>, wireless_ath12k::cookie_pool::Identity),
     ) -> Result<wireless_ath12k::cookie_pool::Identity> {
         let _group = self.pools.enter().map_err(|_| EBUSY)?;
@@ -1730,7 +1746,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
     pub(crate) fn submit_tso(
         &self,
         index: u8,
-        packet: &mut tx_skb::PreparedTso<'_, M>,
+        packet: &mut tx_skb::PreparedTso<M>,
         account: impl FnOnce(
             tx_skb::Charge<M>,
             &[wireless_ath12k::tx_owner::Submission<tx_skb::Owner<M>>],

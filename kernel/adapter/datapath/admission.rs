@@ -60,6 +60,12 @@ impl Gate {
         Admission::enter_notified(self)
     }
 
+    pub(super) fn enter_retained(
+        &self,
+    ) -> core::result::Result<NotifiedActivity<Self>, AdmissionError> {
+        Admission::enter_notified(self.clone())
+    }
+
     pub(super) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

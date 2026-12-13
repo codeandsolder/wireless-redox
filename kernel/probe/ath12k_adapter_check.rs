@@ -987,15 +987,14 @@ mod startup_codegen {
         &mut Option<super::tx_skb::Skb>,
         (),
         wireless_ath12k::tx_bank::Packet,
-    ) -> Result<super::tx_skb::Prepared<'a, ()>> =
-        |runtime, target, link, input, context, packet| {
-            runtime.prepare_data(target, link, input, context, packet)
-        };
+    ) -> Result<super::tx_skb::Prepared<()>> = |runtime, target, link, input, context, packet| {
+        runtime.prepare_data(target, link, input, context, packet)
+    };
     #[used]
     static DATA_SUBMIT: fn(
         &Live<'_>,
         u8,
-        &mut super::tx_skb::Prepared<'_, ()>,
+        &mut super::tx_skb::Prepared<()>,
     ) -> Result<wireless_ath12k::cookie_pool::Identity> =
         |runtime, ring, packet| runtime.submit_data(ring, packet, |_, _| {});
     #[used]
@@ -1006,16 +1005,13 @@ mod startup_codegen {
         &mut Option<super::tx_skb::Skb>,
         (),
         wireless_ath12k::tx_bank::Packet,
-    ) -> Result<super::tx_skb::PreparedTso<'a, ()>> =
+    ) -> Result<super::tx_skb::PreparedTso<()>> =
         |runtime, target, link, input, context, packet| {
             runtime.prepare_data_tso(target, link, input, context, packet)
         };
     #[used]
-    static DATA_SUBMIT_TSO: fn(
-        &Live<'_>,
-        u8,
-        &mut super::tx_skb::PreparedTso<'_, ()>,
-    ) -> Result<u32> = |runtime, ring, packet| runtime.submit_data_tso(ring, packet, |_, _| {});
+    static DATA_SUBMIT_TSO: fn(&Live<'_>, u8, &mut super::tx_skb::PreparedTso<()>) -> Result<u32> =
+        |runtime, ring, packet| runtime.submit_data_tso(ring, packet, |_, _| {});
 
     #[used]
     static MONITOR_RESERVE: fn(
@@ -1402,8 +1398,8 @@ mod startup_codegen {
         &mut native_sawf::QueueOwner,
         &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
     ) -> core::result::Result<(), native_sawf::Error> = native_sawf::QueueOwner::retire_fenced;
-    type DefaultPacket<'a> = native_sawf::DefaultPacket<super::tx_skb::Prepared<'a, ()>>;
-    type DefaultTso<'a> = native_sawf::DefaultPacket<super::tx_skb::PreparedTso<'a, ()>>;
+    type DefaultPacket = native_sawf::DefaultPacket<super::tx_skb::Prepared<()>>;
+    type DefaultTso = native_sawf::DefaultPacket<super::tx_skb::PreparedTso<()>>;
     #[used]
     static SAWF_TX_PREPARE: for<'a> fn(
         &native_sawf::QueueOwner,
@@ -1414,17 +1410,16 @@ mod startup_codegen {
         &mut Option<super::tx_skb::Skb>,
         (),
         wireless_ath12k::tx_bank::Packet,
-    ) -> core::result::Result<
-        DefaultPacket<'a>,
-        native_sawf::Error,
-    > = native_sawf::QueueOwner::prepare_default::<ProbeProtocol, ServiceSlots>;
+    )
+        -> core::result::Result<DefaultPacket, native_sawf::Error> =
+        native_sawf::QueueOwner::prepare_default::<ProbeProtocol, ServiceSlots>;
     #[used]
     static SAWF_TX_SUBMIT: fn(
         &mut native_sawf::QueueOwner,
         &hif_start::Runtime<'_, ProbeProtocol>,
         &ServiceAuthority,
         u8,
-        &mut DefaultPacket<'_>,
+        &mut DefaultPacket,
     ) -> core::result::Result<
         wireless_ath12k::cookie_pool::Identity,
         native_sawf::Error,
@@ -1441,17 +1436,16 @@ mod startup_codegen {
         &mut Option<super::tx_skb::Skb>,
         (),
         wireless_ath12k::tx_bank::Packet,
-    ) -> core::result::Result<
-        DefaultTso<'a>,
-        native_sawf::Error,
-    > = native_sawf::QueueOwner::prepare_default_tso::<ProbeProtocol, ServiceSlots>;
+    )
+        -> core::result::Result<DefaultTso, native_sawf::Error> =
+        native_sawf::QueueOwner::prepare_default_tso::<ProbeProtocol, ServiceSlots>;
     #[used]
     static SAWF_TSO_SUBMIT: fn(
         &mut native_sawf::QueueOwner,
         &hif_start::Runtime<'_, ProbeProtocol>,
         &ServiceAuthority,
         u8,
-        &mut DefaultTso<'_>,
+        &mut DefaultTso,
     ) -> core::result::Result<u32, native_sawf::Error> =
         |owner, runtime, authority, ring, prepared| {
             owner.submit_default_tso(runtime, authority, ring, prepared, |_, _, _receipt| {})
@@ -1464,8 +1458,8 @@ mod startup_codegen {
         (),
         wireless_ath12k::sawf::queue_owner::TxRetirementError,
     > = native_sawf::QueueOwner::retire_tx;
-    type DynamicPacket<'a> = native_sawf::DynamicPacket<super::tx_skb::Prepared<'a, ()>>;
-    type DynamicTso<'a> = native_sawf::DynamicPacket<super::tx_skb::PreparedTso<'a, ()>>;
+    type DynamicPacket = native_sawf::DynamicPacket<super::tx_skb::Prepared<()>>;
+    type DynamicTso = native_sawf::DynamicPacket<super::tx_skb::PreparedTso<()>>;
     #[used]
     static SAWF_DYNAMIC_NEW: fn(
         &hif_start::Runtime<'_, ProbeProtocol>,
@@ -1515,7 +1509,7 @@ mod startup_codegen {
     ) -> core::result::Result<(), native_sawf::Error> = native_sawf::DynamicOwner::retire_fenced;
     #[used]
     static SAWF_TX_CANCEL: fn(
-        DefaultPacket<'_>,
+        DefaultPacket,
     ) -> Option<(super::tx_skb::Skb, super::tx_skb::Charge<()>)> = |packet| packet.cancel();
     #[used]
     static SAWF_DYNAMIC_TX_PREPARE: for<'a> fn(
@@ -1528,7 +1522,7 @@ mod startup_codegen {
         (),
         wireless_ath12k::tx_bank::Packet,
     ) -> core::result::Result<
-        DynamicPacket<'a>,
+        DynamicPacket,
         native_sawf::Error,
     > = native_sawf::DynamicOwner::prepare::<ProbeProtocol, ServiceSlots>;
     #[used]
@@ -1537,7 +1531,7 @@ mod startup_codegen {
         &hif_start::Runtime<'_, ProbeProtocol>,
         &ServiceAuthority,
         u8,
-        &mut DynamicPacket<'_>,
+        &mut DynamicPacket,
     ) -> core::result::Result<
         wireless_ath12k::cookie_pool::Identity,
         native_sawf::Error,
@@ -1546,12 +1540,12 @@ mod startup_codegen {
     };
     #[used]
     static SAWF_DYNAMIC_TX_CANCEL: fn(
-        DynamicPacket<'_>,
+        DynamicPacket,
     )
         -> Option<(super::tx_skb::Skb, super::tx_skb::Charge<()>)> = |packet| packet.cancel();
     #[used]
     static SAWF_TSO_CANCEL: fn(
-        DefaultTso<'_>,
+        DefaultTso,
     ) -> Option<(super::tx_skb::Skb, super::tx_skb::Charge<()>)> = |packet| packet.cancel();
     #[used]
     static SAWF_DYNAMIC_TSO_PREPARE: for<'a> fn(
@@ -1564,7 +1558,7 @@ mod startup_codegen {
         (),
         wireless_ath12k::tx_bank::Packet,
     ) -> core::result::Result<
-        DynamicTso<'a>,
+        DynamicTso,
         native_sawf::Error,
     > = native_sawf::DynamicOwner::prepare_tso::<ProbeProtocol, ServiceSlots>;
     #[used]
@@ -1573,14 +1567,14 @@ mod startup_codegen {
         &hif_start::Runtime<'_, ProbeProtocol>,
         &ServiceAuthority,
         u8,
-        &mut DynamicTso<'_>,
+        &mut DynamicTso,
     ) -> core::result::Result<u32, native_sawf::Error> =
         |owner, runtime, authority, ring, prepared| {
             owner.submit_tso(runtime, authority, ring, prepared, |_, _, _receipt| {})
         };
     #[used]
     static SAWF_DYNAMIC_TSO_CANCEL: fn(
-        DynamicTso<'_>,
+        DynamicTso,
     )
         -> Option<(super::tx_skb::Skb, super::tx_skb::Charge<()>)> = |packet| packet.cancel();
     use wireless_ath12k::dynamic_link::{LinkInfo, Query, ReportStamp, RouteInput, Ticket};
@@ -2412,3 +2406,10 @@ mod tx_monitor_codegen {
         )
     };
 }
+
+#[path = "../adapter/wave7_datapath.rs"]
+#[allow(dead_code, reason = "compile-only native Wave7 qualification")]
+mod wave7_datapath;
+
+#[path = "wave7_datapath_check.rs"]
+mod wave7_datapath_check;

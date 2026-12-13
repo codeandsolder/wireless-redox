@@ -1882,7 +1882,11 @@ impl<'a> Registry<'a> {
         {
             return Err(Error::WrongPhase);
         }
-        if station.migration.is_some() || link.pending.is_some() || link.sawf_latency != 0 || link.sawf_queues != 0 {
+        if station.migration.is_some()
+            || link.pending.is_some()
+            || link.sawf_latency != 0
+            || link.sawf_queues != 0
+        {
             return Err(Error::Busy);
         }
         let revision = link.serial.checked_add(1).ok_or(Error::Exhausted)?;

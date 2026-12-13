@@ -43,6 +43,18 @@ impl Port {
         })
     }
 
+    /// Match the exact original peer, association and negotiated policy.
+    pub(crate) fn matches(
+        &self,
+        association: Association,
+        peer: NonZeroU64,
+        policy: PortPolicy,
+    ) -> bool {
+        self.association == association
+            && self.scope == (Scope::Pairwise { peer })
+            && self.policy == policy
+    }
+
     fn check(&self, association: Association) -> Result<(), Error> {
         if self.association != association {
             return Err(Error::Stale);
@@ -108,9 +120,27 @@ impl Port {
         keys: &K,
         selected: Option<KeyEpoch>,
     ) -> Result<Protection, Error> {
+        self.admit(
+            association,
+            protocol == self.policy.ethertype,
+            explicit_clear_control,
+            keys,
+            selected,
+        )
+    }
+
+    /// The original enqueue classified the actual header. A scheduler
+    /// receipt retains that classification through reservation/publication.
+    pub(crate) fn admit<K: KeyAuthority>(
+        &self,
+        association: Association,
+        control: bool,
+        explicit_clear_control: bool,
+        keys: &K,
+        selected: Option<KeyEpoch>,
+    ) -> Result<Protection, Error> {
         self.check(association)?;
         self.keys(keys)?;
-        let control = protocol == self.policy.ethertype;
         if !self.authorized && !control {
             return Err(Error::Admission);
         }
