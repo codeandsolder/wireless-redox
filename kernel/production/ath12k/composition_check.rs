@@ -448,7 +448,11 @@ static PPE_RECOVERY_SERVICE: for<'a> unsafe fn(
     &'a mut dyn RouteControl,
     &'a RecoveryPermit,
     &'a datapath::ProducerPause,
-) -> PpeService<'a> = PpeService::for_recovery;
+) -> PpeService<'a> = |mapping, routes, permit, pause| {
+    // SAFETY: this witness has the same authority requirements as the
+    // constructor; it does not construct an independent recovery scope.
+    unsafe { PpeService::for_recovery(mapping, routes, permit, pause) }
+};
 
 #[used]
 static PPE_RECOVERY_RECONSTRUCT: fn(
