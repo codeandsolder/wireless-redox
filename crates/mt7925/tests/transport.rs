@@ -179,7 +179,7 @@ mod recovery_guard;
 mod hif {
     use super::*;
     use wireless_mt7925::hif::{self, Basic, Failure, Interface, Owner, State};
-    use wireless_mt7925::transport::EventFailure;
+    use wireless_mt7925::transport::{EventFailure, Link};
 
     fn body(suspended: bool, tx: u8, rx: u8) -> [u8; 24] {
         let mut bytes = [0; 24];
