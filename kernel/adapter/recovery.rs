@@ -568,15 +568,22 @@ impl<B: Platform, P: htc::Protocol> wireless_ath12k::platform_lifecycle::LiveDia
         if left.boot() != first.boot() || right.boot() != second.boot() {
             return Err(EINVAL);
         }
-        let left_ticket = left.prepare_terminal_suspend()?;
-        let right_ticket = right.prepare_terminal_suspend()?;
-        left.publish_terminal_suspend(left_ticket)?;
-        right.publish_terminal_suspend(right_ticket)?;
-        left.wait_terminal_suspend(left_ticket)?;
-        right.wait_terminal_suspend(right_ticket)?;
-        // Reobserve the first acknowledgement after the second arrives;
-        // wakeup/duplicate/fault invalidates the original receipt.
-        left.wait_terminal_suspend(left_ticket)?;
+        // Acknowledge removal of both MLO members while HTC is still
+        // live, before requesting the terminal HTC suspend. Do not trigger
+        // partner UMAC reset or treat teardown as a producer fence.
+        for action in [
+            htc::TerminalAction::MloTeardown,
+            htc::TerminalAction::Suspend,
+        ] {
+            let left_ticket = left.prepare_terminal_control(action)?;
+            let right_ticket = right.prepare_terminal_control(action)?;
+            left.publish_terminal_control(action, left_ticket)?;
+            right.publish_terminal_control(action, right_ticket)?;
+            left.wait_terminal_control(action, left_ticket)?;
+            right.wait_terminal_control(action, right_ticket)?;
+            // Reobserve the first receipt after the second arrives.
+            left.wait_terminal_control(action, left_ticket)?;
+        }
         first
             .firmware
             .with_powered_group(&second.firmware, || Ok(()))

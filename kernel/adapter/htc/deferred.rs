@@ -175,7 +175,7 @@ impl<P: Protocol> Controller<P> {
             if self.suspend_admission().is_err()
                 || !ingress
                     .transport_mut()
-                    .is_ok_and(|transport| transport.terminal_suspend_active())
+                    .is_ok_and(|transport| transport.terminal_control_active())
             {
                 return Err(packet);
             }

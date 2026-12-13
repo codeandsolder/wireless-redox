@@ -162,7 +162,7 @@ pub(crate) enum PublishError {
 pub(crate) enum Ticket {
     Startup(ControlTicket),
     Echo(wmi_echo::Ticket),
-    Suspend(ControlTicket),
+    Terminal(TerminalAction, ControlTicket),
     Monitor(ControlTicket),
     TxMonitor(ControlTicket),
     Ppdu(ControlTicket),
@@ -186,6 +186,12 @@ pub(crate) enum Ticket {
     SawfQueue(sawf_queue::Ticket),
     WsiLoad(wsi_load::Ticket),
     Smps(ControlTicket),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TerminalAction {
+    MloTeardown,
+    Suspend,
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -1012,28 +1018,50 @@ impl<P: Protocol> Controller<P> {
         .map(Some)
     }
 
-    /// Map the only terminal WMI command, on the original primary
+    /// Map terminal WMI commands, on the original primary
     /// endpoint, after the shared upper admission has closed and drained.
     #[cfg(wireless_redox_powered_idle_trial)]
-    pub(super) fn prepare_terminal_suspend(&self) -> core::result::Result<Pending, PrepareError> {
+    pub(super) fn prepare_terminal_control(
+        &self,
+        action: TerminalAction,
+    ) -> core::result::Result<Pending, PrepareError> {
+        match action {
+            TerminalAction::MloTeardown => {
+                self.prepare_terminal_frame(action, transport::Transport::prepare_mlo_teardown)
+            }
+            TerminalAction::Suspend => {
+                self.prepare_terminal_frame(action, transport::Transport::prepare_pdev_suspend)
+            }
+        }
+    }
+
+    #[cfg(wireless_redox_powered_idle_trial)]
+    fn prepare_terminal_frame<const N: usize>(
+        &self,
+        action: TerminalAction,
+        prepare: impl FnOnce(
+            &mut transport::Transport,
+        )
+            -> core::result::Result<transport::CommandFrame<N>, transport::Error>,
+    ) -> core::result::Result<Pending, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
             self.suspend_admission()?;
             let transport = ingress.transport_mut()?;
-            let ready = transport
-                .radio_ready()
+            let endpoint = transport
+                .terminal_endpoint()
                 .ok_or(transport::Error::RadioNotReady)?;
             let pipe = transport
-                .binding(ready.plan().endpoint())
+                .binding(endpoint)
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
-            (pipe, transport.prepare_pdev_suspend()?)
+            (pipe, prepare(transport)?)
         };
         let ticket = frame.ticket();
         let mapped = self.map(frame.bytes());
         self.finish_mapping(
             pipe,
-            Some(Ticket::Suspend(ticket)),
+            Some(Ticket::Terminal(action, ticket)),
             frame.into_reservation(),
             mapped,
         )
@@ -1042,7 +1070,12 @@ impl<P: Protocol> Controller<P> {
     /// Wait on the original receive owner, not a second socket or an
     /// uncorrelated notification. A timeout never permits reissue.
     #[cfg(wireless_redox_powered_idle_trial)]
-    pub(super) fn wait_terminal_suspend(&self, ticket: ControlTicket, timeout_ms: u32) -> Result {
+    pub(super) fn wait_terminal_control(
+        &self,
+        action: TerminalAction,
+        ticket: ControlTicket,
+        timeout_ms: u32,
+    ) -> Result {
         use kernel::{sync::CondVarTimeoutResult, time::msecs_to_jiffies};
         let mut ingress = self.shared.ingress.lock();
         let mut remaining = msecs_to_jiffies(timeout_ms);
@@ -1050,7 +1083,10 @@ impl<P: Protocol> Controller<P> {
         loop {
             self.suspend_admission().map_err(|_| EBUSY)?;
             let transport = ingress.transport_mut().map_err(|_| EBUSY)?;
-            if transport.suspend_acknowledged(ticket) {
+            if match action {
+                TerminalAction::MloTeardown => transport.mlo_teardown_acknowledged(ticket),
+                TerminalAction::Suspend => transport.suspend_acknowledged(ticket),
+            } {
                 return Ok(());
             }
             if transport.awaiting_control() != Some(ticket) {
@@ -2885,7 +2921,7 @@ impl<P: Protocol> Controller<P> {
         let result = self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
             match pending.ticket {
-                Some(Ticket::Suspend(_)) => self.suspend_admission(),
+                Some(Ticket::Terminal(_, _)) => self.suspend_admission(),
                 _ => self.admission(),
             }
             .map_err(PublishError::Ingress)?;

@@ -98,8 +98,10 @@ impl MessageId {
     pub const MLO_SETUP_COMPLETE: Self = Self(0x48002);
     /// Publish readiness after every original hardware link completed setup.
     pub const MLO_READY: Self = Self(0x48003);
-    /// Original hardware-group teardown; only a future qualified retirement owner may issue it.
+    /// Original hardware-group teardown command.
     pub const MLO_TEARDOWN: Self = Self(0x48004);
+    /// Original hardware-group teardown completion event (event direction).
+    pub const MLO_TEARDOWN_COMPLETE: Self = Self(0x48003);
 
     /// Manual single-user UL trigger command / trigger feedback event.
     pub const UL_OFDMA_SU: Self = Self(0x4d001);
