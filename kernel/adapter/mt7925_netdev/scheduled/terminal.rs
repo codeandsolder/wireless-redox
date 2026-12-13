@@ -68,11 +68,7 @@ pub(crate) fn join_core<I: ProfileSource, F, G>(
     id: WiphyId,
     pending: Pending,
     epoch: impl FnOnce(&F) -> Epoch,
-    join: impl FnOnce(
-        &mut F,
-        &mut Registry<'_, I>,
-        Pending,
-    ) -> core::result::Result<(), Pending>,
+    join: impl FnOnce(&mut F, &mut Registry<'_, I>, Pending) -> core::result::Result<(), Pending>,
 ) -> core::result::Result<(), Pending> {
     core.terminal_owned(id, pending, |frontend, registry, pending| {
         if pending.epoch() != epoch(frontend) {
@@ -155,7 +151,10 @@ impl<S: Sink> Deferred<S> {
     }
 
     fn arm(this: &Arc<Self>, queue: &mut Queue) {
-        if !queue.armed && !queue.failed && (!queue.is_empty() || queue.status_requested || queue.wake_requested) {
+        if !queue.armed
+            && !queue.failed
+            && (!queue.is_empty() || queue.status_requested || queue.wake_requested)
+        {
             queue.armed = true;
             reschedule(this.clone(), 0);
         }
@@ -241,7 +240,10 @@ impl<S: Sink> WorkItem for Deferred<S> {
     fn run(this: Arc<Self>) {
         let (requested, wake) = {
             let mut queue = this.queue.lock();
-            (core::mem::take(&mut queue.status_requested), core::mem::take(&mut queue.wake_requested))
+            (
+                core::mem::take(&mut queue.status_requested),
+                core::mem::take(&mut queue.wake_requested),
+            )
         };
         let mut progress = false;
         let mut fault = false;

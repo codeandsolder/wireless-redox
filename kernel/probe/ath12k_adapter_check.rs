@@ -2420,3 +2420,15 @@ mod wave7_datapath;
 
 #[path = "wave7_datapath_check.rs"]
 mod wave7_datapath_check;
+
+#[allow(dead_code, reason = "compile the original shared frontend graph")]
+#[path = "../adapter/genl.rs"]
+mod genl;
+
+#[allow(dead_code, reason = "compile the original shared frontend graph")]
+#[path = "../adapter/netdev.rs"]
+mod netdev;
+
+#[allow(dead_code, reason = "compile the original shared frontend graph")]
+#[path = "../adapter/production_core.rs"]
+mod production_core;

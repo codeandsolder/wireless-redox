@@ -250,3 +250,11 @@ module! {
     description: "Wave7 paired powered REO diagnostic; retained cold-only lifetime",
     license: "GPL",
 }
+
+#[allow(dead_code, reason = "compile the original shared frontend graph")]
+#[path = "../../adapter/wave7_control.rs"]
+mod wave7_control;
+
+#[allow(dead_code, reason = "compile the original shared frontend graph")]
+#[path = "../../adapter/wave7_datapath.rs"]
+mod wave7_datapath;

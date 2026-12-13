@@ -826,7 +826,10 @@ fn closing_peer_drains_only_software_packets_and_retains_armed_owner() -> Test {
             .retire();
         assert_eq!(skb.as_ptr(), pointer);
         assert!(terminal.ethernet().is_none());
-        assert_eq!(terminal.status(), cookie.map(|c| (control.erase(), c, false)));
+        assert_eq!(
+            terminal.status(),
+            cookie.map(|c| (control.erase(), c, false))
+        );
     }
     assert!(check(queues.drain(&mut radio, &peer))?.is_none());
     assert_eq!(radio.pending_us(), pending);

@@ -324,7 +324,9 @@ impl<H: Host> Physical<H> {
         let credit: Arc<dyn Wake> = Arc::new(CreditWake(self.status.clone()), GFP_KERNEL)?;
         family
             .core
-            .preparing(id, |frontend| data::<H>(frontend)?.install_credit_wake(credit))
+            .preparing(id, |frontend| {
+                data::<H>(frontend)?.install_credit_wake(credit)
+            })
             .map_err(errno)?
             .map_err(errno)?;
         self.rx
