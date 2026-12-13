@@ -101,5 +101,48 @@ for index, (root,) in enumerate(struct.iter_unpack("<I", ram(0x02230104, 8))):
     other_head, other_tail = struct.unpack("<II", ram(root + 0x2ac, 8))
     print(f"radio[{index}]: root={root:#010x} list+0={head:#010x}/{tail:#010x} "
           f"list+0x2ac={other_head:#010x}/{other_tail:#010x}")
+# The timer predicate walks the original intrusive timer list (e0028d26).
+# This archive is a single sample, not the live stock diagnostic captures.
+# Bound the traversal by the captured RAM extent and reject malformed links
+# instead of interpreting them as absence.
+def u32(address):
+    return struct.unpack("<I", ram(address, 4))[0]
+
+def u16(address):
+    return struct.unpack("<H", ram(address, 2))[0]
+
+timer_head = 0x02230e8c
+metric_timer = 0x02249cf8
+delay_timer = 0x02249d14
+current = u32(timer_head)
+previous = timer_head
+linked = set()
+while current != timer_head:
+    require(current % 4 == 0 and current not in linked,
+            f"invalid timer list node {current:#010x}")
+    following, preceding = struct.unpack("<II", ram(current, 8))
+    require(preceding == previous, f"invalid timer backlink at {current:#010x}")
+    linked.add(current)
+    previous, current = current, following
+require(previous == u32(timer_head + 4), "invalid timer tail")
+print(f"archived timer list: head={timer_head:#010x} members={len(linked)} "
+      f"metric_linked={metric_timer in linked} delay_linked={delay_timer in linked}")
+gp = 0x02212800
+print(f"archived HMLO gates: enabled={ram(gp + 0x1d705, 1)[0]} "
+      f"schedule={ram(gp + 0x1b673, 1)[0]} precondition={ram(gp + 0x1b674, 1)[0]} "
+      f"mode={ram(gp + 0x1d706, 1)[0]}")
+# e0041fe6 increments the collection generation and stamps only the
+# selected, group-qualified band records; the source fields may be
+# overwritten by a later eligible station during the same scan.
+generation = u32(0x02249cdc)
+store = 0x02249af8
+print(f"archived collection generation={generation}")
+for band in range(3):
+    index = u16(store + 0x22 + 2 * band)
+    wlan = u16(store + 0x28 + 2 * band)
+    stamp = u32(store + 0x30 + 4 * band)
+    rf = u32(store + 0x9c + 4 * band)
+    print(f"archived metric band[{band}]: generation={stamp} candidate={index} "
+          f"wlan={wlan} raw_rf={rf}")
 print("offline dispatch and archived state evidence only; no current device state qualified")
 PY

@@ -214,6 +214,45 @@ MLD/BSS identity, the state/event, +0x2c bits, offset-zero list heads,
 GP+0x1b674/+0x1b673 and successive metric samples under known traffic,
 rather than force-enable configuration or infer activation from ACK.
 
+## Metric freshness and source attribution
+
+e0028d26 returns 1 for timer-list membership, not for callback execution.
+The original RAM archive contains one linked timer at 0x02236be8,
+with neither the metric timer (0x02249cf8) nor state-delay timer
+(0x02249d14) linked. Its enable byte is zero despite both scheduling
+gates being one; this archive is separate from the stock/native
+diagnostic captures. The contract script checks the archived intrusive
+list and prints raw gate and generation values without treating them
+as live evidence.
+
+e0041fe6 increments the 32-bit collection generation 0x02249cdc
+(e0041ff4/e0042008), scans 20 original station entries, and stores the
+new generation at 0x02249b28 + 4 * raw band for the group/policy-qualified
+path (e0042078..e0042088). Its per-band store at 0x02249af8 contains
+candidate and WLAN indices (+0x22/+0x28, halfword stride) and raw RF
+value (+0x9c, word stride). e0040dcc maps exact raw frequency values
+to selectors 0..2; unknown maps to 3 and is skipped. The archive has
+zero collection and per-band generations. e0042400 is another caller:
+e0042458 sets GP+0x1b673 and e004245c calls collection with a3=1 before
+checking enable. A single generation change is not proof of periodic
+callback execution.
+
+Selector 1 independently finds the first eligible station for the raw
+band (e0040f3c..e0041026) and then formats shared per-band metrics.
+The producer scan can overwrite the band slot with a later candidate.
+Therefore its printed WLAN label alone cannot bind these shared metrics
+to that station. Require repeated correlated observations of generation,
+per-band source, original association, and measured traffic before
+using them as station telemetry or adapting policy.
+
+Exact read-only exports and commands are in the same Asus evidence
+directory; `metric-producer-decoded.txt` SHA256
+504a326b24e0c1fe5a7b6964f290c83be5bea1022a97dd55922929e1053552ac;
+`metric-binding-decoded.txt` SHA256
+aff52b4ceae20f9f05c5a7c551812288084770f99bc737214dc64d903b8068af.
+The evidence manifest digest is
+219106834859711f826a488bc23c89898b274a8801a41b1b6ae8cf63f8fb3263.
+
 Sources: [CNM event dispatch](https://app.notion.com/p/42af74be902081de8f71c5b07a70e414),
 [MCU timing correction](https://app.notion.com/p/42af74be9020815daaa7d94c453ab117),
 [diagnostic recovery](https://app.notion.com/p/42af74be902081748c50d8fba83a9896).
