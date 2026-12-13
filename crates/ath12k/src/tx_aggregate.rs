@@ -28,6 +28,31 @@ pub struct Identity {
     pub serial: NonZeroU64,
 }
 
+/// Authority for retirement without a terminal WBM record.
+#[derive(Clone, Copy)]
+pub enum Abort<'a> {
+    /// Complete original device-group DMA quiescence.
+    Terminal(&'a crate::platform_lifecycle::Quiesced),
+    /// Original paired UMAC reset operation. The backend must separately
+    /// establish both members' physical producer exclusion before use;
+    /// this permit by itself does not attest that DMA stopped.
+    Recovery(&'a crate::htt::umac_recovery::StagePermit),
+}
+
+impl Abort<'_> {
+    /// Check that this scope names the exact original packet's boot.
+    #[must_use]
+    pub fn contains(self, boot: BootIdentity) -> bool {
+        match self {
+            Self::Terminal(proof) => proof.contains(boot),
+            Self::Recovery(permit) => {
+                permit.stage() == crate::htt::umac_recovery::Stage::PostResetStart
+                    && permit.setup().boot() == boot
+            }
+        }
+    }
+}
+
 /// Aggregate ownership or preparation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -370,18 +395,18 @@ impl<T> Aggregate<T> {
         Ok(self.retire(completion.owner, acknowledged, false, cleanup))
     }
 
-    /// Retire a segment recovered by the quiesced cookie-pool drain.
-    /// Actual device quiescence is required; a boot value is not proof.
+    /// Retire a segment recovered by the original cookie-pool drain.
+    /// Both recovery and terminal scopes require actual physical exclusion.
     ///
     /// # Errors
     /// Returns the original segment on wrong boot or aggregate state.
-    pub fn drain_quiesced<E>(
+    pub fn abort<E>(
         &mut self,
-        proof: &crate::platform_lifecycle::Quiesced,
+        scope: Abort<'_>,
         segment: Segment<E>,
         cleanup: impl FnOnce(E),
     ) -> Result<Option<Completed<T>>, OwnerError<Segment<E>>> {
-        if !proof.contains(self.identity.boot) {
+        if !scope.contains(self.identity.boot) {
             return Err(OwnerError {
                 reason: Error::WrongBoot,
                 owner: segment,

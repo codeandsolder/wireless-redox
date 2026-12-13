@@ -5,6 +5,7 @@
 
 use crate::{
     cookie::{COOKIE_PAGES, Cookie, SPT_ENTRIES},
+    htt::umac_recovery::{Stage, StagePermit},
     platform_lifecycle::Quiesced,
     transport::BootIdentity,
 };
@@ -125,6 +126,14 @@ pub trait Storage<T>: AsRef<[Slot<T>]> + AsMut<[Slot<T>]> {}
 
 impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Storage<T> for S {}
 
+#[derive(Clone, Copy, Debug)]
+struct TxRecovery {
+    serial: NonZeroU64,
+    peer: BootIdentity,
+    next: usize,
+    faulted: bool,
+}
+
 /// One descriptor pool occupies consecutive full SPT pages.
 ///
 /// Distinct pools
@@ -141,6 +150,7 @@ pub struct Pool<T, S> {
     free: usize,
     last_serial: u64,
     retired: bool,
+    recovery: Option<TxRecovery>,
 }
 
 impl<T, S: Storage<T>> Pool<T, S> {
@@ -184,6 +194,7 @@ impl<T, S: Storage<T>> Pool<T, S> {
             free: count,
             last_serial: 0,
             retired: false,
+            recovery: None,
         })
     }
 
@@ -199,10 +210,17 @@ impl<T, S: Storage<T>> Pool<T, S> {
         self.free
     }
 
+    fn inactive(&self) -> bool {
+        self.retired
+            || self
+                .recovery
+                .is_some_and(|cursor| cursor.faulted || cursor.next != self.slots.as_ref().len())
+    }
+
     /// Scan the original cookie namespace during joined recovery. A
     /// prepared reservation indicates an incomplete producer join.
     pub(crate) fn recovery_slot(&self, index: usize) -> Result<Option<(Identity, &T)>, Error> {
-        if self.retired {
+        if self.inactive() {
             return Err(Error::Inactive);
         }
         let slot = self.slots.as_ref().get(index).ok_or(Error::WrongPool)?;
@@ -248,7 +266,7 @@ impl<T, S: Storage<T>> Pool<T, S> {
     /// # Errors
     /// Rejects exhausted slots or exhausted host allocation serials.
     pub fn reserve(&mut self, owner: T) -> Result<Reservation, ReserveError<T>> {
-        if self.retired {
+        if self.inactive() {
             return Err(ReserveError {
                 reason: Error::Inactive,
                 owner,
@@ -293,7 +311,7 @@ impl<T, S: Storage<T>> Pool<T, S> {
     }
 
     fn prepared_index(&self, reservation: &Reservation) -> Result<usize, Error> {
-        if self.retired {
+        if self.inactive() {
             return Err(Error::Inactive);
         }
         if reservation.identity.boot != self.boot {
@@ -391,7 +409,7 @@ impl<T, S: Storage<T>> Pool<T, S> {
         cookie: Cookie,
         eligible: impl FnOnce(&T) -> bool,
     ) -> Result<usize, Error> {
-        if self.retired {
+        if self.inactive() {
             return Err(Error::Inactive);
         }
         if boot != self.boot {
@@ -437,7 +455,7 @@ impl<T, S: Storage<T>> Pool<T, S> {
     }
 
     pub(crate) fn preflight(&self, count: u32) -> Result<(), Error> {
-        if self.retired {
+        if self.inactive() {
             return Err(Error::Inactive);
         }
         if u64::from(count) > self.free as u64 {
@@ -453,7 +471,7 @@ impl<T, S: Storage<T>> Pool<T, S> {
     /// published. This is private: a hardware-visible owner is never
     /// cancellable by the submission path.
     pub(crate) fn retract(&mut self, identity: Identity) -> Result<T, Error> {
-        if self.retired {
+        if self.inactive() {
             return Err(Error::Inactive);
         }
         if identity.boot != self.boot {
@@ -543,7 +561,7 @@ impl<T, S: Storage<T>> Pool<T, S> {
         &mut self,
         mut retire: impl FnMut(T),
     ) -> Result<(), Error> {
-        if self.retired {
+        if self.inactive() {
             return Err(Error::Inactive);
         }
         self.drain_slots(&mut |owner| {
@@ -552,35 +570,110 @@ impl<T, S: Storage<T>> Pool<T, S> {
         })
     }
 
+    /// Reconcile still-published TX owners after a real paired UMAC
+    /// producer exclusion. Keep this boot's cookie namespace, free-list
+    /// and allocation serial. Each call visits at most the specified
+    /// number of slots. A successful repeated serial is a no-op.
+    ///
+    /// Backend contract: both original producer domains and old
+    /// completion sources are excluded, and all private reservations
+    /// and detached terminal owners have joined. The stage permit only
+    /// binds this operation to the recovery; it is not physical proof.
+    ///
+    /// # Errors
+    /// Rejects a foreign/stale permit, an incomplete join, or an owner
+    /// rejected by the upper consumer. A failed transfer retains the
+    /// original slot and faults this recovery; only terminal drain may
+    /// subsequently retire its remaining owners.
+    pub fn reconcile_tx(
+        &mut self,
+        permit: &StagePermit,
+        slots_per_pass: usize,
+        mut retire: impl FnMut(T) -> Result<(), T>,
+    ) -> Result<bool, Error> {
+        if permit.setup().boot() != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        if permit.stage() != Stage::PostResetStart || slots_per_pass == 0 {
+            return Err(Error::StaleReservation);
+        }
+        if self.retired {
+            return Err(Error::Inactive);
+        }
+        let count = self.slots.as_ref().len();
+        let serial = permit.serial();
+        let peer = permit.peer().boot();
+        let mut cursor = TxRecovery {
+            serial,
+            peer,
+            next: 0,
+            faulted: false,
+        };
+        if let Some(old) = self.recovery {
+            if old.faulted {
+                return Err(Error::Inactive);
+            }
+            if old.peer != peer || serial < old.serial {
+                return Err(Error::StaleReservation);
+            }
+            if old.serial == serial {
+                cursor = old;
+            } else if old.next != count {
+                return Err(Error::Inactive);
+            }
+        }
+        self.recovery = Some(TxRecovery {
+            faulted: true,
+            ..cursor
+        });
+        let end = cursor.next.saturating_add(slots_per_pass).min(count);
+        for index in cursor.next..end {
+            if matches!(self.slots.as_ref()[index].state, State::Prepared { .. }) {
+                return Err(Error::OccupiedStorage);
+            }
+            self.drain_slot(index, &mut retire)?;
+        }
+        cursor.next = end;
+        self.recovery = Some(cursor);
+        Ok(end == count)
+    }
+
     fn drain_slots(&mut self, retire: &mut impl FnMut(T) -> Result<(), T>) -> Result<(), Error> {
         for index in 0..self.slots.as_ref().len() {
-            let state = replace(
-                &mut self.slots.as_mut()[index].state,
-                State::Free { next: None },
-            );
-            let (serial, owner, published) = match state {
-                State::Prepared { serial, owner } => (serial, owner, false),
-                State::Published { serial, owner } => {
-                    (serial, ManuallyDrop::into_inner(owner), true)
-                }
-                State::Free { .. } => {
-                    self.slots.as_mut()[index].state = state;
-                    continue;
-                }
-            };
-            match retire(owner) {
-                Ok(()) => self.append_free(index),
-                Err(owner) => {
-                    self.slots.as_mut()[index].state = if published {
-                        State::Published {
-                            serial,
-                            owner: ManuallyDrop::new(owner),
-                        }
-                    } else {
-                        State::Prepared { serial, owner }
-                    };
-                    return Err(Error::RetirementRejected);
-                }
+            self.drain_slot(index, retire)?;
+        }
+        Ok(())
+    }
+
+    fn drain_slot(
+        &mut self,
+        index: usize,
+        retire: &mut impl FnMut(T) -> Result<(), T>,
+    ) -> Result<(), Error> {
+        let state = replace(
+            &mut self.slots.as_mut()[index].state,
+            State::Free { next: None },
+        );
+        let (serial, owner, published) = match state {
+            State::Prepared { serial, owner } => (serial, owner, false),
+            State::Published { serial, owner } => (serial, ManuallyDrop::into_inner(owner), true),
+            State::Free { .. } => {
+                self.slots.as_mut()[index].state = state;
+                return Ok(());
+            }
+        };
+        match retire(owner) {
+            Ok(()) => self.append_free(index),
+            Err(owner) => {
+                self.slots.as_mut()[index].state = if published {
+                    State::Published {
+                        serial,
+                        owner: ManuallyDrop::new(owner),
+                    }
+                } else {
+                    State::Prepared { serial, owner }
+                };
+                return Err(Error::RetirementRejected);
             }
         }
         Ok(())

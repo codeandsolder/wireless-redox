@@ -637,3 +637,172 @@ fn rejected_terminal_handoff_preserves_exact_detached_receipt() -> Result<(), St
     assert_eq!(unexpected, 0);
     Ok(())
 }
+
+#[path = "support/umac_recovery.rs"]
+mod recovery_fixture;
+
+fn paired_boots() -> Result<[BootIdentity; 2], String> {
+    let a = boot(3)?;
+    Ok([
+        a,
+        BootIdentity {
+            device: nz64(2)?,
+            ..a
+        },
+    ])
+}
+
+#[test]
+fn same_boot_tx_recovery_preserves_namespace_and_new_allocations() -> Result<(), String> {
+    use std::rc::Rc;
+    use wireless_ath12k::htt::umac_recovery::Stage;
+    let [a, b] = paired_boots()?;
+    let layout = check(Layout::new(10, nz16(1)?, nz16(1)?))?;
+    let dropped = Cell::new(0);
+    let mut storage = Some((0..512).map(|_| Slot::vacant()).collect::<Vec<_>>());
+    let mut pool = check(Pool::new(a, layout, 0, &mut storage))?;
+    let original = check(pool.reserve((11, Tracked(&dropped))))?;
+    let original = check(pool.publish(original))?;
+    let mut retired = Vec::new();
+    let mut round = 0;
+    recovery_fixture::run_recoveries([a, b], &Rc::new(Cell::new(0)), 2, |permit| {
+        if permit.setup().boot() != a {
+            assert_eq!(
+                pool.reconcile_tx(permit, 1, Err),
+                Err(cookie_pool::Error::WrongBoot)
+            );
+            return Ok(true);
+        }
+        if permit.stage() != Stage::PostResetStart {
+            assert_eq!(
+                pool.reconcile_tx(permit, 1, Err),
+                Err(cookie_pool::Error::StaleReservation)
+            );
+            return Ok(true);
+        }
+        assert!(!check(pool.reconcile_tx(permit, 1, |owner| {
+            retired.push(owner.0);
+            Ok(())
+        }))?);
+        assert_eq!(
+            pool.reserve((99, Tracked(&dropped)))
+                .err()
+                .ok_or("pool active during scan")?
+                .reason,
+            cookie_pool::Error::Inactive
+        );
+        while !check(pool.reconcile_tx(permit, 32, |owner| {
+            retired.push(owner.0);
+            Ok(())
+        }))? {}
+        assert_eq!(pool.free(), 512);
+        round += 1;
+        let next = check(pool.reserve((11 + round, Tracked(&dropped))))?;
+        let next = check(pool.publish(next))?;
+        assert_eq!(next.boot, original.boot);
+        assert_eq!(next.serial.get(), original.serial.get() + u64::from(round));
+        assert!(check(pool.reconcile_tx(permit, 32, Err))?);
+        assert_eq!(pool.free(), 511);
+        Ok(true)
+    })?;
+    assert_eq!(retired, [11, 12]);
+    let recovery = check(quiescence::fenced(a))?;
+    check(
+        pool.drain_all(recovery.quiesced().ok_or("fence")?, |owner| {
+            retired.push(owner.0);
+            Ok(())
+        }),
+    )?;
+    assert_eq!(retired, [11, 12, 13]);
+    // Two rejected reservations plus the three published original owners.
+    assert_eq!(dropped.get(), 5);
+    Ok(())
+}
+
+#[test]
+fn rejected_tx_recovery_retains_original_suffix_and_disallows_replay() -> Result<(), String> {
+    use std::rc::Rc;
+    use wireless_ath12k::htt::umac_recovery::Stage;
+    let [a, b] = paired_boots()?;
+    let layout = check(Layout::new(10, nz16(1)?, nz16(1)?))?;
+    let dropped = Cell::new(0);
+    let mut storage = Some((0..512).map(|_| Slot::vacant()).collect::<Vec<_>>());
+    let mut pool = check(Pool::new(a, layout, 0, &mut storage))?;
+    for number in [11, 22, 33] {
+        let reservation = check(pool.reserve((number, Tracked(&dropped))))?;
+        check(pool.publish(reservation))?;
+    }
+    let mut accepted = Vec::new();
+    recovery_fixture::run_recoveries([a, b], &Rc::new(Cell::new(0)), 2, |permit| {
+        if permit.stage() == Stage::PostResetStart && permit.setup().boot() == a {
+            if accepted.is_empty() {
+                assert_eq!(
+                    pool.reconcile_tx(permit, 3, |owner| {
+                        if owner.0 == 22 {
+                            return Err(owner);
+                        }
+                        accepted.push(owner.0);
+                        Ok(())
+                    }),
+                    Err(cookie_pool::Error::RetirementRejected)
+                );
+            }
+            assert_eq!(accepted, [11]);
+            assert_eq!(pool.free(), 510);
+            assert_eq!(dropped.get(), 1);
+            assert_eq!(
+                pool.reconcile_tx(permit, 512, |_| Ok(())),
+                Err(cookie_pool::Error::Inactive)
+            );
+        }
+        Ok(true)
+    })?;
+    let recovery = check(quiescence::fenced(a))?;
+    check(
+        pool.drain_all(recovery.quiesced().ok_or("fence")?, |owner| {
+            accepted.push(owner.0);
+            Ok(())
+        }),
+    )?;
+    assert_eq!(accepted, [11, 22, 33]);
+    assert_eq!(dropped.get(), 3);
+    Ok(())
+}
+
+#[test]
+fn prepared_tx_reservation_prevents_recovery_join() -> Result<(), String> {
+    use std::rc::Rc;
+    use wireless_ath12k::htt::umac_recovery::Stage;
+    let [a, b] = paired_boots()?;
+    let layout = check(Layout::new(10, nz16(1)?, nz16(1)?))?;
+    let mut storage = Some((0..512).map(|_| Slot::vacant()).collect::<Vec<_>>());
+    let mut pool = check(Pool::new(a, layout, 0, &mut storage))?;
+    let reservation = check(pool.reserve(42))?;
+    recovery_fixture::run_recoveries([a, b], &Rc::new(Cell::new(0)), 1, |permit| {
+        if permit.stage() == Stage::PostResetStart && permit.setup().boot() == a {
+            assert_eq!(
+                pool.reconcile_tx(permit, 512, Err),
+                Err(cookie_pool::Error::OccupiedStorage)
+            );
+            assert_eq!(pool.free(), 511);
+        }
+        Ok(true)
+    })?;
+    assert_eq!(
+        pool.publish(reservation)
+            .err()
+            .ok_or("recovery admitted reservation")?
+            .reason,
+        cookie_pool::Error::Inactive
+    );
+    let recovery = check(quiescence::fenced(a))?;
+    let mut retired = Vec::new();
+    check(
+        pool.drain_all(recovery.quiesced().ok_or("fence")?, |owner| {
+            retired.push(owner);
+            Ok(())
+        }),
+    )?;
+    assert_eq!(retired, [42]);
+    Ok(())
+}

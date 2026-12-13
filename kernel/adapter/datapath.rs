@@ -458,8 +458,13 @@ pub(crate) trait Sink<T>: Send + Sync + 'static {
     fn tx_notification(&self, completion: wbm::Completion);
     fn tx_invalid(&self, completion: wbm::Completion, reason: cookie::Error);
     /// A rejected fenced handoff returns the owner to its original pool
-    /// slot. This does not reopen a retired cookie epoch.
-    fn tx_aborted(&self, owner: T, proof: &Quiesced) -> core::result::Result<(), T>;
+    /// slot. A paired recovery returns only the original packet charge;
+    /// it does not terminally retire the surrounding frontend.
+    fn tx_aborted(
+        &self,
+        owner: T,
+        scope: wireless_ath12k::tx_aggregate::Abort<'_>,
+    ) -> core::result::Result<(), T>;
     fn rx(&self, packet: rx_msdu::Packet<'_, RxPacket>, metadata: rx_compact::Metadata);
     fn rx_rejected(&self, failure: rx_poll::Failure<Error>);
     fn fragment(&self, input: rx_fragment::Input<RxPacket>) -> Option<ReturnRequest>;
@@ -1074,7 +1079,10 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         // Move its original worker out of the IRQ-save lock before invoking
         // upper retirement; never unmap DMA or enter Core with it held.
         with(&self.tx, |tx| {
-            tx.drain(proof, |owner| self.sink.tx_aborted(owner, proof))
+            tx.drain(proof, |owner| {
+                self.sink
+                    .tx_aborted(owner, wireless_ath12k::tx_aggregate::Abort::Terminal(proof))
+            })
         })?;
         with(&self.monitor, |monitor| monitor.drain(proof))?;
         self.monitor_router.drain()?;
@@ -1240,6 +1248,31 @@ impl ProducerPause {
             }
         }
         Ok(false)
+    }
+
+    /// Reconcile the original still-published TCL owners. The fallible
+    /// handoff is identical to terminal drain, but preserves this boot's
+    /// cookie namespace and original upper terminal inbox.
+    ///
+    /// # Safety
+    /// Both original producer domains have been physically excluded,
+    /// both UMAC ring sets disabled and settled, and detached terminal
+    /// owners already transferred. No stale wire completion may arrive.
+    #[inline(never)]
+    pub(crate) unsafe fn retire_published_tx<T: Send + 'static, S: Sink<T>>(
+        &self,
+        radios: [&Radio<T, S>; 2],
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result<bool> {
+        let radio = self.recovering_radio(radios, permit)?;
+        with(&radio.tx, |tx| {
+            tx.reconcile_recovery(permit, |owner| {
+                radio.sink.tx_aborted(
+                    owner,
+                    wireless_ath12k::tx_aggregate::Abort::Recovery(permit),
+                )
+            })
+        })
     }
 
     /// Reconcile local copied records, continuation pages and retained

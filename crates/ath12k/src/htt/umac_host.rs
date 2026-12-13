@@ -100,11 +100,31 @@ pub trait Operations {
     /// Retained local completion ownership was inconsistent.
     fn retire_detached(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error>;
 
-    /// After both disables and the common settling interval, reconcile
-    /// the original packet/link owners without reconstructing the rings.
+    /// Verify the actual external and firmware producer exclusion for
+    /// this member after both disables and the common settling interval.
+    /// No still-published packet may be retired until BOTH pass.
     ///
     /// # Errors
-    /// Original producer exclusion or ownership reconciliation failed.
+    /// Original producer exclusion could not be established.
+    fn exclude(
+        &mut self,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+    ) -> Result<Progress<()>, Self::Error>;
+
+    /// Transfer the remaining original TX owners after both physical
+    /// exclusions, retaining rejected handoffs and the live cookie epoch.
+    ///
+    /// # Errors
+    /// Original packet ownership or upper handoff failed.
+    fn retire_published(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error>;
+
+    /// Join the upper terminal, packet and link owners after both native
+    /// TX inventories have transferred. Neither ring is reconstructed
+    /// until both upper reconciliations complete.
+    ///
+    /// # Errors
+    /// Original packet or link reconciliation failed.
     fn reconcile(
         &mut self,
         permit: &StagePermit,
@@ -211,6 +231,8 @@ struct Pre {
 struct Reset {
     disabled: [Option<u64>; 2],
     detached: [bool; 2],
+    excluded: [bool; 2],
+    published: [bool; 2],
     reconciled: [bool; 2],
     local: [bool; 2],
     restored: [bool; 2],
@@ -416,6 +438,21 @@ impl Sequence {
             reset.detached[index] = out.record(progress, now).is_some();
         }
         if reset.detached != [true; 2] {
+            return Ok(Phase::Reset(reset));
+        }
+        if !reset.excluded[index] {
+            let (progress, now) = self.operation(permit, ops, |ops| ops.exclude(permit, ready))?;
+            reset.excluded[index] = out.record(progress, now).is_some();
+        }
+        if reset.excluded != [true; 2] {
+            return Ok(Phase::Reset(reset));
+        }
+        if !reset.published[index] {
+            let (progress, now) =
+                self.operation(permit, ops, |ops| ops.retire_published(permit))?;
+            reset.published[index] = out.record(progress, now).is_some();
+        }
+        if reset.published != [true; 2] {
             return Ok(Phase::Reset(reset));
         }
         if !reset.reconciled[index] {

@@ -26,6 +26,8 @@ enum Step {
     Drain,
     Disable(usize),
     Detached(usize),
+    Exclude(usize, u64),
+    Published(usize),
     Reconcile(usize, u64),
     Local(usize),
     Restore(usize, u64),
@@ -107,6 +109,13 @@ impl Operations for Host {
     }
     fn retire_detached(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error> {
         self.progress(Step::Detached(self.index(permit)?), ())
+    }
+    fn exclude(&mut self, permit: &StagePermit, ready: u64) -> Result<Progress<()>, Self::Error> {
+        assert!(self.now >= ready);
+        self.progress(Step::Exclude(self.index(permit)?, ready), ())
+    }
+    fn retire_published(&mut self, permit: &StagePermit) -> Result<Progress<()>, Self::Error> {
+        self.progress(Step::Published(self.index(permit)?), ())
     }
     fn reconcile(&mut self, permit: &StagePermit, ready: u64) -> Result<Progress<()>, Self::Error> {
         assert!(self.now >= ready);
@@ -312,6 +321,26 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
         s,
         Step::Reconcile(..) | Step::Local(_) | Step::Restore(..) | Step::Reo(_)
     )));
+    f.host.blocked = Some((Step::Exclude(1, 40), None));
+    f.assert_pending(&mut pair)?;
+    f.assert_pending(&mut pair)?;
+    assert_eq!(f.host.count(Step::Exclude(0, 40)), 1);
+    assert!(
+        !f.host
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::Published(_) | Step::Reconcile(..)))
+    );
+    f.host.blocked = Some((Step::Published(1), None));
+    f.assert_pending(&mut pair)?;
+    f.assert_pending(&mut pair)?;
+    assert_eq!(f.host.count(Step::Published(0)), 1);
+    assert!(
+        !f.host
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::Reconcile(..) | Step::Local(_) | Step::Restore(..)))
+    );
     f.host.blocked = Some((Step::Reconcile(1, 40), None));
     f.assert_pending(&mut pair)?;
     assert!(

@@ -13,7 +13,7 @@ use kernel::{
     sync::{Arc, lock::Lock},
     workqueue::{DelayedWork, WorkItem},
 };
-use wireless_ath12k::{platform_lifecycle::Quiesced, tx_owner::Retirement};
+use wireless_ath12k::{tx_aggregate::Abort, tx_owner::Retirement};
 
 /// An unsuccessful shared join retains either the original unjoined node
 /// or the already-joined skb/status in its original frontend.
@@ -166,14 +166,14 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> Deferred<M, S> {
         Ok(())
     }
 
-    /// Same handoff for a physical owner recovered by the actual group
-    /// fence. The proof must cover the original boot, including segments.
-    pub(crate) fn fenced(
+    /// Same original handoff for a physical owner recovered after actual
+    /// producer exclusion. Recovery does not seal this frontend's inbox.
+    pub(crate) fn aborted(
         this: &Arc<Self>,
         owner: tx_skb::Owner<M>,
-        proof: &Quiesced,
+        scope: Abort<'_>,
     ) -> core::result::Result<(), tx_skb::Owner<M>> {
-        let retired = tx_skb::aborted(owner, proof)?;
+        let retired = tx_skb::aborted(owner, scope)?;
         Self::retired(this, retired);
         Ok(())
     }

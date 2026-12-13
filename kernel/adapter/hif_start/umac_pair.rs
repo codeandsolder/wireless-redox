@@ -418,14 +418,24 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         members: &Members<'_, P>,
     ) -> Result<HostProgress<()>>;
 
-    /// Verify the original hardware producer exclusion and reconcile all
-    /// packet, cookie and link owners for this member. All original
-    /// host-managed UMAC rings on both members are disabled and the common
-    /// settle time has elapsed. The implementation must separately establish
-    /// firmware exclusion from the original common RXDMA ring and both
-    /// coherent pointer slots; host MMIO disable does not cover LMAC.
-    /// Neither member's rings are reconstructed until both reconciliations
-    /// finish.
+    /// Establish actual firmware and external producer exclusion after
+    /// both original host-managed UMAC rings have stopped and settled.
+    /// In particular the original common RXDMA ring and both coherent
+    /// pointer slots are not covered by host MMIO disable. Both members
+    /// must pass before any still-published TX owner is transferred.
+    fn exclude(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+        group_ready_ns: u64,
+    ) -> Result<HostProgress<()>>;
+
+    /// Join original upper terminal accounting, packet and link
+    /// references after both native TX pools have transferred all old
+    /// owners. Do not seal the original frontend or destroy peer state.
+    /// No ring is reconstructed until both reconciliations finish.
+    /// Return pending with a real wake instead of blocking on the
+    /// original group gate while the terminal worker needs that gate.
     fn reconcile(
         &mut self,
         permit: &StagePermit,
@@ -588,6 +598,30 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
             }
         }
         Ok(HostProgress::WakeAt(now_ns()?))
+    }
+
+    fn exclude(&mut self, permit: &StagePermit, ready: u64) -> Result<HostProgress<()>> {
+        self.host.exclude(permit, self.members, ready)
+    }
+
+    #[inline(never)]
+    fn retire_published(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        let radios = pause.check(self.members, permit, Stage::PostResetStart)?;
+        if now_ns()? >= permit.deadline_ns() {
+            return Err(ETIMEDOUT);
+        }
+        // SAFETY: the sequence holds both exact physical exclusion
+        // receipts, both disables/settle and detached owner transfers.
+        if unsafe {
+            pause
+                .pause
+                .retire_published_tx([&radios[0], &radios[1]], permit)
+        }? {
+            Ok(HostProgress::Complete(()))
+        } else {
+            Ok(HostProgress::WakeAt(now_ns()?))
+        }
     }
 
     fn reconcile(&mut self, permit: &StagePermit, ready: u64) -> Result<HostProgress<()>> {

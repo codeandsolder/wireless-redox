@@ -19,7 +19,7 @@ use kernel::{
 use wireless_ath12k::{
     cookie_pool::{self, Identity},
     dp_hw::{self, Role},
-    platform_lifecycle::{GroupDrained, Quiesced},
+    platform_lifecycle::GroupDrained,
     srng,
     tcl::{self, Checksums, CommandBuffer, Mapping},
     transport::BootIdentity,
@@ -974,14 +974,14 @@ pub(crate) fn complete<M: Copy>(
     }
 }
 
-/// Quiesced cookie-pool drain is the only nonterminal retirement route.
+/// Original physically excluded cookie-pool drain, terminal or paired recovery.
 pub(crate) fn aborted<M: Copy>(
     owner: Owner<M>,
-    proof: &Quiesced,
+    scope: tx_aggregate::Abort<'_>,
 ) -> core::result::Result<Retired<M>, Owner<M>> {
     match owner {
         Owner::Packet(owner) => {
-            if !proof.contains(owner.boot) {
+            if !scope.contains(owner.boot) {
                 return Err(Owner::Packet(owner));
             }
             let mut original = owner.unmap();
@@ -994,7 +994,7 @@ pub(crate) fn aborted<M: Copy>(
             })
         }
         Owner::Segment(mut segment) => {
-            if !proof.contains(segment.aggregate().boot) {
+            if !scope.contains(segment.aggregate().boot) {
                 return Err(Owner::Segment(segment));
             }
             let aggregate = segment.extension().aggregate.clone();
@@ -1005,7 +1005,7 @@ pub(crate) fn aborted<M: Copy>(
                 let Some(state) = state.as_mut() else {
                     return Err(Owner::Segment(segment));
                 };
-                state.drain_quiesced(proof, segment, drop)
+                state.abort(scope, segment, drop)
             };
             match result {
                 Ok(completed) => Ok(Retired {

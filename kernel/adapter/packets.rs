@@ -686,6 +686,27 @@ impl<T> Tx<T> {
         Ok(retired)
     }
 
+    /// Bounded transfer from the original four native TCL cookie pools.
+    /// The caller owns the paired hardware exclusion and joined admission.
+    pub(super) fn reconcile_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mut retire: impl FnMut(T) -> core::result::Result<(), T>,
+    ) -> Result<bool> {
+        if permit.setup().boot() != self.boot() {
+            return Err(EINVAL);
+        }
+        for pool in &mut self.pools {
+            if !pool
+                .reconcile_tx(permit, 256, &mut retire)
+                .map_err(|_| EIO)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn drain(
         &mut self,
         proof: &Quiesced,

@@ -220,7 +220,7 @@ impl datapath::Sink<tx_skb::Owner<Infallible>> for Protocol {
     fn tx_aborted(
         &self,
         owner: tx_skb::Owner<Infallible>,
-        _: &Quiesced,
+        _: wireless_ath12k::tx_aggregate::Abort<'_>,
     ) -> core::result::Result<(), tx_skb::Owner<Infallible>> {
         Self::impossible(owner)
     }

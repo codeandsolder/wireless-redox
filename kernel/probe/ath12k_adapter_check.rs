@@ -728,7 +728,7 @@ mod startup_codegen {
         fn tx_aborted(
             &self,
             _: super::tx_skb::Owner<()>,
-            _: &wireless_ath12k::platform_lifecycle::Quiesced,
+            _: wireless_ath12k::tx_aggregate::Abort<'_>,
         ) -> core::result::Result<(), super::tx_skb::Owner<()>> {
             Ok(())
         }

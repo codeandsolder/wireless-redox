@@ -28,7 +28,7 @@ impl super::datapath::Sink<super::tx_skb::Owner<super::wave7_datapath::DataCharg
     fn tx_aborted(
         &self,
         _: super::tx_skb::Owner<super::wave7_datapath::DataCharge>,
-        _: &wireless_ath12k::platform_lifecycle::Quiesced,
+        _: wireless_ath12k::tx_aggregate::Abort<'_>,
     ) -> core::result::Result<(), super::tx_skb::Owner<super::wave7_datapath::DataCharge>> {
         Ok(())
     }
@@ -358,11 +358,11 @@ static WAVE_INBOX_TERMINAL: fn(
     wireless_ath12k::tx_owner::Retirement<PhysicalOwner>,
 > = TerminalInbox::terminal;
 #[used]
-static WAVE_INBOX_FENCED: fn(
+static WAVE_INBOX_ABORTED: fn(
     &kernel::sync::Arc<TerminalInbox>,
     PhysicalOwner,
-    &wireless_ath12k::platform_lifecycle::Quiesced,
-) -> core::result::Result<(), PhysicalOwner> = TerminalInbox::fenced;
+    wireless_ath12k::tx_aggregate::Abort<'_>,
+) -> core::result::Result<(), PhysicalOwner> = TerminalInbox::aborted;
 #[used]
 static WAVE_INBOX_JOIN: fn(&kernel::sync::Arc<TerminalInbox>) -> Result = TerminalInbox::seal_join;
 
