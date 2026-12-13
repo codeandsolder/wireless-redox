@@ -69,6 +69,12 @@ impl<P, L: Copy + Eq> Owners<P, L> {
         self.queues().is_ok_and(|queues| queues.contains(route))
     }
 
+    pub(super) fn retains(&self, route: mac::Route<L>) -> bool {
+        self.queues
+            .as_ref()
+            .is_some_and(|queues| queues.retains(route))
+    }
+
     /// The noncopyable terminal already proves the exact queue receipt.
     /// Keep the original statistics owner even after queue admission closes.
     pub(super) fn stats(&self, owner: OwnerId, route: mac::Route<L>) -> Option<&TxStats> {

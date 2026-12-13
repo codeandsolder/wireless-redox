@@ -13,22 +13,30 @@ use wireless_ath12k::{
 use wireless_cfg80211::{
     dispatch::{Socket, Target},
     inventory::{InterfaceId, LinkId, Physical, ProfileSource, Registry},
-    regulatory::PolicyProvider,
+    regulatory::{Grant, PolicyProvider},
 };
 use wireless_cfg80211::{inventory::WiphyId, runtime::control_port::Cookies};
 use wireless_mac80211::{
     runtime::tx::{self as mac, queues::LINK_QUEUES},
-    tx_scheduler::Policy,
+    tx_scheduler::{Ac, Policy},
 };
 
 use crate::{
-    ap_control::{Authority, Failure},
+    ap_control::{Authority, Failure, TemplateBytes},
+    crypto::Key,
     hif_start::Runtime,
     host_skb::HostSkb,
     htc,
     netdev::TxStats,
     regulatory_control::NativePolicy,
-    wave7_datapath::{core_sink::Projection, status},
+    wave7_datapath::{
+        self as tx, Authorities, DataCharge, Staged,
+        ap_owner::Pairwise,
+        core_sink::Projection,
+        producer::{Cursor, Step},
+        pump::Clock,
+        status,
+    },
     wave7_services::ActiveRf,
     wireless_core::{self, Arena},
 };
@@ -43,6 +51,89 @@ struct Accounting {
     bsses: Arena<Option<KBox<Bss>>>,
     peers: Arena<Option<KBox<Remote>>>,
     credit: Option<Arc<dyn Credit>>,
+}
+
+type TxLink<'a> = tx::Link<'a, Pairwise<Key>, Pairwise<Key>, KBox<Grant>, TemplateBytes>;
+type TxOutcome<T> = core::result::Result<T, tx::Failure>;
+
+/// Distinguish an ordinary unavailable AP binding from broken ownership.
+fn projection_failure(error: Failure) -> tx::Failure {
+    use wireless_ath12k::ap_control::Error;
+    match error {
+        Failure::Kernel(error) => error.into(),
+        Failure::Dispatch(error) => error.into(),
+        Failure::State(Error::Busy) => EBUSY.into(),
+        Failure::State(Error::Stale) => wireless_cfg80211::dispatch::Error::STALE.into(),
+        _ => tx::Failure::Ownership,
+    }
+}
+
+impl Accounting {
+    /// Resolve only the live attachment owning the exact selected queue.
+    /// The current AP and association may have closed while its original
+    /// terminal accounting remains retained; they cannot authorize TX.
+    #[inline(never)]
+    fn resolve(&self, route: mac::Route<mac::Source>) -> TxOutcome<TxLink<'_>> {
+        match route.source() {
+            mac::Source::Ap(_) => {
+                let route = route.ap()?;
+                let (peer, owner) = self
+                    .peers
+                    .iter()
+                    .flatten()
+                    .filter_map(|peer| Some((peer, peer.data.as_deref()?)))
+                    .find(|(_, owner)| owner.retains(route))
+                    .ok_or(tx::Failure::Ownership)?;
+                if !owner.contains(route) {
+                    // A close between selection and mapping is not a lost
+                    // owner. Cancel its original private reservation.
+                    return Err(wireless_cfg80211::dispatch::Error::STALE.into());
+                }
+                let bss = self
+                    .bsses
+                    .iter()
+                    .flatten()
+                    .find(|bss| bss.target() == peer.control.target())
+                    .ok_or(tx::Failure::Ownership)?;
+                let ap = bss.ap().map_err(projection_failure)?;
+                let ap_data = ap.data().map_err(projection_failure)?;
+                let peer = peer.control.data(ap).map_err(projection_failure)?;
+                Ok(tx::Link::Ap(owner.link(
+                    ap_data.shared,
+                    peer.station,
+                    peer.port,
+                    ap_data.binding,
+                    ap_data.vdev,
+                    peer.physical,
+                    // Raw clear-control requires independent sequence authority.
+                    None,
+                )?))
+            }
+            mac::Source::Group(_) => {
+                let route = route.group()?;
+                let (bss, owner) = self
+                    .bsses
+                    .iter()
+                    .flatten()
+                    .filter_map(|bss| Some((bss, bss.group.as_ref()?)))
+                    .find(|(_, owner)| owner.contains(route))
+                    .ok_or(tx::Failure::Ownership)?;
+                let ap = bss.ap().map_err(projection_failure)?;
+                let ap_data = ap.data().map_err(projection_failure)?;
+                let physical = bss.local().ok_or(tx::Failure::Ownership)?;
+                let (keys, selected) = ap.group_data().ok_or(EBUSY)?;
+                Ok(tx::Link::Group(owner.link(
+                    ap_data.link,
+                    ap_data.binding,
+                    ap_data.vdev,
+                    physical,
+                    keys,
+                    selected,
+                )?))
+            }
+            mac::Source::Station(_) => Err(tx::Failure::Ownership),
+        }
+    }
 }
 
 impl status::Accounting for Accounting {
@@ -353,6 +444,79 @@ impl Data {
                 credit: None,
             },
         } ? Error))
+    }
+
+    /// Select from the one radio scheduler under Core. This radio uses
+    /// unmetered policy; no measured or invented airtime is supplied.
+    #[inline(never)]
+    pub(super) fn pick<P: htc::Protocol, I: ProfileSource>(
+        &mut self,
+        registry: &Registry<'_, I>,
+        controller: &htc::Controller<P>,
+        cursor: &mut Cursor,
+        staged: &mut Staged<P>,
+        ac: Ac,
+        clock: Clock,
+    ) -> TxOutcome<Step>
+    where
+        P::Metadata: From<DataCharge>,
+    {
+        if self.closed || controller.boot() != self.boot {
+            return Err(wireless_cfg80211::dispatch::Error::STALE.into());
+        }
+        let Some(active) = self.rf.as_mut() else {
+            return Ok(Step::Idle);
+        };
+        let (_, mut rf) = active.owner()?;
+        cursor.pick(
+            staged,
+            controller,
+            &mut Authorities {
+                registry,
+                rf: &mut rf,
+                radio: &mut self.radio,
+                clock: (clock.ms, clock.us),
+            },
+            ac,
+            |_| 0,
+            |route| self.accounting.resolve(route),
+        )
+    }
+
+    /// Reborrow the exact live association, selected key and RF grant
+    /// after mapping. The caller cancels the private reservation on error.
+    #[inline(never)]
+    pub(super) fn publish<P: htc::Protocol, I: ProfileSource>(
+        &mut self,
+        registry: &Registry<'_, I>,
+        controller: &htc::Controller<P>,
+        cursor: &mut Cursor,
+        staged: &mut Staged<P>,
+        ac: Ac,
+        rings: &[u8],
+        clock: Clock,
+    ) -> TxOutcome<Step>
+    where
+        P::Metadata: From<DataCharge>,
+    {
+        if self.closed || controller.boot() != self.boot {
+            return Err(wireless_cfg80211::dispatch::Error::STALE.into());
+        }
+        let active = self.rf.as_mut().ok_or(ENODEV)?;
+        let (_, mut rf) = active.owner()?;
+        cursor.publish(
+            staged,
+            controller,
+            &mut Authorities {
+                registry,
+                rf: &mut rf,
+                radio: &mut self.radio,
+                clock: (clock.ms, clock.us),
+            },
+            ac,
+            rings,
+            |route| self.accounting.resolve(route),
+        )
     }
 
     pub(super) fn project(&mut self) -> Projection<'_> {

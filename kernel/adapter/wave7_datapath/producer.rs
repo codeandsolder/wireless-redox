@@ -508,21 +508,29 @@ impl Cursor {
             Ok(route) => route,
             Err(error) => {
                 self.release(authorities.radio, now)?;
-                return Ok(Step::Deferred(error.into()));
+                return Err(error.into());
             }
         };
         let link = match resolve(route) {
             Ok(link) => link,
             Err(error) => {
                 self.release(authorities.radio, now)?;
-                return Ok(Step::Deferred(error));
+                return if error.requires_recovery() {
+                    Err(error)
+                } else {
+                    Ok(Step::Deferred(error))
+                };
             }
         };
         self.pending = match link.reserve(authorities, queue, estimate) {
             Ok(pending) => Some(pending),
             Err(error) => {
                 self.release(authorities.radio, now)?;
-                return Ok(Step::Deferred(error));
+                return if error.requires_recovery() {
+                    Err(error)
+                } else {
+                    Ok(Step::Deferred(error))
+                };
             }
         };
         let result = staged.plan(

@@ -114,6 +114,10 @@ impl<M> Owner<M> {
         self.owners.contains(route)
     }
 
+    pub(crate) fn retains(&self, route: mac::Route<mac::ApSource>) -> bool {
+        self.owners.retains(route)
+    }
+
     /// Project the original owners into the common physical producer.
     pub(crate) fn link<'a, C: Borrow<Grant>, T>(
         &'a self,

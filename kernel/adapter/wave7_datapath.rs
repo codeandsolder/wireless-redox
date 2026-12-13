@@ -138,6 +138,11 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
+    fn requires_recovery(&self) -> bool {
+        matches!(self, Self::Ownership | Self::RecoveryRequired)
+            || matches!(self, Self::Kernel(error) if *error == EIO)
+    }
+
     fn dispatch(self) -> dispatch::Error {
         match self {
             Self::Kernel(error) => dispatch::Error::platform(error.to_errno()),

@@ -233,7 +233,15 @@ impl<S: DerefMut<Target = [Option<Route<L>>]>, L: Copy + Eq> LinkQueues<S, L> {
     /// Match an already selected exact queue and original link.
     #[must_use = "resolve only original live queue receipts"]
     pub fn contains(&self, route: Route<L>) -> bool {
-        self.ready() && self.routes.contains(&Some(route))
+        self.ready() && self.retains(route)
+    }
+
+    /// Identify an exact original queue even after admission closes.
+    /// This does not authorize selection or submission; a private mapped
+    /// packet may still need its original queue for cancellation.
+    #[must_use = "retain the original route through cancellation"]
+    pub fn retains(&self, route: Route<L>) -> bool {
+        self.routes.contains(&Some(route))
     }
 
     /// Close every original queue, including partial setup.

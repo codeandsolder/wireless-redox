@@ -412,6 +412,8 @@ fn ap_link_queue_index_preserves_classification_and_drains_exact_owners() -> Tes
     check(radio.enqueue_ap(&l, data, owner, header, 0))?;
     check(queues.close(&mut radio))?;
     assert!(!queues.contains(data));
+    assert!(queues.retains(data));
+    assert!(queues.retains(control));
     assert!(queues.retire_ap(&mut radio, &peer).is_err());
     let drained = check(queues.drain_ap(&mut radio, &peer))?.ok_or("drained skb")?;
     let (returned, terminal) = drained.retire();
@@ -420,6 +422,8 @@ fn ap_link_queue_index_preserves_classification_and_drains_exact_owners() -> Tes
     assert!(terminal.status().is_none());
     assert!(check(queues.drain_ap(&mut radio, &peer))?.is_none());
     check(queues.retire_ap(&mut radio, &peer))?;
+    assert!(!queues.retains(data));
+    assert!(!queues.retains(control));
     check(radio.close_ap(&mut peer))?;
     let _keys = check(radio.retire_ap(&mut Some(peer)))?;
     Ok(())

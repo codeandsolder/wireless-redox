@@ -702,4 +702,34 @@ mod ap_composition {
 
     #[used]
     static ATTACH_PEER: fn(&mut data::Data, Single) -> Outcome<()> = data::Data::attach_peer;
+
+    use crate::wave7_datapath::{
+        Failure as TxFailure, Staged,
+        producer::{Cursor, Step},
+        pump::Clock,
+    };
+    use wireless_mac80211::tx_scheduler::Ac;
+
+    #[used]
+    static PICK: fn(
+        &mut data::Data,
+        &Registry<'_, Published>,
+        &htc::Controller<Protocol>,
+        &mut Cursor,
+        &mut Staged<Protocol>,
+        Ac,
+        Clock,
+    ) -> core::result::Result<Step, TxFailure> = data::Data::pick::<Protocol, Published>;
+
+    #[used]
+    static PUBLISH: fn(
+        &mut data::Data,
+        &Registry<'_, Published>,
+        &htc::Controller<Protocol>,
+        &mut Cursor,
+        &mut Staged<Protocol>,
+        Ac,
+        &[u8],
+        Clock,
+    ) -> core::result::Result<Step, TxFailure> = data::Data::publish::<Protocol, Published>;
 }
