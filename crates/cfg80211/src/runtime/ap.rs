@@ -68,6 +68,12 @@ impl Binding {
         })
     }
 
+    /// Original interface activation, independent of registration reuse.
+    #[must_use = "match the original active interface"]
+    pub const fn activation(self) -> Activation {
+        self.activation
+    }
+
     /// Original inventory link, retained through stop and producer drainage.
     #[must_use = "retain the original inventory owner"]
     pub const fn inventory(self) -> LinkId {

@@ -162,7 +162,9 @@ fn independent_link_clocks_shared_tim_and_stale_aid() -> Result<(), String> {
     assert_eq!(LinkId::new(15), Err(Error::Link));
     start(check(ap.link_mut(a))?, config(1, 10, 3)?)?;
     start(check(ap.link_mut(b))?, config(6, 20, 2)?)?;
+    assert!(!ap.has_associations());
     let peer = check(ap.associate(check(Aid::new(17))?))?;
+    assert!(ap.has_associations());
     assert!(check(ap.indicate(peer, true))?);
     let mut out = [0; 256];
     assert_eq!(
@@ -184,6 +186,7 @@ fn independent_link_clocks_shared_tim_and_stale_aid() -> Result<(), String> {
     assert_eq!(transmit(ca, true)?.count(), 2);
     assert_eq!(transmit(clock(check(ap.link_mut(b))?)?, false)?.count(), 1);
     check(ap.disassociate(peer))?;
+    assert!(!ap.has_associations());
     let replacement = check(ap.associate(peer.aid()))?;
     assert_ne!(peer, replacement);
     assert_eq!(ap.indicate(peer, true), Err(Error::Stale));

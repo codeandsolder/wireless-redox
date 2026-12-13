@@ -7,6 +7,8 @@
 pub(crate) mod ba;
 #[path = "data_peer/recovery.rs"]
 mod recovery;
+#[path = "data_peer/disassociation.rs"]
+mod disassociation;
 
 use kernel::prelude::*;
 use wireless_ath12k::{
@@ -37,6 +39,7 @@ pub(crate) enum Progress {
     Response { deadline_ms: u64 },
     Mapped,
     Associated,
+    Disassociated,
     Live,
     Drain,
     Retire,
@@ -59,6 +62,10 @@ pub(crate) struct ApSelf {
 }
 
 impl ApSelf {
+    pub(crate) const fn identity(self) -> Single {
+        self.single
+    }
+
     pub(crate) fn matches(self, binding: Binding) -> bool {
         self.binding == binding
     }
@@ -99,6 +106,7 @@ pub(crate) struct Owner {
     key: Option<KBox<super::data_key::Owner>>,
     ba: Option<ba::Pending>,
     closing: bool,
+    disassociating: bool,
     drained: bool,
     retired: bool,
 }
@@ -167,6 +175,7 @@ impl Owner {
             key: None,
             ba: None,
             closing: false,
+            disassociating: false,
             drained: false,
             retired: false,
         }))
@@ -235,6 +244,7 @@ impl Owner {
     /// the original key-removal commands and dependent queues drain.
     pub(crate) fn close(&mut self) {
         self.closing = true;
+        self.disassociating = false;
     }
 
     fn cancel_unmapped<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Result {
@@ -350,6 +360,9 @@ impl Owner {
         if self.closing {
             return self.advance_close(runtime, state);
         }
+        if self.disassociating {
+            return self.advance_disassociation(runtime, state);
+        }
         match state.phase {
             Phase::Reserved => self.prepare(
                 runtime,
@@ -404,16 +417,8 @@ impl Owner {
             }
             Phase::Mapped | Phase::Live if !self.drained => Ok(Progress::Drain),
             Phase::Mapped | Phase::Live => {
-                if let Some(queues) = self.queues.as_deref_mut() {
-                    let now = now_ms();
-                    if runtime.detach_reo(queues, now)? || runtime.advance_reo(queues, now)? {
-                        return Ok(Progress::Again);
-                    }
-                    if !queues.drained() {
-                        return Ok(retry());
-                    }
-                    drop(queues.reclaim().ok_or(EIO)?);
-                    self.queues = None;
+                if let Some(progress) = self.retire_queues(runtime)? {
+                    return Ok(progress);
                 }
                 runtime
                     .controller
@@ -441,7 +446,7 @@ impl Owner {
         registry: &Registry<'_, I>,
         expected: Resolved,
     ) -> Result {
-        if self.closing {
+        if self.closing || self.disassociating {
             return Err(EBUSY);
         }
         self.binding.configured(runtime, registry)?;
@@ -470,7 +475,7 @@ impl Owner {
     /// Upper admission is closed and all dependent producers have joined.
     /// No new dependent owners may appear after this proof.
     pub(crate) unsafe fn drained<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Result {
-        if !self.closing
+        if !(self.closing || self.disassociating)
             || self.key.is_some()
             || self.ba.is_some()
             || !matches!(self.snapshot(runtime)?.phase, Phase::Mapped | Phase::Live)
@@ -485,6 +490,9 @@ impl Owner {
         runtime
             .controller
             .check_peer_twt_drained(self.single.link(), self.binding.target())?;
+        if self.disassociating && !self.drained {
+            self.with_peer(runtime, |peers| peers.disassociate_drained(self.single))?;
+        }
         if let Some(queues) = self.queues.as_deref_mut() {
             queues.close();
         }
@@ -514,7 +522,7 @@ impl Owner {
             || self.unmapped.is_some()
             || self.awaiting.is_some()
             || self.snapshot(runtime)?.phase != peer::Phase::Live
-            || (self.closing
+            || ((self.closing || self.disassociating)
                 && keys.programming(operation).map_err(|_| EINVAL)?.0 != Phase::Removing)
             || (self.purpose == Purpose::ApSelf
                 && matches!(operation.identity().scope, Scope::Pairwise { .. }))
@@ -579,7 +587,7 @@ impl Owner {
 
     /// Original installed queue for the shared receive owner.
     pub(crate) fn queue(&self, tid: reo::Tid) -> Option<&reo::Queue<()>> {
-        if self.closing || self.key.is_some() {
+        if self.closing || self.disassociating || self.key.is_some() {
             return None;
         }
         self.queues

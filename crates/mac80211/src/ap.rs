@@ -15,6 +15,7 @@
 
 pub mod buffer;
 pub mod lifecycle;
+pub mod port;
 pub mod power_save;
 use core::num::{NonZeroU8, NonZeroU16};
 use wireless_ieee80211::element::{ElementId, Elements};
