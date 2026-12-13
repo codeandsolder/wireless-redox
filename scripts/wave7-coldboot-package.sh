@@ -100,7 +100,7 @@ cp "$work/installed-archives.sha256" "$evidence/"
 bash "$evidence/host-verifier/regdb.sh" "$tree" "$kernel" "$regdb_apk" "$root" "$work" > "$evidence/regdb.log"
 # Reject any host verifier which mutates the actual linked root, including
 # empty APK cache directories; do not normalize the measured image.
-uv run --offline --no-project python -B "$here/wave7-root-inventory.py" \
+"$here/wave7-package-tool.sh" "$work" wave7-root-inventory \
     --verify-report "$root" "$evidence/root-replay.json"
 [[ "${version%-r*}" == "$release.${dfs_version%-r*}" ]] || fail 'driver and DFS source versions differ'
 test "$(inventory_field "$package" Source "$inventory")" = "${archive##*/}"
@@ -167,7 +167,7 @@ printf '%s\n' "$source_receipt" > "$evidence/wireless-integration-head"
 printf '%s\n' "$release" > "$evidence/kernel-release"
 check_clean_tree "$tree"
 test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
-uv run --offline --no-project python -B "$here/wave7-root-inventory.py" \
+"$here/wave7-package-tool.sh" "$work" wave7-root-inventory \
     --verify-report "$root" "$evidence/root-replay.json"
 check_prepared_source "$tree" "$work/pinned/wireless-redox-$revision" \
     "$base/wireless-redox-$revision" "$module"

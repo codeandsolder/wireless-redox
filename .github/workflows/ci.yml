@@ -19,10 +19,12 @@ jobs:
       rust-components: "clippy rustfmt"
       reference-input-cache-glob: scripts/reference/*nl80211*
       strict-suites: |
-        [{"name":"all-features","cargo":["--locked","--workspace","--all-targets","--all-features"],"allow-test-panics":true}]
+        [{"name":"all-features","cargo":["--locked","--workspace","--all-targets","--all-features"],"allow-test-panics":true},{"name":"wave7-package-tools","directory":"scripts/wave7-package-tools","cargo":["--locked","--workspace","--all-targets","--all-features"],"allow-test-panics":true}]
       command: |
         cargo test --locked --workspace --all-targets --all-features
         RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --no-deps
+        cargo test --locked --manifest-path scripts/wave7-package-tools/Cargo.toml --all-targets --all-features
+        RUSTDOCFLAGS='-D warnings' cargo doc --locked --manifest-path scripts/wave7-package-tools/Cargo.toml --no-deps
       changed-commands: |
         [
           {

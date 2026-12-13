@@ -10,7 +10,7 @@ image=$(realpath -e "$3")
 test_scratch=$(realpath -e "$4")
 # shellcheck source=scripts/wave7-production-package.sh
 source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
-checker="$(dirname "$(realpath "$0")")/../wave7-root-inventory.py"
+checker="$(dirname "$(realpath "$0")")/../wave7-package-tool.sh"
 test_dir=$(mktemp -d "$test_scratch/root-replay-test.XXXXXXXX")
 trap 'rm -rf -- "$test_dir"' EXIT
 check_image_root_replay "$fixture_tree" "$image" "$test_dir" "$test_dir/positive.json"
@@ -18,7 +18,7 @@ check_image_root_replay "$fixture_tree" "$image" "$test_dir" "$test_dir/positive
 cp -a --reflink=auto "$image" "$test_dir/image"
 candidate="$test_dir/image"
 compare() {
-    uv run --offline --no-project python -B "$checker" "$image" "$candidate" "$test_dir/$1.json"
+    "$checker" "$test_dir" wave7-root-inventory "$image" "$candidate" "$test_dir/$1.json"
 }
 reject() {
     local label=$1 path=$2
@@ -39,7 +39,7 @@ mkdir "$test_dir/evidence"
 persist_package_root_receipt "$candidate" "$test_dir" "$test_dir/evidence" "$test_dir/positive.json"
 sha256sum -c --quiet "$test_dir/evidence/installed-package-files.sha256"
 verify_report() {
-    uv run --offline --no-project python -B "$checker" --verify-report "$candidate" "$test_dir/positive.json"
+    "$checker" "$test_dir" wave7-root-inventory --verify-report "$candidate" "$test_dir/positive.json"
 }
 verify_report
 # A post-install generated account file, not just signed APK payloads.

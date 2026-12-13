@@ -612,7 +612,7 @@ MAKE
             --repositories-file /dev/null query --installed --fields name --format json '*' > /dev/null ||
             return 1
     fi
-    uv run --offline --no-project python -B "$scripts/wave7-root-inventory.py" \
+    "$scripts/wave7-package-tool.sh" "$scratch" wave7-root-inventory \
         "$replay/root" "$root" "$report" || return 1
 )
 
@@ -912,10 +912,10 @@ MAKE
         cmp -s "$work/expected.list" "$work/actual.list" ||
             fail "signed $package payload list differs from original recipe"
         install -D -m 0644 "$extract/$list" "$replay/$list"
-        uv run --offline --no-project python -B "$scripts/wave7-root-inventory.py" \
+        "$scripts/wave7-package-tool.sh" "$work" wave7-root-inventory \
             "$replay" "$extract" "$work/$package-archive.json" ||
             fail "signed $package payload differs from original recipe"
-        uv run --offline --no-project python -B "$scripts/wave7-root-inventory.py" \
+        "$scripts/wave7-package-tool.sh" "$work" wave7-root-inventory \
             --verify-payload "$replay" "$root" "$work/$package-image.json" ||
             fail "installed $package payload differs from original recipe"
     done
@@ -1127,7 +1127,7 @@ check_kbuild_packaging() (
 persist_package_root_receipt() (
     local root=$1 work=$2 evidence=$3 report=$4 scripts
     scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
-    uv run --offline --no-project python -B "$scripts/wave7-root-inventory.py" \
+    "$scripts/wave7-package-tool.sh" "$work" wave7-root-inventory \
         --verify-report "$root" "$report" || return 1
     sha256sum -c "$work/installed-archives.sha256" || return 1
     cat "$work/installed-package-files.sha256" > "$evidence/installed-package-files.sha256" || return 1
@@ -1385,7 +1385,7 @@ main() (
     stat -c '%s bytes %n' "$package" "$binary"
     printf "APK compression: ADBd (DEFLATE default level)\n"
     sha256sum "$binary" "$installed" "$root/etc/wave7/native-radio-policy"
-    uv run --offline --no-project python -B "$(dirname "$(realpath "$0")")/wave7-root-inventory.py" \
+    "$(dirname "$(realpath "$0")")/wave7-package-tool.sh" "$work" wave7-root-inventory \
         --verify-report "$root" "$work/root-replay.json"
     check_prepared_source "$tree" "$work/pinned/wireless-redox-$source_revision" \
         "$image_base/wireless-redox-$source_revision" "$module"

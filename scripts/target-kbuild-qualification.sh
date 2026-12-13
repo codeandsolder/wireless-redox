@@ -63,10 +63,12 @@ wave7_preflight() (
         (
             cd "$scripts"
             git diff --exit-code HEAD -- target-kbuild-qualification.sh wave7-production-package.sh \
-                wave7-root-inventory.py wave7-userspace-closure.py wave7-source-inventory.py \
+                wave7-package-tool.sh wave7-package-tools/Cargo.toml wave7-package-tools/Cargo.lock \
+                wave7-package-tools/src/bin/wave7-root-inventory/*.rs wave7-userspace-closure.py wave7-source-inventory.py \
                 ../kernel/probe/check-stack.sh
             sha256sum target-kbuild-qualification.sh wave7-production-package.sh \
-                wave7-root-inventory.py wave7-userspace-closure.py wave7-source-inventory.py \
+                wave7-package-tool.sh wave7-package-tools/Cargo.toml wave7-package-tools/Cargo.lock \
+                wave7-package-tools/src/bin/wave7-root-inventory/*.rs wave7-userspace-closure.py wave7-source-inventory.py \
                 ../kernel/probe/check-stack.sh
         ) > "$evidence/verifier.sha256"
     else
@@ -412,7 +414,7 @@ wave7_preflight() (
         # target userspace checks after package/root admission. Revalidate
         # the same extracted NAND root and original external inputs now.
         test "$(cat "$evidence/package/status")" = verified-production-package-root
-        uv run --offline --no-project python -B "$scripts/wave7-root-inventory.py" \
+        "$scripts/wave7-package-tool.sh" "$work" wave7-root-inventory \
             --verify-report "$image_root" "$evidence/package/root-replay.json"
         sha256sum -c "$evidence/package/inputs.sha256"
         sha256sum -c "$evidence/package/installed-package-files.sha256"
