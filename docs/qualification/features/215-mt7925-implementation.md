@@ -140,8 +140,10 @@ original request sequence and raw RX extent. `Probe::decode_response`
 validates the externally supplied request sequence, exact RX envelope
 and complete selector-specific text format (or exact control reply).
 It cannot authenticate the producer from the wire sequence. Station
-responses have no echoed selector index; format alone cannot distinguish
-which raw station selector generated them.
+responses have no echoed selector index; the exact e0040dcc mapping
+qualifies nonempty responses against the requested selector. Empty
+station replies remain valid. This is format qualification, not proof
+of peer identity or live metric ownership.
 
 The recovered read-only firmware contract is independently reproduced with:
 
@@ -149,7 +151,7 @@ The recovered read-only firmware contract is independently reproduced with:
 scripts/reference/mt7925-hminfo-contract.sh /home/jan/analysis/mt7925-ftm-20261207
 ```
 
-This verifies both original capture hashes, the 80-entry dispatch table
+This verifies all three original capture hashes, the 80-entry dispatch table
 and five hminfo selectors, and recovers the HMLO state/event tables and
 both radio object pointers. The firmware handler is e0040e02.
 The fixed chip-config transport is established on the original stock
@@ -307,6 +309,41 @@ aff52b4ceae20f9f05c5a7c551812288084770f99bc737214dc64d903b8068af.
 The evidence manifest digest is
 219106834859711f826a488bc23c89898b274a8801a41b1b6ae8cf63f8fb3263.
 
+## Station selector and metric provenance
+
+The exact ROM-backed PP16 decode of e0040dcc admits RF values 2407000
+(selector 0), 5000000 and 5002500 (1), 5950000 (2); other values map to
+3. These are firmware discriminants, not channel frequencies.
+Nonempty fixed-probe station responses must match the requested selector;
+empty responses remain valid. Original associated captures cover 0/2;
+both 5 GHz values are exercised through explicit synthetic substitutions.
+
+The station table is 20 records at 0x02233e98 + 0x100*index (e0029af4).
+The formatter chooses the first eligible station. Crucially, collection
+writes candidate/WLAN/raw RF and band config before its policy/group
+gate (e0042052..207c); it writes the generation stamp before invoking
+metric helpers (e0042088). A later unqualified candidate can overwrite
+metadata while the previous candidate's stamp and values remain.
+Even equal generation and matching last-candidate metadata therefore
+cannot prove attribution. The archive has zero eligible candidates.
+Single collection modes 0..2 select their band, dual modes 6/7/8 select
+1+2/0+1/0+2. The group gate excludes BSS+0x106 == ff.
+
+LongRangePhyRate is computed at formatting time by e0079598 from PHY
+rate tables, the band configuration and capped NSS, not a measured
+counter. The repeated 344 is not evidence of delivery. RSSI helpers
+can return -127 for invalid/unavailable observations and derive
+other-band values from offsets. Counter collection e00412e4 uses six
+BSS-indexed selectors and previous samples; a first sample with zero
+baseline need not yield meaningful deltas. Preserve raw metrics;
+require complete candidate inventory, association lifetime, actual
+acquisition and repeated traffic before qualifying measurement ownership.
+
+Detailed field provenance, exact export commands, decoded instructions
+and archive verification: Asus
+`/home/jan/analysis/mt7925-ftm-20261207/cnm-followup/hmlo-source-qualification-20261213-9a31`.
+SHA256SUMS digest `ea2833e7f41446be9c0184a475f1f29f8f4f8d6b36966f49c788218292f02fd0` (15 files).
+
 ## Deferred firmware request boundary
 
 The exact ROM queue paths reveal another ownership boundary. Timer callback
@@ -336,6 +373,22 @@ Module SHA256 31b838ca7405dbed8eaa9e21a411215fa8e5791bb76450c415ab4e085131ff87.
 Receipts: `/home/jan/build/wireless-redox/quality/cnm-join-20261213-c8e2`.
 The static qualification does not authorize an associated native bind or
 prove original firmware producer retirement.
+
+## Updated combined preview
+
+Source 4e6324423995865a9fbbed2499c3d6868ba21217 on #360 46b6ab20:
+85 focused regressions and strict focused all-feature Clippy passed.
+The original six verified trace files replayed unchanged, including
+1119141 trace rows, 2738 CNM pairs, 169 completed scans and eight CPU
+migrations (maximum entry/request delay 12832 us).
+Executable SHA256 76ea7b8d4d09b702ad25516500ed50edf2ae6993f01bb8529174dbfe30dcd858.
+The existing checked exchange invokes the shared response validator,
+rather than maintaining a second implementation. The expanded checked-exchange
+regression verifies correct-band success and wrong-band rejection, raw
+packet preservation, and recovery-required transition; test and strict
+Clippy passed. Exact production Kbuild/modpost verification is tracked separately.
+
+Receipts: `/home/jan/build/wireless-redox/quality/cnm-selector-20261213-9a31/integration`.
 
 Sources: [CNM event dispatch](https://app.notion.com/p/42af74be902081de8f71c5b07a70e414),
 [MCU timing correction](https://app.notion.com/p/42af74be9020815daaa7d94c453ab117),
