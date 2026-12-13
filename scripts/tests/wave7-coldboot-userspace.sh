@@ -247,5 +247,51 @@ optional_module.write_bytes(optional_bytes)
 _, errors = audit["runtime_plugins"](candidate, required)
 assert not errors, errors
 print("WAVE7_ACTUAL_RUNTIME_EXTENSION_CONTRACT_PASS")
+scripts, errors = audit["wireless_script_closure"](root, scratch)
+assert not errors, errors
+entry = "lib/netifd/wireless/mac80211.sh"
+record = next(s for s in scripts if s["file"] == entry)
+assert "usr/share/ucode/wifi/ap.uc" in record["sources"], record
+assert "usr/share/ucode/wifi/hostapd.uc" in record["sources"], record
+assert "usr/share/hostap/common.uc" in next(
+    s for s in scripts if s["file"] == "usr/share/hostap/hostapd.uc"
+)["sources"]
+# A complete native extension closure is not enough when an installed
+# ucode module is missing, mismatches its caller exports or imports a
+# source file outside the admitted image. Exercise the real compiler.
+library = candidate / "usr/share/ucode/wifi/ap.uc"
+original_script = library.read_bytes()
+
+
+def reject_script(reason):
+    _, failures = audit["wireless_script_closure"](candidate, scratch)
+    assert any(e.get("file") == entry and e.get("reason") == reason
+               for e in failures), failures
+
+
+library.unlink()
+reject_script("target wireless script compilation failed")
+library.write_bytes(original_script)
+# Rename the actual export, keeping a valid ucode module whose importer
+# expects the original name. Named exports must be resolved at compile time.
+common = candidate / "usr/share/ucode/wifi/common.uc"
+original_common = common.read_text()
+assert "export function log(" in original_common
+common.write_text(original_common.replace("export function log(", "export function missing_log("))
+reject_script("target wireless script compilation failed")
+common.write_text(original_common)
+foreign = scratch / "foreign.uc"
+foreign.write_text("export function outside() { return 1; }\n")
+# Absolute source import accepted by QEMU's fallback, but not by our
+# actual-descriptor containment check.
+entrypoint = candidate / entry
+original_entry = entrypoint.read_text()
+shebang, body = original_entry.split("\n", 1)
+entrypoint.write_text(shebang + f'\nimport {{ outside }} from "{foreign}";\n' + body)
+reject_script("wireless compiler opened unadmitted inputs")
+entrypoint.write_text(original_entry)
+_, errors = audit["wireless_script_closure"](candidate, scratch)
+assert not errors, errors
+print("WAVE7_ACTUAL_WIRELESS_SCRIPT_CLOSURE_PASS")
 PY
 echo WAVE7_DIAGNOSTIC_TARGET_USERSPACE_PASS

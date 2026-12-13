@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import tempfile
 
 
 INTERPRETER = "/lib/ld-musl-aarch64.so.1"
@@ -16,6 +17,16 @@ LOADER_PATH = Path(INTERPRETER.lstrip("/"))
 UCODE_DIRECTORY = Path("usr/lib/ucode")
 PPPD_DIRECTORY = Path("usr/lib/pppd")
 REQUIRED_UCODE_MODULES = {"nl80211", "rtnl", "ubus"}
+WIRELESS_SCRIPT_ENTRYPOINTS = {
+    Path("lib/netifd/wireless/mac80211.sh"),
+    Path("lib/wifi/mac80211.uc"),
+    Path("usr/share/hostap/hostapd.uc"),
+    Path("usr/share/hostap/wpa_supplicant.uc"),
+    Path("usr/share/hostap/wdev.uc"),
+    Path("usr/share/hostap/wifi-detect.uc"),
+}
+WIRELESS_SCRIPT_LIBRARIES = Path("usr/share/ucode/wifi")
+HOSTAP_SCRIPTS = Path("usr/share/hostap")
 
 
 def contained_file(root: Path, relative: Path) -> bool:
@@ -167,11 +178,116 @@ def runtime_plugins(root: Path, required: set[str]) -> tuple[list[dict], list[di
     return records, failures
 
 
-def audit(root: Path, required: set[str]) -> dict:
+def wireless_script_closure(
+    root: Path, scratch: Path
+) -> tuple[list[dict], list[dict]]:
+    """Compile the real wireless ucode graph without running any radio service.
+
+    QEMU's prefix can fall back to host files for missing target absolute
+    imports. Observe the actual resolved descriptors, not just the requested
+    filenames; after the target executable opens, all compiler inputs must
+    belong to the image and only the disposable bytecode output may escape.
+    """
+    ucode = Path("usr/bin/ucode")
+    if not contained_file(root, ucode):
+        return [], [{"file": str(ucode), "reason": "missing target compiler"}]
+    entries = set(WIRELESS_SCRIPT_ENTRYPOINTS)
+    # Include additional installed executable wireless scripts, rather than
+    # limiting admission to one hard-coded netifd driver or one BSS mode.
+    for directory in (Path("lib/netifd/wireless"), Path("lib/wifi")):
+        for path in sorted((root / directory).rglob("*")):
+            if path.is_file() and contained_file(root, path.relative_to(root)):
+                with path.open("rb") as stream:
+                    first = stream.readline(4096)
+                if first.startswith(b"#!") and re.search(rb"\bucode(?:\s|$)", first):
+                    entries.add(path.relative_to(root))
+    libraries = {
+        path.relative_to(root)
+        for directory in (WIRELESS_SCRIPT_LIBRARIES, HOSTAP_SCRIPTS)
+        for path in (root / directory).rglob("*.uc")
+    }
+    # The embedded hostapd/supplicant programs are scripts, while common.uc
+    # and the wifi.* imports are modules. Compile any unreferenced installed
+    # library too, using the target compiler's module mode.
+    libraries -= entries
+    modules = []
+    for path in sorted((root / UCODE_DIRECTORY).rglob("*.so")):
+        parts = path.relative_to(root / UCODE_DIRECTORY).with_suffix("").parts
+        if all(re.fullmatch(r"[a-zA-Z0-9_-]+", part) for part in parts):
+            modules.append(".".join(parts))
+    options = [
+        *target_command(root), str(root / ucode),
+        "-L", str(root / "usr/share/ucode"),
+        "-L", str(root / UCODE_DIRECTORY),
+    ]
+    records, failures = [], []
+    with tempfile.TemporaryDirectory(prefix="wireless-ucode.", dir=scratch) as name:
+        work = Path(name).resolve(strict=True)
+        for relative in sorted(entries | libraries):
+            record = {"file": str(relative), "kind": "module" if relative in libraries else "script",
+                      "sources": []}
+            records.append(record)
+            if not contained_file(root, relative):
+                failures.append({"file": str(relative), "reason": "missing or escaping wireless script"})
+                continue
+            flags = ["no-interp", *("dynlink=" + name for name in modules)]
+            if relative in libraries:
+                flags.append("module")
+            output = work / "bytecode"
+            trace = work / "opened"
+            output.unlink(missing_ok=True)
+            result = subprocess.run(
+                ["strace", "-qq", "-y", "-s", "4096", "-e", "trace=open,openat,openat2",
+                 "-o", str(trace), *options, "-c," + ",".join(flags),
+                 "-o", str(output), str(root / relative)],
+                cwd=work, capture_output=True, text=True, timeout=30,
+            )
+            if result.returncode or result.stderr or not output.is_file() or not output.stat().st_size:
+                failures.append({
+                    "file": str(relative), "reason": "target wireless script compilation failed",
+                    "status": result.returncode, "stderr": result.stderr, "stdout": result.stdout,
+                })
+                continue
+            target_seen = False
+            sources = set()
+            escaped = set()
+            entry_path = (root / relative).resolve(strict=True)
+            entry_seen = False
+            for line in trace.read_text().splitlines():
+                match = re.search(r" = [0-9]+<([^>]+)>$", line)
+                if not match:
+                    # An undecoded successful open cannot attest containment.
+                    if target_seen and re.search(r" = [0-9]+$", line):
+                        escaped.add(line)
+                    continue
+                actual = Path(match.group(1))
+                if actual == (root / ucode).resolve(strict=True):
+                    target_seen = True
+                if not target_seen:
+                    continue
+                if actual == output and "O_WRONLY" in line:
+                    continue
+                if not actual.is_relative_to(root):
+                    escaped.add(str(actual))
+                    continue
+                if actual == entry_path:
+                    entry_seen = True
+                if entry_seen:
+                    sources.add(str(actual.relative_to(root)))
+            record["sources"] = sorted(sources)
+            if escaped or not entry_seen:
+                failures.append({
+                    "file": str(relative), "reason": "wireless compiler opened unadmitted inputs",
+                    "outside": sorted(escaped), "entry_observed": entry_seen,
+                })
+    return records, failures
+
+
+def audit(root: Path, required: set[str], scratch: Path) -> dict:
     target_command(root)
     report = {
         "linux_elf_objects": 0, "firmware_elf_objects": 0,
-        "dynamic_executables": [], "runtime_plugins": [],
+        "dynamic_executables": [], "runtime_plugins": [], "wireless_scripts": [],
         "required_ucode_modules": sorted(required),
         "unexercised_shared_objects": [], "failures": [],
     }
@@ -220,6 +336,9 @@ def audit(root: Path, required: set[str]) -> dict:
     plugins, failures = runtime_plugins(root, required)
     report["runtime_plugins"] = plugins
     report["failures"].extend(failures)
+    scripts, failures = wireless_script_closure(root, scratch)
+    report["wireless_scripts"] = scripts
+    report["failures"].extend(failures)
     exercised = {
         (root / lib["path"]).resolve().relative_to(root)
         for record in report["dynamic_executables"] + plugins
@@ -238,13 +357,14 @@ def main() -> int:
     parser.add_argument("report", type=Path)
     args = parser.parse_args()
     required = required_ucode_modules(args.selected_packages.read_text().splitlines())
-    report = audit(args.root.resolve(strict=True), required)
+    report = audit(args.root.resolve(strict=True), required, args.report.parent.resolve(strict=True))
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(
         f"{report['linux_elf_objects']} Linux ELF objects, "
         f"{report['firmware_elf_objects']} firmware ELF objects, "
         f"{len(report['dynamic_executables'])} dynamic executables, "
         f"{len(report['runtime_plugins'])} runtime extensions, "
+        f"{len(report['wireless_scripts'])} wireless scripts/modules, "
         f"{len(report['unexercised_shared_objects'])} unexercised shared objects, "
         f"{len(report['failures'])} failures"
     )

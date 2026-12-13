@@ -85,6 +85,21 @@ checks; only unused `libss.so.2.0` has no exercised consumer. The actual
 ARM64 userspace regression rejects missing mandatory and selected optional
 extensions, missing plugin entry points and unresolved extension-only
 DT_NEEDED while ordinary ucode executable resolution remains valid.
+The same admission also compiles the installed wireless ucode graph with
+its actual ARM64 compiler and image-only library search paths. Require
+the netifd wireless driver, radio discovery, hostapd/supplicant embedded
+programs, and wdev/detection entrypoints. Compile each installed wifi
+and hostap library in module mode as well. Use the actual installed
+extension names as dynamic imports, with their separate initialization
+checks above. Host `strace` is required: inspect resolved file descriptors
+after the target compiler opens, reject any read outside the admitted
+root, and record the actual transitive source paths per script. QEMU
+prefix fallback cannot satisfy a missing target import with a host file.
+Compiled bytecode is disposable scratch only; no script or radio service
+is executed. Both the actual 27-APK standalone solve and the retained
+fourth root compile 15 wireless scripts/modules successfully. The new
+negative regressions use the real compiler to reject a missing library,
+a mismatched named export, and a successful but foreign absolute import.
 No hardware activity is needed for these checks.
 
 ## Retained kernel module development
