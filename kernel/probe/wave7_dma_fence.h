@@ -37,8 +37,4 @@ struct wireless_redox_wave7_gcc {
 
 int wireless_redox_wave7_gcc_snapshot(struct wireless_redox_wave7_gcc *out);
 
-#ifdef WIRELESS_REDOX_POWERED_IDLE_TRIAL
-int wireless_redox_wave7_off_counters(unsigned int phase, unsigned int member);
-#endif
-
 #endif

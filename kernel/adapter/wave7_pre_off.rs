@@ -29,17 +29,6 @@ use super::{
 
 const CHIPS: [Chip; 2] = [Chip::Ipq5332, Chip::Qcn6432];
 
-#[cfg(wireless_redox_powered_idle_trial)]
-fn off_counters(phase: u32, member: usize) -> Result {
-    unsafe extern "C" {
-        fn wireless_redox_wave7_off_counters(phase: u32, member: u32) -> core::ffi::c_int;
-    }
-    let member = u32::try_from(member).map_err(|_| EINVAL)?;
-    // SAFETY: no borrowed storage crosses the ABI; the diagnostic helper
-    // checks the board, firmware fingerprint and reserved-memory range.
-    kernel::error::to_result(unsafe { wireless_redox_wave7_off_counters(phase, member) })
-}
-
 // Keep each failure in one bounded printk record, preserving the original
 // firmware reply or local transport error rather than logging only EIO.
 #[inline(never)]
@@ -307,6 +296,76 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
         }
     }
 
+    #[cfg(wireless_redox_powered_idle_trial)]
+    #[inline(never)]
+    fn firmware_snapshot(&self, phase: &str, origin: Identity) -> Result {
+        use wireless_ath12k::qmi::diagnostic::FirmwareWord;
+        let read = |address| {
+            let command =
+                Command::FirmwareWord(FirmwareWord::new(Chip::Qcn6432, address).ok_or(EINVAL)?);
+            match self.diagnostic(1, origin, command) {
+                Ok(Reply::Read(ReadResult::Word(value))) => Ok(value),
+                result => Err(diagnostic_failure(1, command, result)),
+            }
+        };
+        pr_info!("Wave7 firmware counters begin: phase={}\n", phase);
+        if read(0xd035_d758)? != 0x5a02_6ef6 || read(0xd035_d75c)? != 0xa09d_c009 {
+            pr_warn!("Wave7 firmware counter fingerprint mismatch\n");
+            return Err(EINVAL);
+        }
+        for (name, address) in [
+            ("fast_isr", 0xd057_f5c4),
+            ("partner_recovery", 0xd059_0ae0),
+            ("entry_ts", 0xd059_0ae8),
+            ("progress_ts", 0xd059_0aec),
+            ("no_setup", 0xd04c_dc4c),
+            ("alternate", 0xd04c_dc50),
+            ("configured", 0xd04c_dc54),
+            ("dispatch_b5", 0xd04c_dc5c),
+            ("dispatch_b6", 0xd04c_dc64),
+            ("deinit", 0xd05b_222c),
+            ("shadow_ptr", 0xd057_f360),
+            ("recipe_ptr", 0xd057_f364),
+            ("recipe_enable", 0xd057_f460),
+            ("phy_mode", 0xd05b_1270),
+        ] {
+            let value = read(address)?;
+            pr_info!(
+                "Wave7 firmware counter: phase={} name={} va={:#x} value={:#x}\n",
+                phase,
+                name,
+                address,
+                value
+            );
+        }
+        // The firmware-private heap has the same addresses in two captures
+        // and on the live stock firmware; never dereference an unqualified pointer.
+        if read(0xd057_f364)? == 0x4ce9_2da0 && read(0xd057_f360)? == 0x4ce9_2c28 {
+            for (name, address) in [
+                ("phy_recipe_final", 0x4ce9_2da8),
+                ("phy_recipe_alternate", 0x4ce9_2db0),
+                ("pmac_desired", 0x4ce9_2d94),
+                ("phy_shadow_flags", 0x4ce9_2d48),
+            ] {
+                let value = read(address)?;
+                pr_info!(
+                    "Wave7 firmware counter: phase={} name={} va={:#x} value={:#x}\n",
+                    phase,
+                    name,
+                    address,
+                    value
+                );
+            }
+        } else {
+            pr_warn!(
+                "Wave7 firmware counter heap identity changed: phase={}\n",
+                phase
+            );
+        }
+        pr_info!("Wave7 firmware counters complete: phase={}\n", phase);
+        Ok(())
+    }
+
     fn write(&self, member: usize, origin: Identity, command: Command) -> Result {
         match self.diagnostic(member, origin, command) {
             Ok(Reply::Write(status)) if status.result == 0 && status.error == 0 => Ok(()),
@@ -466,14 +525,10 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
 
     fn off(&self, member: usize, origin: Identity) -> Result<Off> {
         self.powered()?;
-        #[cfg(wireless_redox_powered_idle_trial)]
-        off_counters(0, member)?;
         let StopOutcome::Off(off) = self.members.get(member).ok_or(EINVAL)?.stop_wlan()? else {
             return Err(EIO);
         };
         self.powered()?;
-        #[cfg(wireless_redox_powered_idle_trial)]
-        off_counters(1, member)?;
         if off.identity() != origin || off.chip() != CHIPS[member] {
             return Err(EINVAL);
         }
@@ -932,12 +987,17 @@ impl Owner {
             self.host_held(pair)?;
             if self.off[member].is_none() {
                 #[cfg(wireless_redox_powered_idle_trial)]
-                {
-                    off_counters(2, member)?;
-                    self.verify_early_member(pair, member, origin)?;
-                }
+                self.verify_early_member(pair, member, origin)?;
                 self.verify_peer_member(pair, member, origin)?;
+                #[cfg(wireless_redox_powered_idle_trial)]
+                if member == 0 {
+                    pair.firmware_snapshot("before-first-off", self.origins[1])?;
+                }
                 self.off[member] = Some(pair.off(member, origin)?);
+                #[cfg(wireless_redox_powered_idle_trial)]
+                if member == 0 {
+                    pair.firmware_snapshot("after-first-off", self.origins[1])?;
+                }
             }
             self.host_held(pair)?;
         }

@@ -3,7 +3,7 @@ use wireless_ath12k::ce_hw::Chip;
 use wireless_ath12k::qmi::{
     Datagram, Error, FirmwareResult, Header, Kind, MessageId,
     diagnostic::{
-        Command, HWMLO_RECOVERY_PREDICATES, MloEnable, MxiInterface, MxiSample,
+        Command, FirmwareWord, HWMLO_RECOVERY_PREDICATES, MloEnable, MxiInterface, MxiSample,
         PMAC_RECOVERY_PREDICATES, PeerMlo, PreResetGate, PreResetPair, PreResetPairError,
         PreResetPhase, PredicateSample, ReadResult, RegisterWord, Reply, STAGE_TEN_PREDICATES,
         TqmCache, TqmPrefetch,
@@ -719,4 +719,24 @@ fn wsi_unavailable_status_is_not_a_clear_interrupt() {
     };
     assert_eq!(sample.fast_recovery_pending(), Some(false));
     assert_eq!(sample.masked_status(), [Some(0), Some(0)]);
+}
+
+#[test]
+fn firmware_word_is_domain_bound_and_uses_dsp_address_type() -> Result<(), Error> {
+    let word = FirmwareWord::new(Chip::Qcn6432, 0xd057_f5c4).ok_or(Error::LengthMismatch)?;
+    assert_eq!(word.chip(), Chip::Qcn6432);
+    assert!(FirmwareWord::new(Chip::Ipq5332, 0xd057_f5c4).is_none());
+    assert!(FirmwareWord::new(Chip::Qcn6432, 0xd057_f5c8).is_none());
+    let mut output = [0; 28];
+    let command = Command::FirmwareWord(word);
+    assert_eq!(command.message(), MessageId::ATHDIAG_READ);
+    assert_eq!(command.encode(0x1234, &mut output)?, 28);
+    assert_eq!(
+        output,
+        [
+            0, 0x34, 0x12, 0x30, 0, 21, 0, 1, 4, 0, 0xc4, 0xf5, 0x57, 0xd0, 2, 4, 0, 0x40, 0, 0, 0,
+            3, 4, 0, 4, 0, 0, 0
+        ]
+    );
+    Ok(())
 }

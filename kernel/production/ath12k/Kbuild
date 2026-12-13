@@ -4,7 +4,6 @@
 redox-root := $(abspath $(src)/../../..)
 redox-helpers := $(redox-root)/kernel/probe
 ifeq ($(WIRELESS_REDOX_POWERED_IDLE_TRIAL),1)
-CFLAGS_wave7_dma_fence_helper.o += -DWIRELESS_REDOX_POWERED_IDLE_TRIAL
 ifneq ($(WIRELESS_REDOX_POWERED_DIAGNOSTIC),1)
 $(error WIRELESS_REDOX_POWERED_IDLE_TRIAL requires WIRELESS_REDOX_POWERED_DIAGNOSTIC=1)
 endif

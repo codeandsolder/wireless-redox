@@ -1152,6 +1152,11 @@ impl<B: AsRef<[u8]>> Boot<B> {
         command: diagnostic::Command,
         out: &mut [u8],
     ) -> Result<(Ticket, usize), Error> {
+        if let diagnostic::Command::FirmwareWord(word) = command
+            && word.chip() != self.policy.chip
+        {
+            return Err(Error::WrongDiagnosticLayout);
+        }
         if let diagnostic::Command::Mlo(control) = command
             && !control.ring().valid_on(self.policy.chip)
         {

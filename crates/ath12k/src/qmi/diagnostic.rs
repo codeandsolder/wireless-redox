@@ -38,19 +38,93 @@ impl RegisterWord {
     /// # Errors
     /// The complete datagram does not fit the output buffer.
     pub fn encode(self, transaction: u16, output: &mut [u8]) -> Result<usize, Error> {
-        encode_fields(
-            Header {
-                kind: Kind::Request,
-                transaction,
-                message: MessageId::ATHDIAG_READ,
-            },
-            &[
-                (1, Some(&self.0.to_le_bytes())),
-                (2, Some(&0_u32.to_le_bytes())),
-                (3, Some(&4_u32.to_le_bytes())),
-            ],
-            output,
-        )
+        encode_read(self.0, 0, transaction, output)
+    }
+}
+
+fn encode_read(
+    offset: u32,
+    memory_type: u32,
+    transaction: u16,
+    output: &mut [u8],
+) -> Result<usize, Error> {
+    encode_fields(
+        Header {
+            kind: Kind::Request,
+            transaction,
+            message: MessageId::ATHDIAG_READ,
+        },
+        &[
+            (1, Some(&offset.to_le_bytes())),
+            (2, Some(&memory_type.to_le_bytes())),
+            (3, Some(&4_u32.to_le_bytes())),
+        ],
+        output,
+    )
+}
+
+/// Fixed WBE 1.4-01734 firmware-side instruction/state observations.
+/// Unlike register diagnostics, type 0x40 uses the DSP virtual address.
+/// This allowlist is not a general-purpose memory reader or DMA fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FirmwareWord {
+    chip: crate::ce_hw::Chip,
+    address: u32,
+}
+
+impl FirmwareWord {
+    /// Select a byte-verified firmware word for the specified physical PD.
+    #[must_use]
+    pub const fn new(chip: crate::ce_hw::Chip, address: u32) -> Option<Self> {
+        use crate::ce_hw::Chip;
+        let valid = match chip {
+            Chip::Ipq5332 => matches!(
+                address,
+                0xb033_84a0 | 0xb033_84a4 | 0xb051_631c | 0xb054_594c
+            ),
+            Chip::Qcn6432 => matches!(
+                address,
+                0xd035_d758
+                    | 0xd035_d75c
+                    | 0xd057_f5c4
+                    | 0xd059_0ae0
+                    | 0xd059_0ae8
+                    | 0xd059_0aec
+                    | 0xd04c_dc4c
+                    | 0xd04c_dc50
+                    | 0xd04c_dc54
+                    | 0xd04c_dc5c
+                    | 0xd04c_dc64
+                    | 0xd05b_222c
+                    | 0xd057_f360
+                    | 0xd057_f364
+                    | 0xd057_f460
+                    | 0xd05b_1270
+                    | 0x4ce9_2da8
+                    | 0x4ce9_2db0
+                    | 0x4ce9_2d94
+                    | 0x4ce9_2d48
+            ),
+            _ => false,
+        };
+        if valid {
+            Some(Self { chip, address })
+        } else {
+            None
+        }
+    }
+
+    /// Original physical firmware domain.
+    #[must_use]
+    pub const fn chip(self) -> crate::ce_hw::Chip {
+        self.chip
+    }
+
+    /// Encode a read-only DSP-local word (no AP MMIO access).
+    /// # Errors
+    /// Insufficient output storage.
+    pub fn encode(self, transaction: u16, output: &mut [u8]) -> Result<usize, Error> {
+        encode_read(self.address, 0x40, transaction, output)
     }
 }
 
@@ -932,6 +1006,8 @@ impl MloEnable {
 pub enum Command {
     /// Observe one aligned firmware register.
     Read(RegisterWord),
+    /// Observe a fixed, revision-qualified DSP firmware word.
+    FirmwareWord(FirmwareWord),
     /// Change the qualified TQM prefetch admission bit.
     Tqm(TqmPrefetch),
     /// Exercise a typed firmware-derived pre-reset hardware control.
@@ -949,7 +1025,7 @@ impl Command {
     #[must_use = "encode the exact firmware message identifier"]
     pub const fn message(self) -> MessageId {
         match self {
-            Self::Read(_) => MessageId::ATHDIAG_READ,
+            Self::Read(_) | Self::FirmwareWord(_) => MessageId::ATHDIAG_READ,
             Self::Tqm(_)
             | Self::TqmCache(_)
             | Self::Mlo(_)
@@ -964,6 +1040,7 @@ impl Command {
     pub fn encode(self, transaction: u16, output: &mut [u8]) -> Result<usize, Error> {
         match self {
             Self::Read(word) => word.encode(transaction, output),
+            Self::FirmwareWord(word) => word.encode(transaction, output),
             Self::Tqm(command) => command.encode(transaction, output),
             Self::PreReset(command) => command.encode(transaction, output),
             Self::TqmCache(command) => command.encode(transaction, output),
