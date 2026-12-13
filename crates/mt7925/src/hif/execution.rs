@@ -180,7 +180,7 @@ impl Clocks {
         })
     }
 
-    fn available(self) -> bool {
+    const fn available(self) -> bool {
         self.inner != u32::MAX && self.outer != u32::MAX
     }
 
@@ -197,33 +197,36 @@ impl Clocks {
     }
 }
 
-fn strictly_between(value: u32, start: u32, end: u32) -> bool {
+const fn strictly_between(value: u32, start: u32, end: u32) -> bool {
     let span = end.wrapping_sub(start);
     let offset = value.wrapping_sub(start);
     offset != 0 && offset < span && span < HALF
 }
 
 #[derive(Clone, Copy)]
-struct Ring {
+struct Ring<const N: usize> {
     base: u32,
     cursor: u32,
     capacity: u32,
+    stride: u32,
     // Outer writer advances before stores, unlike the inner writer.
     reserved: u32,
     clock: u32,
 }
 
-const INNER: Ring = Ring {
+const INNER: Ring<3> = Ring {
     base: 0x0220_ca88,
     cursor: 0x0220_89a8,
     capacity: 200,
+    stride: 12,
     reserved: 0,
     clock: INNER_CLOCK,
 };
-const OUTER: Ring = Ring {
+const OUTER: Ring<5> = Ring {
     base: 0x0223_0458,
     cursor: 0x0221_bce0,
     capacity: 64,
+    stride: 20,
     reserved: 1,
     clock: OUTER_CLOCK,
 };
@@ -232,23 +235,31 @@ const OUTER: Ring = Ring {
 struct Record<const N: usize>([u32; N]);
 
 impl<const N: usize> Record<N> {
-    fn tick(self) -> u32 {
+    const fn tick(self) -> u32 {
         self.0[1]
     }
 }
 
-impl Ring {
-    fn record<const N: usize, E>(
+impl<const N: usize> Ring<N> {
+    fn record<E>(
         self,
         slot: u32,
         read: &mut impl FnMut(u32) -> Result<u32, E>,
         reverse: bool,
     ) -> Result<Record<N>, E> {
         let mut words = [0; N];
-        let base = self.base + slot * (N as u32 * 4);
-        for i in 0..N {
-            let at = if reverse { N - 1 - i } else { i };
-            words[at] = read(base + at as u32 * 4)?;
+        let stride = self.stride;
+        let base = self.base + slot * stride;
+        let addresses = (0..stride).step_by(4).map(|offset| base + offset);
+        let entries = words.iter_mut().zip(addresses);
+        if reverse {
+            for (word, address) in entries.rev() {
+                *word = read(address)?;
+            }
+        } else {
+            for (word, address) in entries {
+                *word = read(address)?;
+            }
         }
         Ok(Record(words))
     }
@@ -261,7 +272,7 @@ impl Ring {
     // outer writer across all firmware execution contexts.
     // The reserved outer slot is deliberately never consumed.
     #[inline(never)]
-    fn scan<const N: usize, T, E>(
+    fn scan<T, E>(
         self,
         read: &mut impl FnMut(u32) -> Result<u32, E>,
         mut visit: impl FnMut(Record<N>) -> Option<T>,
@@ -277,7 +288,7 @@ impl Ring {
         // Three slots behind cursor is committed on both rings, and
         // cannot be the first record overwritten by a wrap.
         let anchor_slot = (cursor + self.capacity - 3) % self.capacity;
-        let anchor = self.record::<N, E>(anchor_slot, read, false)?;
+        let anchor = self.record::<E>(anchor_slot, read, false)?;
         let age = start.wrapping_sub(anchor.tick());
         if anchor.0.contains(&u32::MAX) {
             return Ok(Err(TraceFailure::Gate(GateObservation::Unavailable)));
@@ -289,8 +300,8 @@ impl Ring {
         let mut newer = start;
         for offset in 1 + self.reserved..self.capacity {
             let slot = (cursor + self.capacity - offset) % self.capacity;
-            let record = self.record::<N, E>(slot, read, false)?;
-            let repeated = self.record::<N, E>(slot, read, true)?;
+            let record = self.record::<E>(slot, read, false)?;
+            let repeated = self.record::<E>(slot, read, true)?;
             if record.0.contains(&u32::MAX) || repeated.0.contains(&u32::MAX) {
                 return Ok(Err(TraceFailure::Gate(GateObservation::Unavailable)));
             }
@@ -303,7 +314,7 @@ impl Ring {
                 break;
             }
         }
-        let repeated = self.record::<N, E>(anchor_slot, read, true)?;
+        let repeated = self.record::<E>(anchor_slot, read, true)?;
         if repeated.0.contains(&u32::MAX) {
             return Ok(Err(TraceFailure::Gate(GateObservation::Unavailable)));
         }
@@ -396,12 +407,11 @@ fn dispatcher_return<E>(
                     }
                 }
                 0x0e02 => {
-                    if let Some((end, rid, rarg, rtick)) = returned.take() {
-                        if [id, argument, enqueued] == [rid, rarg, rtick]
-                            && end.wrapping_sub(tick) < HALF
-                        {
-                            return Some(Some((end, [rid, rarg, rtick])));
-                        }
+                    if let Some((end, rid, rarg, rtick)) = returned.take()
+                        && [id, argument, enqueued] == [rid, rarg, rtick]
+                        && end.wrapping_sub(tick) < HALF
+                    {
+                        return Some(Some((end, [rid, rarg, rtick])));
                     }
                 }
                 _ => {}
@@ -412,6 +422,7 @@ fn dispatcher_return<E>(
 }
 
 /// Epoch-bound baseline and diagnostic execution return observation.
+///
 /// Construct immediately before the exact typed HIF publication under
 /// the original exclusive command owner. The next accepted transaction
 /// must have the same unique host ticket.
@@ -550,7 +561,7 @@ impl ExecutionTrace {
                     candidate_floor = Some(CausalFloor {
                         command_return,
                         outer: floor.outer,
-                    })
+                    });
                 }
                 Ok(None) => {}
                 Err(fault) => return Ok(Err(fault)),
