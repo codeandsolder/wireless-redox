@@ -29,7 +29,7 @@ pub struct Identity {
 }
 
 /// Authority for retirement without a terminal WBM record.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Abort<'a> {
     /// Complete original device-group DMA quiescence.
     Terminal(&'a crate::platform_lifecycle::Quiesced),
