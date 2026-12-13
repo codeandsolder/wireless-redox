@@ -216,6 +216,29 @@ fn exact_physical_transport_control_and_independent_sequence() -> Result<(), Err
 }
 
 #[test]
+fn a_valid_envelope_must_also_match_the_requested_diagnostic() -> Result<(), Error> {
+    use wireless_mt7925::{hminfo::Probe, mcu::Sequence};
+
+    let capture = include_bytes!("fixtures/chip-config-test0.bin");
+    let sequence = Sequence::new(8).ok_or(Error::Sequence)?;
+    let raw = &capture[4..];
+    assert_eq!(
+        Probe::Control.decode_response(raw, sequence)?.data,
+        b"string\0"
+    );
+    assert!(Probe::Global.decode_response(raw, sequence).is_err());
+
+    // Keep the original RX envelope but supply an unrelated control result.
+    let mut changed = raw.to_vec();
+    changed[60] = b'X';
+    assert_eq!(
+        Probe::Control.decode_response(&changed, sequence),
+        Err(Error::Snapshot)
+    );
+    Ok(())
+}
+
+#[test]
 fn fixed_lab_probe_payload_and_native_header_match_stock_envelope() -> Result<(), Error> {
     use wireless_mt7925::{
         hminfo::{Probe, ProbeBand},

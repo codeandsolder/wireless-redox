@@ -223,6 +223,23 @@ impl Probe {
         }
     }
 
+    /// Validate the complete diagnostic response against the original request.
+    /// A valid envelope with unrelated text does not qualify as a response
+    /// to this probe. This does not authenticate the transport producer.
+    ///
+    /// # Errors
+    /// Wrong captured envelope or sequence, incomplete diagnostic snapshot,
+    /// or unexpected transport-control response.
+    pub fn decode_response(self, packet: &[u8], sequence: Sequence) -> Result<Record<'_>, Error> {
+        let record = captured_response(packet, sequence)?;
+        if let Some(selector) = self.selector() {
+            record.snapshot(selector)?;
+        } else if record.data != b"string\0" {
+            return Err(Error::Snapshot);
+        }
+        Ok(record)
+    }
+
     /// Construct the fixed chip-config payload for a laboratory exchange.
     /// No arbitrary name, SET type or unchecked numeric argument is accepted.
     #[must_use = "submit the complete fixed diagnostic request"]
@@ -277,8 +294,9 @@ impl Matched {
 
 /// Caller-owned capture storage.
 ///
-/// A matching response is retained even if its envelope or snapshot fails qualification. Oversize replies retain
-/// their metadata but never expose truncated or previous packet bytes.
+/// A matching response is retained even if its envelope or snapshot fails
+/// qualification. Oversize replies retain their metadata but never expose
+/// truncated or previous packet bytes.
 #[derive(Debug)]
 pub struct Capture<'a> {
     storage: &'a mut [u8],
@@ -342,12 +360,9 @@ impl<'a> Capture<'a> {
         let packet = self.packet().ok_or(Error::CaptureCapacity {
             needed: matched.extent,
         })?;
-        let record = captured_response(packet, matched.ticket.sequence())?;
-        if let Some(selector) = matched.probe.selector() {
-            record.snapshot(selector)?;
-        } else if record.data != b"string\0" {
-            return Err(Error::Snapshot);
-        }
+        matched
+            .probe
+            .decode_response(packet, matched.ticket.sequence())?;
         let packet = packet.try_into().map_err(|_| Error::Envelope)?;
         Ok(Exchange { matched, packet })
     }
