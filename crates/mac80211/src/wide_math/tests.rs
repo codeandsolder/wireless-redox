@@ -99,7 +99,7 @@ fn signed_extremes_and_nonpositive_divisor() {
 
 #[test]
 fn interval_encloses_exact_discrete_sum_and_difference() -> TestResult {
-    use super::ClosedInterval;
+    use super::interval::ClosedInterval;
     for a in -4_i64..=4 {
         for b in a..=4 {
             let lhs = ClosedInterval::<i64>::new(a, b).ok_or("ordered lhs")?;
@@ -134,7 +134,7 @@ fn interval_encloses_exact_discrete_sum_and_difference() -> TestResult {
 
 #[test]
 fn interval_limits_and_explicit_narrowing() -> TestResult {
-    use super::ClosedInterval;
+    use super::interval::ClosedInterval;
     let full = ClosedInterval::<i128>::new(i128::MIN, i128::MAX).ok_or("full interval")?;
     let pos = ClosedInterval::point(1_i128);
     let neg = ClosedInterval::point(-1_i128);
@@ -174,7 +174,7 @@ fn interval_limits_and_explicit_narrowing() -> TestResult {
 
 #[test]
 fn interval_uncertainty_expansion_preserves_extrema() -> TestResult {
-    use super::ClosedInterval;
+    use super::interval::ClosedInterval;
     let wide = ClosedInterval::around(i64::MIN, u64::MAX);
     assert_eq!(wide.lower(), i128::from(i64::MIN) - i128::from(u64::MAX));
     assert_eq!(wide.upper(), i128::from(i64::MIN) + i128::from(u64::MAX));

@@ -9,8 +9,7 @@
 
 use core::num::NonZeroU128;
 
-mod interval;
-pub(crate) use interval::ClosedInterval;
+pub(crate) mod interval;
 
 /// Exact unsigned quotient and remainder for every nonzero divisor.
 #[must_use = "retain the exact quotient and remainder"]

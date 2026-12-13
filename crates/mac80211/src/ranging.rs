@@ -18,7 +18,7 @@ use core::num::{NonZeroU64, NonZeroU128};
 use crate::{
     clock_correlation::{Class, Direction, Domain, Radio},
     telemetry::{Scope, Stamp},
-    wide_math::{self, ClosedInterval},
+    wide_math::{self, interval::ClosedInterval},
 };
 
 pub use calibration::{

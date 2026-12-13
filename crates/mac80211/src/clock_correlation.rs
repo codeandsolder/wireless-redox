@@ -11,7 +11,7 @@ mod math;
 
 use crate::{
     telemetry::{Clock, Stamp},
-    wide_math::ClosedInterval,
+    wide_math::interval::ClosedInterval,
 };
 use core::num::NonZeroU64;
 pub use counter::Counter;
