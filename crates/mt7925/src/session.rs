@@ -134,10 +134,7 @@ impl CommandAdmission {
     /// publish its management frame; HIF suspension and close admit none.
     #[must_use = "check the original admission before staging and doorbell"]
     pub fn tx_allowed(&self, ftm: Option<FtmTicket>) -> bool {
-        match ftm {
-            Some(ticket) => self.ftm_current(ticket),
-            None => self.ordinary(),
-        }
+        ftm.map_or_else(|| self.ordinary(), |ticket| self.ftm_current(ticket))
     }
 
     /// Release only after the caller has retired its PHY route, completed

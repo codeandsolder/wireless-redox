@@ -568,15 +568,15 @@ fn fils_association_requires_a_protected_transport() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn ftm_uses_original_management_slot_and_retains_exact_terminal() -> TestResult {
-    use wireless_ieee80211::ranging::Parameters;
-    use wireless_mac80211::telemetry::{Clock, Scope as TelemetryScope};
-    use wireless_mt7925::{
-        ftm::ingress,
-        management_tx::{Error as TxError, Ftm, FtmRequest, Receipt, Slot, Terminal},
-        session::CommandAdmission,
-    };
+use wireless_ieee80211::ranging::Parameters;
+use wireless_mac80211::telemetry::{Clock, Scope as TelemetryScope};
+use wireless_mt7925::{
+    ftm::ingress,
+    management_tx::{Error as TxError, Ftm, FtmRequest, Receipt, Slot, Terminal},
+    session::CommandAdmission,
+};
+
+fn ftm_associated() -> TestResult<(mlme::Station, Binding, Slot, Receipt, Ftm)> {
     let (registry, interface, link, mut native, prep) = fixture()?;
     let source = check(Source::new(&registry, link))?;
     let binding = check(Binding::new(source, interface, &native))?;
@@ -646,6 +646,13 @@ fn ftm_uses_original_management_slot_and_retains_exact_terminal() -> TestResult 
         request: NonZeroU64::MIN,
         operation,
     };
+    Ok((native, binding, slot, auth_receipt, request))
+}
+
+#[test]
+fn ftm_requires_exact_associated_identity_and_request_bytes() -> TestResult {
+    let (native, binding, mut slot, auth_receipt, request) = ftm_associated()?;
+    let session = request.session;
     for altered in [
         ingress::Session {
             serial: session.serial.saturating_add(1),
@@ -691,13 +698,9 @@ fn ftm_uses_original_management_slot_and_retains_exact_terminal() -> TestResult 
         );
     }
     let receipt = check(Receipt::ftm(binding, &native, request))?;
-    let mut body = [0; 14];
-    let bytes = tx_frame(13, check(operation.write(&mut body))?)?;
-    assert_eq!(
-        slot.reserve(receipt, binding, &native, &bytes),
-        Err(TxError::Busy)
-    );
     check(slot.finish(auth_receipt, Terminal::Physical { ack: Some(true) }))?;
+    let mut body = [0; 14];
+    let bytes = tx_frame(13, check(request.operation.write(&mut body))?)?;
     let mut wrong = bytes.clone();
     wrong[26] = 0;
     assert_eq!(
@@ -722,6 +725,21 @@ fn ftm_uses_original_management_slot_and_retains_exact_terminal() -> TestResult 
         slot.reserve(receipt, binding, &native, &wrong),
         Err(TxError::Frame)
     );
+    check(slot.reserve(receipt, binding, &native, &bytes))?;
+    Ok(())
+}
+
+#[test]
+fn ftm_uses_original_management_slot_and_retains_exact_terminal() -> TestResult {
+    let (mut native, binding, mut slot, auth_receipt, request) = ftm_associated()?;
+    let receipt = check(Receipt::ftm(binding, &native, request))?;
+    let mut body = [0; 14];
+    let bytes = tx_frame(13, check(request.operation.write(&mut body))?)?;
+    assert_eq!(
+        slot.reserve(receipt, binding, &native, &bytes),
+        Err(TxError::Busy)
+    );
+    check(slot.finish(auth_receipt, Terminal::Physical { ack: Some(true) }))?;
     check(slot.reserve(receipt, binding, &native, &bytes))?;
     assert_eq!(
         slot.finish(receipt, Terminal::Physical { ack: None }),
