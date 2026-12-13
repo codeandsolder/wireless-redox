@@ -412,7 +412,8 @@ pub enum StationSelection {
 }
 
 /// Historical diagnostic exchange under one checked association context.
-/// Even ExpectedLabel does not attribute the shared metrics to this peer:
+///
+/// Even `ExpectedLabel` does not attribute the shared metrics to this peer:
 /// actual stock MLO acquisitions persist after association loss.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StationDiagnostic<'a> {

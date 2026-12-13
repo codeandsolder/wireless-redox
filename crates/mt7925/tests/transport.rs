@@ -10,7 +10,7 @@ use wireless_mt7925::{
     mcu::{Command, Destination, LegacyKind, Response},
     pci::RingKind,
     session::{self, Epoch, Session},
-    transport::{Error, Link, Observation, Publication, Received, SessionTransport},
+    transport::{Error, Publication, SessionTransport},
 };
 
 const EPOCH: Epoch = Epoch {
