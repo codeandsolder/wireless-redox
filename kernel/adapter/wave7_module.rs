@@ -481,6 +481,10 @@ impl<F, G> RadioRegistration<F, G> {
         self.device.id()
     }
 
+    pub(crate) fn net(&self) -> &genl::Net {
+        &self.net
+    }
+
     pub(crate) fn preparing<T>(&self, prepare: impl FnOnce(&mut F) -> T) -> dispatch::Result<T> {
         self.device.preparing(prepare)
     }

@@ -260,6 +260,14 @@ impl Member {
         {
             host.endpoint.deactivate();
         }
+        if let Some(worker) = self
+            .sink
+            .with_retained_owner(Device::host_worker)
+            .map_err(|error| Error::from_errno(error.linux()))?
+            .flatten()
+        {
+            super::wave7_native::join_hosts(&worker)?;
+        }
         let producer = self
             .sink
             .with_retained_owner(|device| device.producer())
@@ -333,6 +341,14 @@ impl Member {
                 return Err(error);
             }
         }
+        if let Some(worker) = self
+            .sink
+            .with_retained_owner(Device::host_worker)
+            .map_err(|error| Error::from_errno(error.linux()))?
+            .flatten()
+        {
+            super::wave7_native::retire_hosts(&worker)?;
+        }
         self.physical.returned()?;
         self.sink
             .detach()
@@ -341,7 +357,7 @@ impl Member {
         Ok(())
     }
 
-    fn fail(&self) {
+    pub(super) fn fail(&self) {
         self.fault.failed(self.boot());
     }
 

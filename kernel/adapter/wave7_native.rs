@@ -62,18 +62,34 @@ use super::{
 mod ap;
 #[path = "wave7_native/data.rs"]
 mod data;
+#[path = "wave7_native/interfaces.rs"]
+mod interfaces;
 pub(crate) use ap::Host;
 pub(crate) use data::Producer;
+pub(super) use interfaces::HostWorker;
+
+pub(super) fn join_hosts(worker: &Arc<HostWorker>) -> Result {
+    HostWorker::close_join(worker).map_err(|error| Error::from_errno(error.linux()))
+}
+pub(super) fn retire_hosts(worker: &HostWorker) -> Result {
+    worker
+        .retire_fenced()
+        .map_err(|error| Error::from_errno(error.linux()))
+}
 use wireless_mac80211::{runtime::tx as mac, tx_scheduler::Ac};
 
 type DResult<T> = dispatch::Result<T>;
 pub(crate) enum Work {
     Country(CountryWork<Loader>),
     ControlPort(TxControl),
+    Create(interfaces::CreateWork),
+    Remove(interfaces::RemoveWork),
 }
 pub(crate) enum Completion {
     Country(CountryCompletion<Snapshot>),
     ControlPort(DResult<Response>),
+    Created(InterfaceId, DResult<()>),
+    Removed(DResult<Response>),
 }
 
 impl From<CountryWork<Loader>> for Work {
@@ -86,16 +102,23 @@ impl TryFrom<Completion> for CountryCompletion<Snapshot> {
     fn try_from(completion: Completion) -> DResult<Self> {
         match completion {
             Completion::Country(completion) => Ok(completion),
-            Completion::ControlPort(_) => Err(dispatch::Error::STALE),
+            Completion::ControlPort(_) | Completion::Created(..) | Completion::Removed(_) => {
+                Err(dispatch::Error::STALE)
+            }
         }
     }
 }
 impl Execute for Work {
     type Completion = Completion;
-    fn execute(self, _: genl::Publisher) -> Completion {
+    fn execute(self, publisher: genl::Publisher) -> Completion {
         match self {
             Self::Country(work) => Completion::Country(work.run()),
             Self::ControlPort(work) => Completion::ControlPort(work.execute()),
+            Self::Create(work) => {
+                let (id, result) = work.execute(publisher);
+                Completion::Created(id, result)
+            }
+            Self::Remove(work) => Completion::Removed(work.execute()),
         }
     }
 }
@@ -108,10 +131,92 @@ pub(crate) struct Device {
     member: Arc<Member>,
     id: Option<WiphyId>,
     data: Option<KBox<data::Data>>,
+    interfaces: Option<KBox<interfaces::Interfaces>>,
     closed: bool,
 }
 
 impl Device {
+    fn interfaces(&self) -> DResult<&interfaces::Interfaces> {
+        self.interfaces.as_deref().ok_or(dispatch::Error::NO_DEVICE)
+    }
+
+    fn interfaces_mut(&mut self) -> DResult<&mut interfaces::Interfaces> {
+        self.interfaces
+            .as_deref_mut()
+            .ok_or(dispatch::Error::NO_DEVICE)
+    }
+
+    pub(super) fn host_worker(&self) -> Option<Arc<HostWorker>> {
+        self.interfaces
+            .as_deref()
+            .map(interfaces::Interfaces::worker)
+    }
+
+    fn has_bss(&self, id: InterfaceId) -> bool {
+        self.data.as_deref().is_some_and(|data| data.has_bss(id))
+    }
+
+    fn host_up(&mut self, registry: &mut Registry<'_, Published>, id: InterfaceId) -> DResult<()> {
+        if self.closed || !self.member.open() || self.has_bss(id) {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.interfaces_mut()?.up(registry, id)
+    }
+
+    fn host_down(
+        &mut self,
+        registry: &mut Registry<'_, Published>,
+        id: InterfaceId,
+    ) -> DResult<()> {
+        self.interfaces_mut()?.down(registry, id)?;
+        if let Some(data) = self.data.as_deref_mut() {
+            data.close_bss(id)
+                .map_err(data::projection_failure)
+                .map_err(tx::Failure::dispatch)?;
+        }
+        Ok(())
+    }
+
+    fn host_drained(
+        &mut self,
+        registry: &mut Registry<'_, Published>,
+        id: InterfaceId,
+    ) -> DResult<()> {
+        let physical_gone = !self.has_bss(id);
+        self.interfaces_mut()?
+            .host_drained(registry, id, physical_gone)
+    }
+
+    fn host_renamed(
+        &mut self,
+        registry: &mut Registry<'_, Published>,
+        id: InterfaceId,
+        name: [u8; 16],
+    ) -> DResult<()> {
+        self.interfaces_mut()?.renamed(registry, id, name)
+    }
+
+    fn wake_host(core: &super::production_core::Core<Published, Device, Global>, id: WiphyId) {
+        let _ = core.inspect_retained(id, |device, phase| {
+            if !phase.is_private()
+                && let Some(worker) = device.host_worker()
+            {
+                interfaces::HostWorker::kick(&worker);
+            }
+        });
+    }
+
+    fn close_requested_bsses(&mut self) -> DResult<()> {
+        if let (Some(data), Some(interfaces)) =
+            (self.data.as_deref_mut(), self.interfaces.as_deref())
+        {
+            data.close_requested(|id| interfaces.closing(id))
+                .map_err(data::projection_failure)
+                .map_err(tx::Failure::dispatch)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn bind_producer(&mut self, producer: Arc<dyn Producer>) -> DResult<()> {
         self.data
             .as_deref_mut()
@@ -205,7 +310,12 @@ impl Device {
     }
 
     pub(super) fn data_drained(&self) -> bool {
-        self.closed && self.data.as_ref().is_none_or(|data| data.drained())
+        self.closed
+            && self.data.as_ref().is_none_or(|data| data.drained())
+            && self
+                .interfaces
+                .as_ref()
+                .is_none_or(|interfaces| interfaces.drained())
     }
 
     pub(super) fn credit(&mut self) {
@@ -308,8 +418,12 @@ impl pump::Owner<Protocol, Published> for Device {
 }
 
 impl dispatch::Policy for Device {
-    fn discovery_netdev(&self, _: Namespace, _: NonZeroU32) -> DiscoveryNetdev {
-        DiscoveryNetdev::Missing
+    fn discovery_netdev(&self, namespace: Namespace, index: NonZeroU32) -> DiscoveryNetdev {
+        self.interfaces
+            .as_deref()
+            .map_or(DiscoveryNetdev::Missing, |interfaces| {
+                interfaces.discovery(namespace, index)
+            })
     }
     fn supports(&self, id: Option<WiphyId>, command: u8) -> bool {
         !self.closed
@@ -356,30 +470,78 @@ impl Control<Published, RequestBuffer> for Device {
         if self.closed || !self.member.open() {
             return Err(dispatch::Error::NO_DEVICE);
         }
-        if !matches!(
-            request.command().operation,
-            dispatch::Operation::ControlPort(..)
-        ) {
-            return Err(dispatch::Error::UNSUPPORTED);
+        match request.command().operation {
+            dispatch::Operation::NewInterface(id, config) => {
+                if self.id != Some(id) {
+                    return Err(dispatch::Error::STALE);
+                }
+                let tx = data::HostTx(self.producer().ok_or(dispatch::Error::NO_DEVICE)?);
+                let profile = self.profile.clone();
+                let work = self.interfaces_mut()?.reserve(
+                    registry,
+                    &profile,
+                    id,
+                    request.transport().context.socket,
+                    config,
+                    tx,
+                )?;
+                Ok(Accepted::Execute(Work::Create(work)))
+            }
+            dispatch::Operation::DeleteInterface(target) => {
+                let work = self.interfaces_mut()?.remove(registry, target.id())?;
+                if let Err(error) = self.close_requested_bsses() {
+                    if let Some(worker) = self.host_worker() {
+                        interfaces::HostWorker::kick(&worker);
+                    }
+                    self.member.fail();
+                    return Err(error);
+                }
+                Ok(Accepted::Execute(Work::Remove(work)))
+            }
+            dispatch::Operation::ControlPort(..) => {
+                let producer = self.producer().ok_or(dispatch::Error::NO_DEVICE)?;
+                producer
+                    .reserve_control(self, registry, request)
+                    .map(|work| Accepted::Execute(Work::ControlPort(work)))
+            }
+            _ => Err(dispatch::Error::UNSUPPORTED),
         }
-        let producer = self.producer().ok_or(dispatch::Error::NO_DEVICE)?;
-        producer
-            .reserve_control(self, registry, request)
-            .map(|work| Accepted::Execute(Work::ControlPort(work)))
     }
     fn complete(
         &mut self,
-        _: &mut Registry<'_, Published>,
+        registry: &mut Registry<'_, Published>,
         completion: Completion,
-        _: replies::Encoding<'_>,
+        output: replies::Encoding<'_>,
     ) -> DResult<Response> {
         match completion {
-            Completion::ControlPort(response) => response,
+            Completion::ControlPort(response) | Completion::Removed(response) => response,
+            Completion::Created(id, result) => {
+                result?;
+                let interfaces = self.interfaces()?;
+                let view = registry.terminal_interface(interfaces.net().id(), id)?;
+                Ok(Response::Reply(
+                    interfaces
+                        .report(view, interfaces::generation(registry))?
+                        .encode(output)?,
+                ))
+            }
             // Country completions belong exclusively to the real Global owner.
             Completion::Country(_) => Err(dispatch::Error::STALE),
         }
     }
-    fn socket_closed(&mut self, _: &mut Registry<'_, Published>, _: dispatch::Socket) {}
+    fn socket_closed(&mut self, registry: &mut Registry<'_, Published>, socket: dispatch::Socket) {
+        let result = self
+            .interfaces_mut()
+            .and_then(|interfaces| interfaces.close_socket(registry, socket))
+            .and_then(|()| self.close_requested_bsses());
+        if let Err(error) = result {
+            pr_err!("Wave7 socket closure failed: {:?}\n", error);
+            self.member.fail();
+        }
+        if let Some(worker) = self.host_worker() {
+            interfaces::HostWorker::kick(&worker);
+        }
+    }
 }
 
 impl Frontend<Published, RequestBuffer> for Device {
@@ -392,8 +554,12 @@ impl Frontend<Published, RequestBuffer> for Device {
         }
         self.profile.with_closed_report(consume)
     }
-    fn interface_report(&self, _: InterfaceView, _: u32) -> DResult<replies::Interface<'_>> {
-        Err(dispatch::Error::NO_DEVICE)
+    fn interface_report(
+        &self,
+        view: InterfaceView,
+        generation: u32,
+    ) -> DResult<replies::Interface<'_>> {
+        self.interfaces()?.report(view, generation)
     }
     fn scan_generation(&self) -> Option<u32> {
         None
@@ -409,8 +575,13 @@ impl Frontend<Published, RequestBuffer> for Device {
     fn private_regulatory_domain(&self) -> DResult<PrivateRegulatory<'_>> {
         Ok(PrivateRegulatory::SelfManagedUnavailable)
     }
-    fn close(&mut self, _: &mut Registry<'_, Published>, _: WiphyId) {
+    fn close(&mut self, registry: &mut Registry<'_, Published>, _: WiphyId) {
         self.closed = true;
+        if let Some(interfaces) = self.interfaces.as_deref_mut()
+            && let Err(error) = interfaces.close_all(registry)
+        {
+            pr_err!("Wave7 interface closure failed: {:?}\n", error);
+        }
         if let Some(data) = self.data.as_deref_mut() {
             data.begin_close();
         }
@@ -492,6 +663,7 @@ impl RuntimeUpper for Upper {
             member: self.member.clone(),
             id: None,
             data: None,
+            interfaces: None,
             closed: false,
         })
     }
@@ -520,12 +692,21 @@ impl RuntimeUpper for Upper {
         }
         let data = data::Data::allocate(registration.id(), &ready)
             .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        let interfaces = interfaces::Interfaces::allocate(
+            family.clone(),
+            registration.net().clone(),
+            data.interface_capacity(),
+            registration.id(),
+            self.member.clone(),
+        )
+        .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
         registration.preparing(|device| {
             if !Arc::ptr_eq(&device.member, &self.member) || device.id.is_some() {
                 return Err(dispatch::Error::STALE);
             }
             device.id = Some(registration.id());
             device.data = Some(data);
+            device.interfaces = Some(interfaces);
             Ok(())
         })??;
         self.member.bind(

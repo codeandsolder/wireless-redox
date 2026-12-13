@@ -330,7 +330,7 @@ fn quiesced_drain_and_unpublished_cancellation() -> Result<(), String> {
         };
         let done = check(
             aggregate.abort(Abort::Terminal(proof), segment, |extension| {
-                extensions.push(extension)
+                extensions.push(extension);
             }),
         )?;
         if index == 0 {

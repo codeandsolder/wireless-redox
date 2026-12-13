@@ -107,7 +107,7 @@ type TxLink<'a> = tx::Link<'a, Pairwise<Key>, Pairwise<Key>, KBox<Grant>, Templa
 type TxOutcome<T> = core::result::Result<T, tx::Failure>;
 
 /// Distinguish an ordinary unavailable AP binding from broken ownership.
-fn projection_failure(error: Failure) -> tx::Failure {
+pub(super) fn projection_failure(error: Failure) -> tx::Failure {
     use wireless_ath12k::ap_control::Error;
     match error {
         Failure::Kernel(error) => error.into(),
@@ -871,6 +871,43 @@ impl Data {
         }
     }
 
+    pub(super) fn interface_capacity(&self) -> usize {
+        self.accounting.bsses.len()
+    }
+
+    pub(super) fn has_bss(&self, id: InterfaceId) -> bool {
+        self.accounting.bss(id).is_ok()
+    }
+
+    pub(super) fn close_bss(&mut self, id: InterfaceId) -> Outcome<()> {
+        self.close_requested(|candidate| candidate == id)
+    }
+
+    pub(super) fn close_requested(
+        &mut self,
+        mut requested: impl FnMut(InterfaceId) -> bool,
+    ) -> Outcome<()> {
+        for bss in self
+            .accounting
+            .bsses
+            .iter_mut()
+            .flatten()
+            .filter(|bss| !bss.closed() && requested(bss.id()))
+        {
+            for peer in self
+                .accounting
+                .peers
+                .iter_mut()
+                .flatten()
+                .filter(|peer| peer.control.target() == bss.target())
+            {
+                peer.close(&mut self.radio, &mut self.ps)?;
+            }
+            bss.close(&mut self.radio)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn begin_close(&mut self) {
         self.closed = true;
     }
@@ -887,13 +924,7 @@ impl Data {
                 .close(crate::monitor_control::now_ms())
                 .map_err(|_| Failure::Kernel(EIO))?;
         }
-        for peer in self.accounting.peers.iter_mut().flatten() {
-            peer.close(&mut self.radio, &mut self.ps)?;
-        }
-        for bss in self.accounting.bsses.iter_mut().flatten() {
-            bss.close(&mut self.radio)?;
-        }
-        Ok(())
+        self.close_requested(|_| true)
     }
 
     /// Return one original queued skb or status to the shared CPU terminal

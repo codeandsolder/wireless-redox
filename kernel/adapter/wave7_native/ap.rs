@@ -61,6 +61,7 @@ pub(super) struct Bss {
     pub(super) group: Option<group_owner::Owner>,
     stats: Arc<TxStats>,
     host: Option<Host>,
+    closed: bool,
 }
 
 impl Bss {
@@ -109,6 +110,7 @@ impl Bss {
             group: None,
             stats: host.endpoint.tx_stats(),
             host: Some(host),
+            closed: false,
         }))
     }
 
@@ -241,7 +243,14 @@ impl Bss {
             .map_err(Failure::Dispatch)
     }
 
+    pub(super) fn closed(&self) -> bool {
+        self.closed
+    }
+
     pub(super) fn close(&mut self, radio: &mut wireless_core::Radio<HostSkb>) -> Outcome<()> {
+        if self.closed {
+            return Ok(());
+        }
         self.vdev.close();
         if let Some(local) = self.local.as_deref_mut() {
             local.close();
@@ -249,6 +258,7 @@ impl Bss {
         if let Some(group) = self.group.as_mut() {
             group.close(radio).map_err(Failure::Dispatch)?;
         }
+        self.closed = true;
         Ok(())
     }
 
