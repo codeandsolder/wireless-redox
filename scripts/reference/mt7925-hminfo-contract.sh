@@ -207,5 +207,17 @@ for band in range(3):
     rf = u32(store + 0x9c + 4 * band)
     print(f"archived metric band[{band}]: generation={stamp} candidate={index} "
           f"wlan={wlan} raw_rf={rf}")
+# Selector 2 reads raw airtime words and shifts both right by ten.
+# Selector 4 reads the ratio byte and RX-rate word, multiplies in RV32,
+# and performs unsigned division by 100. Neither is delivered goodput.
+for band in range(3):
+    tx = u32(store + 0xc8 + 0x30 * band)
+    rx = u32(store + 0xd0 + 0x30 * band)
+    ratio = ram(gp + 0xf278 + 0x1df + band, 1)[0]
+    rate = u32(store + 0x54 + 4 * band)
+    estimate = ((ratio * rate) & 0xffffffff) // 100
+    print(f"archived formatter band[{band}]: tx_raw={tx} rx_raw={rx} "
+          f"tx_label={tx >> 10} rx_label={rx >> 10} "
+          f"ratio={ratio} rx_rate={rate} tput={estimate}")
 print("offline dispatch and archived state evidence only; no current device state qualified")
 PY
