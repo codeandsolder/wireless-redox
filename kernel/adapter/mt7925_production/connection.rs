@@ -14,7 +14,7 @@ use crate::{
     mt7925_runtime_control::{ba, ingress::Routed, notices},
     production_core::Core,
     production_station::{
-        Joined, ManagementContext, PortRequest, PrivatePeer, TerminalConnection,
+        ManagementContext, PortRequest, PrivatePeer, TerminalConnection,
         TerminationProgress, management_tx_error,
     },
     streaming::CpuPacket,
@@ -1644,19 +1644,8 @@ where
             )
         })??;
         self.join_host_close(ticket.connection())?;
-        loop {
-            let joined = self.core.terminal(self.wiphy, |frontend, _| {
-                (self.project)(frontend)?.data.drain(self.interface)
-            })??;
-            match joined {
-                None => break,
-                Some(Joined::Release(packet)) => drop(packet),
-                Some(Joined::Status) => terminal::Deferred::request_status(&self.terminal),
-                Some(Joined::Management(..) | Joined::Fault) => {
-                    return Err(dispatch::Error::PROTOCOL);
-                }
-            }
-        }
+        // The original terminal worker owns closed CPU FIFO retirement.
+        // Its final empty transition wakes this retained drain effect.
         let result = self.port.with_live(|mut live| {
             let shared = self.core.terminal(self.wiphy, |frontend, _| {
                 (self.project)(frontend)?.data.retire_shared_for_drain(self.interface, ticket, peer)

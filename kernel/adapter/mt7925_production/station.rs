@@ -870,9 +870,11 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     #[inline(never)]
     pub(crate) fn deadline_pass(&mut self, now: u64) -> DeadlinePass {
         let mut pass = DeadlinePass::default();
+        let mut closed_data = false;
         for owner in self.stations.iter_mut().flatten() {
             // RF authorization is independent of MLME progress and must
             // be examined even while an original effect awaits execution.
+            let was_open = owner.data_drain == DataDrain::Open;
             match Self::client_rf_deadline(owner, &mut self.radio, &mut self.rf.owner(), now) {
                 Ok(Some(deadline)) => {
                     let delay = deadline.saturating_sub(now);
@@ -883,6 +885,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                     pass.failure.get_or_insert(error);
                 }
             }
+            closed_data |= was_open && owner.data_drain == DataDrain::Pending;
             if owner.management_effect.is_some() {
                 pass.effects = true;
                 continue;
@@ -926,6 +929,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                     pass.failure.get_or_insert(error);
                 }
             }
+        }
+        if closed_data {
+            self.wake_credit();
         }
         pass
     }
@@ -2286,6 +2292,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         // Only a beacon admitted against the actual installed association
         // may renew its exact original RF set. A changed or expired AP
         // authorization closes all producers without a terminal RF packet.
+        let was_open = owner.data_drain == DataDrain::Open;
         let renewed = if frame.header.control.subtype() == 8 && owner.native.connected() {
             Self::renew_client_beacon(
                 owner,
@@ -2310,6 +2317,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             body_len: frame.body.len(),
             proof: frame.proof,
         };
+        let closed_data = was_open && owner.data_drain == DataDrain::Pending;
+        if closed_data {
+            self.wake_credit();
+        }
         self.wake_deadline();
         renewed?;
         Ok(accepted)
@@ -4051,6 +4062,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 !retirement.transmit,
             )
         };
+        self.wake_credit();
         self.wake_deadline();
         result
     }
@@ -4197,7 +4209,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// Drain one original software FIFO owner from a closed association.
     /// The terminal worker calls this under Core, then disposes untracked
     /// packets outside it. A live or not-yet-closed peer is never drained.
-    pub(crate) fn drain(&mut self, id: InterfaceId) -> dispatch::Result<Option<Joined>> {
+    fn drain(&mut self, id: InterfaceId) -> dispatch::Result<Option<Joined>> {
         if self.faulted.is_some() {
             return Err(dispatch::Error::PROTOCOL);
         }
@@ -4229,6 +4241,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             }
         }
         Self::find_mut(&mut self.stations, id.wire())?.data_drain = DataDrain::Drained;
+        self.wake_terminal_capacity();
         Ok(None)
     }
 

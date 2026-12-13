@@ -230,7 +230,13 @@ fn wake<H: Host>(core: &FamilyCore<H>, id: WiphyId) {
 
 /// Reclaimed capacity must wake only the original live frontend.
 fn wake_data<H: Host>(core: &FamilyCore<H>, id: WiphyId, epoch: Epoch) {
-    let _ = core.live(id, |frontend, _| {
+    let _ = core.inspect_retained(id, |frontend, phase| {
+        // Capacity can return after the host producer has paused. Remember
+        // it in the original FIFO; pause prevents actual dispatch.
+        use wireless_cfg80211::runtime::production::Phase;
+        if !matches!(phase, Phase::Live | Phase::Quiescing(_) | Phase::Paused(_)) {
+            return Ok(());
+        }
         let device = H::project(frontend)?;
         if device.data.epoch() != epoch {
             return Err(dispatch::Error::STALE);
