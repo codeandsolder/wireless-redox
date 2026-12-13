@@ -24,3 +24,4 @@ permission was installed. Native supported-link mask, current/last
 plan and beacon offsets were all zero, unlike stock after association
 history. Retained raw captures and exact boot/retirement receipts:
 docs/qualification/features/215-mt7925-live.md.
+See also docs/qualification/features/215-portable-diagnostics.md.

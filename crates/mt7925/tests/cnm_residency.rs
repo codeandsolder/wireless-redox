@@ -404,6 +404,10 @@ fn raw_fields_and_unknown_records_remain_distinct() -> Result<(), String> {
         Ok(None)
     );
     assert_eq!(
+        cnm_residency::decode_payload(&bytes),
+        Ok(Some(decoded.report))
+    );
+    assert_eq!(
         cnm_residency::decode(Event {
             options: 2,
             ..input

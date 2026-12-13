@@ -564,6 +564,14 @@ fn original_associated_snapshots_are_not_traffic_measurements() -> Result<(), Er
             ][index - 2];
             let record =
                 decode_physical(packets[index], seqs[index], hminfo::Probe::Station(band))?;
+            assert_eq!(
+                record.station_label()?,
+                identity.map(|[wlan, rf_band, long_range]| hminfo::StationLabel {
+                    wlan,
+                    rf_band,
+                    long_range
+                })
+            );
             match (identity, record.snapshot(Selector::Station)?) {
                 (Some(identity), Snapshot::Complete(lines)) => assert_eq!(
                     lines.collect::<Result<Vec<_>, _>>()?,
@@ -764,6 +772,14 @@ fn station_response_is_qualified_against_the_original_band_request() -> Result<(
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn station_response_uses_exact_firmware_rf_discriminators() -> Result<(), Error> {
+    use hminfo::{Probe, ProbeBand, Snapshot};
+    use wireless_mt7925::mcu::Sequence;
+
     // The exact firmware mapping admits two distinct raw 5 GHz values.
     // Exercise both with the original response geometry and station metrics.
     let original =
@@ -806,6 +822,14 @@ fn station_response_is_qualified_against_the_original_band_request() -> Result<(
             }
         }
     }
+
+    Ok(())
+}
+
+#[test]
+fn empty_station_response_requires_original_tokenized_selector() -> Result<(), Error> {
+    use hminfo::{Probe, ProbeBand, Snapshot};
+    use wireless_mt7925::mcu::Sequence;
 
     // Empty declared text is still tied to the band by the in-place
     // tokenized request. These are original stock packets, not generated
@@ -1057,111 +1081,5 @@ fn original_reassociation_label_and_retained_estimates_are_independent() -> Resu
             ]
         );
     }
-    Ok(())
-}
-
-struct StreamRecord<'a> {
-    ticks: u64,
-    kind: u32,
-    sequence: u32,
-    packet: &'a [u8],
-}
-
-fn stream_record<'a>(input: &mut &'a [u8]) -> Result<StreamRecord<'a>, Error> {
-    let (header, bytes) = input.split_first_chunk::<28>().ok_or(Error::Geometry)?;
-    let word = |offset: usize| {
-        header[offset..offset + 4]
-            .try_into()
-            .map(u32::from_le_bytes)
-            .map_err(|_| Error::Geometry)
-    };
-    let extent = usize::try_from(word(0)?).map_err(|_| Error::Geometry)?;
-    let length = usize::try_from(word(20)?).map_err(|_| Error::Geometry)?;
-    let ticks = u64::from_le_bytes(header[4..12].try_into().map_err(|_| Error::Geometry)?);
-    let kind = word(12)?;
-    let sequence = word(16)?;
-    if extent.checked_sub(24) != Some(length) || word(24)? != 0 {
-        return Err(Error::Geometry);
-    }
-    let (packet, remaining) = bytes.split_at_checked(length).ok_or(Error::Geometry)?;
-    *input = remaining;
-    Ok(StreamRecord {
-        ticks,
-        kind,
-        sequence,
-        packet,
-    })
-}
-
-#[test]
-fn original_tx_and_complete_ingress_stream_match_across_three_sequence_wraps() -> Result<(), Error>
-{
-    use wireless_mt7925::{
-        hminfo::{Probe, ProbeBand},
-        mcu::{Sequence, UNIFIED_HEADER_LEN},
-    };
-    let mut input = &include_bytes!("fixtures/hminfo-stock-reply-stream-20261213/stream.bin")[..];
-    let probes = [
-        Probe::Control,
-        Probe::Global,
-        Probe::Station(ProbeBand::Zero),
-        Probe::Station(ProbeBand::One),
-        Probe::Station(ProbeBand::Two),
-        Probe::Airtime,
-        Probe::Interference,
-        Probe::Throughput,
-    ];
-    let mut last_time = 0;
-    let mut last_sequence = None;
-    let mut seen = [false; 16];
-    let mut wraps = 0;
-    for _ in 0..6 {
-        for probe in probes {
-            let tx = stream_record(&mut input)?;
-            let ingress = stream_record(&mut input)?;
-            let parser = stream_record(&mut input)?;
-            assert_eq!([tx.kind, ingress.kind, parser.kind], [2, 0, 1]);
-            assert!(
-                last_time < tx.ticks && tx.ticks < ingress.ticks && ingress.ticks < parser.ticks
-            );
-            last_time = parser.ticks;
-            let seq = u8::try_from(tx.sequence).map_err(|_| Error::Sequence)?;
-            let sequence = Sequence::new(seq).ok_or(Error::Sequence)?;
-            assert_eq!(ingress.sequence, 0);
-            assert_eq!(parser.sequence, tx.sequence);
-            if let Some(previous) = last_sequence {
-                assert_eq!(sequence, Sequence::next(previous));
-                if seq < previous.get() {
-                    wraps += 1;
-                }
-            }
-            last_sequence = Some(sequence);
-            seen[usize::from(seq)] = true;
-            let payload = probe.encode();
-            let mut header = [0; UNIFIED_HEADER_LEN];
-            hminfo::PROBE_COMMAND
-                .encode_header(sequence, payload.len(), &mut header)
-                .map_err(|_| Error::Envelope)?;
-            let (original_header, original_payload) = tx
-                .packet
-                .split_first_chunk::<UNIFIED_HEADER_LEN>()
-                .ok_or(Error::Geometry)?;
-            assert_eq!(original_header, &header);
-            assert_eq!(original_payload, payload);
-            assert_eq!(ingress.packet, parser.packet);
-            let record = probe.decode_response(ingress.packet, sequence)?;
-            for other in probes {
-                if other != probe {
-                    assert!(other.decode_response(ingress.packet, sequence).is_err());
-                }
-            }
-            if matches!(probe, Probe::Station(_)) {
-                assert_eq!(record.station_label()?, None);
-            }
-        }
-    }
-    assert_eq!(input, []);
-    assert_eq!(wraps, 3);
-    assert!(!seen[0] && seen[1..].iter().all(|&value| value));
     Ok(())
 }

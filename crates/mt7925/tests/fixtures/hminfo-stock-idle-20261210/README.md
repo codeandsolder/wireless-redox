@@ -24,3 +24,4 @@ that tail as a station observation.
 
 Stock firmware format evidence only, not a native producer-fence
 or active association proof. See docs/qualification/features/215-mt7925-live.md.
+See also docs/qualification/features/215-portable-diagnostics.md.

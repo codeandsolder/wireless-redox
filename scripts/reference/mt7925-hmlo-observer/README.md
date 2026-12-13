@@ -58,12 +58,16 @@ tree, and run the existing managed compiler wrappers:
 Check modinfo and the exact module hash before loading. Do not copy
 build outputs into this repository.
 
-With uv:
+From the Rust workspace, using the managed compiler:
 
-    uv run --offline --no-project python -B -m unittest -v test_analyze
-    uv run --offline --no-project python -B analyze.py --archive /path/to/02200000.bin
-    uv run --offline --no-project python -B analyze.py --samples sample-*.txt
-    uv run --offline --no-project python -B analyze.py --trial run.log
+    sccache-runtime --host-toolchain --leased-intermediates -- \
+        cargo test --locked -p wireless-fw-diagnostics
+    sccache-runtime --host-toolchain --leased-intermediates -- \
+        cargo run --locked -p wireless-fw-diagnostics -- hmlo archive /path/to/02200000.bin
+    sccache-runtime --host-toolchain --leased-intermediates -- \
+        cargo run --locked -p wireless-fw-diagnostics -- hmlo samples sample-*.txt
+    sccache-runtime --host-toolchain --leased-intermediates -- \
+        cargo run --locked -p wireless-fw-diagnostics -- hmlo trial run.log
 
 Trial mode retains exact monotonic brackets, phase/index markers, per-phase
 observational counts and observed state transitions; it rejects incomplete,
