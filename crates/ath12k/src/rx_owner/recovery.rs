@@ -78,7 +78,7 @@ impl<T, S: Storage<Buffer<T>>> Pool<T, S> {
     /// Select the first ring-capacity original refill owners. Surplus and
     /// streaming reinjection owners are transferred to caller scratch,
     /// never dropped while holding the pool lock. One call visits at most
-    /// slots_per_pass slots, and stops before exceeding scratch capacity.
+    /// `slots_per_pass` slots, and stops before exceeding scratch capacity.
     ///
     /// Backend contract: both members' physical producers and old upper
     /// references are reconciled; there may be no late completions or
