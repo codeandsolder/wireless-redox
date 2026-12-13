@@ -219,6 +219,124 @@ MLD/BSS identity, the state/event, +0x2c bits, offset-zero list heads,
 GP+0x1b674/+0x1b673 and successive metric samples under known traffic,
 rather than force-enable configuration or infer activation from ACK.
 
+## Physical radio-request ownership
+
+On 13 December 2026 three passive scans on the stock Wyse firmware
+`____000000-20260813113118` populated the radio-root offset-zero request
+list, while all previously observed +0x2ac membership and global request
+lists were empty. Of 129 paired observations, 125 were equal (maximum
+bracket 2.232 ms), yielding 133 views. In 20 views, including 16 equal
+pairs, root0 has one kind-3 request at 0x02230a8c or 0x02230aec. Its BSS
+selector at +0xc remains 0; +0xd changes through request tokens 11..16.
+The root0+0x2bc timer callback e0066148 has live linked shape in the
+same 20 views. All six lists are empty at settled/down.
+
+The exact global-list export resolves the BSS identity in all four
+heap-backed lists (both radio roots, 0x0225e020, 0x0225e054). e0068a3a
+inserts a 0x38-byte request into 0x0225e020; e0068944/e0068130 copy
+the same request layout to radio roots. e00669ae/e0066a1a..e0066a3e
+aggregate nodes with a shared +0xd token and +0x18 subtype, writing each
++0xc to the fixed BSS vector. e0096710/e00967aa resolve actual BSS
+objects using +0xc. e009701c's matching +0xd deletes grouped requests,
+not all requests belonging to a selected BSS. The offset-zero list is
+not the +0x2ac membership list; the latter still uses the vector at
++0xc and count at +0x10. Integration d24c27db extends the existing
+observer rather than adding a second owner. The prior fixture lacks
+offset-zero heads and cannot establish clean retirement.
+
+The HMLO metric timer e00425e8 has linked shape in 21 views, with the
+enable byte zero and global/per-band generations and source fields zero
+throughout. This physically corroborates the timer flag versus metric
+freshness distinction. Timer shape and clean reference snapshots do
+not establish callback execution or old-producer exclusion. No native
+association, MLO traffic or AP modification occurred.
+
+Asus evidence directories (under
+`/home/jan/analysis/mt7925-ftm-20261207/cnm-followup`):
+
+- `radio-request-owner-20261213-c8e2` — exact PP16 exports and findings;
+  manifest SHA256
+  8999eae42f66e764bce5a2deffb6c7885a8c0b34928a5c31fc9ec593beaf6874.
+- `radio-request-stock-20261213-c8e2` — original logs, read-only
+  sampler, exact stock kernel build receipts, restoration, and analyzer;
+  manifest SHA256
+  5b29ab894526ef043f69c4fdb94f5465227b2473a6bf322c0b9603f11388d32f.
+
+The analyzer projects the original equal phases into
+`cnm-request-wyse.txt`, using guard values established by pre/post
+checks. All other words are original observations. The stock
+boot/driver/firmware, managed disconnected status, admin UP and wired
+route/carrier were restored; the Wyse lease was released.
+
+## Metric freshness and source attribution
+
+e0028d26 returns 1 for timer-list membership, not for callback execution.
+The original RAM archive contains one linked timer at 0x02236be8,
+with neither the metric timer (0x02249cf8) nor state-delay timer
+(0x02249d14) linked. Its enable byte is zero despite both scheduling
+gates being one; this archive is separate from the stock/native
+diagnostic captures. The contract script checks the archived intrusive
+list and prints raw gate and generation values without treating them
+as live evidence.
+
+e0041fe6 increments the 32-bit collection generation 0x02249cdc
+(e0041ff4/e0042008), scans 20 original station entries, and stores the
+new generation at 0x02249b28 + 4 * raw band for the group/policy-qualified
+path (e0042078..e0042088). Its per-band store at 0x02249af8 contains
+candidate and WLAN indices (+0x22/+0x28, halfword stride) and raw RF
+value (+0x9c, word stride). e0040dcc maps exact raw frequency values
+to selectors 0..2; unknown maps to 3 and is skipped. The archive has
+zero collection and per-band generations. e0042400 is another caller:
+e0042458 sets GP+0x1b673 and e004245c calls collection with a3=1 before
+checking enable. A single generation change is not proof of periodic
+callback execution.
+
+Selector 1 independently finds the first eligible station for the raw
+band (e0040f3c..e0041026) and then formats shared per-band metrics.
+The producer scan can overwrite the band slot with a later candidate.
+Therefore its printed WLAN label alone cannot bind these shared metrics
+to that station. Require repeated correlated observations of generation,
+per-band source, original association, and measured traffic before
+using them as station telemetry or adapting policy.
+
+Exact read-only exports and commands are in the same Asus evidence
+directory; `metric-producer-decoded.txt` SHA256
+504a326b24e0c1fe5a7b6964f290c83be5bea1022a97dd55922929e1053552ac;
+`metric-binding-decoded.txt` SHA256
+aff52b4ceae20f9f05c5a7c551812288084770f99bc737214dc64d903b8068af.
+The evidence manifest digest is
+219106834859711f826a488bc23c89898b274a8801a41b1b6ae8cf63f8fb3263.
+
+## Deferred firmware request boundary
+
+The exact ROM queue paths reveal another ownership boundary. Timer callback
+e0066148 can allocate a 0x14-byte record from a kind-0 request, retaining
+BSS and token before ROM enqueue; the captured passive scans had kind-3
+requests and do not establish this callback branch executed. Host ingress,
+cancel and completion paths also enqueue separate records; one frees the
+original node before enqueue. ROM 008491ce enqueues at GP-0x1114 + 12*queue
+and 0084927c removes each node before dispatch. Queue 0 at 0x022116ec is
+empty in archived RAM, not a live scan observation. The 34-entry dispatch
+table at 0x0222c5e4 contains mixed kinds; a blanket request-layout decoder
+would be incorrect. The queue drain is called by normal WM/command paths,
+but neither empty lists nor an empty queue prove a dequeued producer
+cannot still emit. Keep the existing host event owner; require typed
+queue and execution-context qualification before claiming a complete fence.
+See `radio-request-owner-20261213-c8e2/deferred-findings.md` and separate
+`DEFERRED-SHA256SUMS` digest
+2f2dd1d679b3a7f419011072790d59a927fcc5dffd3d75c8b0334fb67b0ef07e.
+
+## Combined native qualification
+
+Source 2fac51df143c03e54f33710bcbfb7dafd7b02e18: 78 focused regressions,
+strict focused all-feature Clippy and exact Wyse x86_64 Kbuild/modpost
+pass. Adapter maximum frame 2040/2048 bytes, MT7925 1304 bytes and
+mac80211 1688 bytes; original prepared ABI manifest passes all 20 checks.
+Module SHA256 31b838ca7405dbed8eaa9e21a411215fa8e5791bb76450c415ab4e085131ff87.
+Receipts: `/home/jan/build/wireless-redox/quality/cnm-join-20261213-c8e2`.
+The static qualification does not authorize an associated native bind or
+prove original firmware producer retirement.
+
 Sources: [CNM event dispatch](https://app.notion.com/p/42af74be902081de8f71c5b07a70e414),
 [MCU timing correction](https://app.notion.com/p/42af74be9020815daaa7d94c453ab117),
 [diagnostic recovery](https://app.notion.com/p/42af74be902081748c50d8fba83a9896).
