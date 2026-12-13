@@ -28,12 +28,14 @@ fn observe(layout: Layout, bss: u8, registers: &Registers) -> Result<BssObservat
 }
 
 #[test]
-fn observed_radio_migration_and_bss_retirement() -> Result<(), ()> {
+fn observed_scheduler_references_and_bss_retirement() -> Result<(), ()> {
     let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
     for (phase, expected) in [
         ("BEFORE 1", [false, true, true, true]),
-        ("CONNECTED 1", [false, true, true, true]),
-        ("AFTER_SCAN 1", [true, false, true, true]),
+        // Both BSSes remain in the original fixed selector vector
+        // while the dynamic radio membership moves from 0 to 1.
+        ("CONNECTED 1", [false, false, true, true]),
+        ("AFTER_SCAN 1", [false, false, true, true]),
         ("DISCONNECTED 1", [false, true, true, true]),
         ("CONNECTED 2", [false, true, true, true]),
         ("DOWN", [true; 4]),
