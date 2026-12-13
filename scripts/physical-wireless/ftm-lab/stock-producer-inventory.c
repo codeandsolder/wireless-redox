@@ -196,7 +196,14 @@ struct arm_step {
     bool direct;
 };
 
-static const struct arm_step arm_steps[] = {
+/*
+ * These two exact baselines were independently captured on the same
+ * firmware image: after a PCI reset, and after the stock FTM exchange.
+ * The cold plan adds only the three ROM-proven field transitions
+ * that were already present in the warm profile. Never initialize
+ * the MCU's private workspace from the host.
+ */
+static const struct arm_step warm_steps[] = {
     {DMA0, 0xd803, 0xd001, true},
     {0x8308f114, 0x08000000, 0x08000004, false},
     {0x83080018, 0x200, 0x201, false},
@@ -204,13 +211,44 @@ static const struct arm_step arm_steps[] = {
     {RMAC0, 0x40d34d34, 0xe0d34d34, true},
 };
 
+static const struct arm_step cold_steps[] = {
+    {DMA0, 0xd803, 0xd001, true},
+    {0x820e506c, 0x40, 0x43, false},
+    {0x8308f114, 0x08000000, 0x08000004, false},
+    {0x83007254, 0x80000, 0x800f0, false},
+    {0x83080018, 0x200, 0x201, false},
+    {0x8308f114, 0x08000004, 0x08000084, false},
+    {0x820e5600, 0xb0f0f0f, 0xb0f0d0f, false},
+    {RMAC0, 0x20000000, 0xe0d34d34, true},
+};
+struct arm_profile {
+    const struct arm_step *steps;
+    unsigned int count;
+    u32 rmac, bb, receive, rmac600;
+};
+static const struct arm_profile warm_profile = {
+    warm_steps, ARRAY_SIZE(warm_steps), 0x40d34d34, 0x800f0, 0x43, 0xb0f0d0f,
+};
+static const struct arm_profile cold_profile = {
+    cold_steps, ARRAY_SIZE(cold_steps), 0x20000000, 0x80000, 0x40, 0xb0f0f0f,
+};
+static const struct arm_profile *arm_profile;
+
+/* These two independently observed receive-status bits are not an
+ * arming control; preserve them, never write a stale sampled value. */
+#define RMAC6C_STATUS 0x01010000u
+static u32 arm_mask(u32 address)
+{
+    return address == 0x820e506c ? ~RMAC6C_STATUS : U32_MAX;
+}
+
 struct arm_record {
     __le32 version, attempted, arm_rc, restore_rc;
     __le32 restored, recovery_required;
     __le32 arm_l1, arm_l2, arm_final_l1, arm_final_l2;
     __le32 restore_l1, restore_l2, restore_final_l1, restore_final_l2;
-    __le32 observed[ARRAY_SIZE(arm_steps)];
-    __le32 restored_words[ARRAY_SIZE(arm_steps)];
+    __le32 observed[ARRAY_SIZE(cold_steps)];
+    __le32 restored_words[ARRAY_SIZE(cold_steps)];
 };
 
 static struct arm_record arm_record;
@@ -232,20 +270,35 @@ static u32 arm_read(void __iomem *bar, u32 address, bool direct)
     return readl(bar + L2) == address ? readl(bar + WINDOW) : U32_MAX;
 }
 
+static bool arm_matches(void __iomem *bar, const struct arm_step *step,
+                        u32 expected)
+{
+    u32 observed = arm_read(bar, step->address, step->direct);
+    return observed != U32_MAX &&
+           (observed & arm_mask(step->address)) == expected;
+}
+
 static bool arm_write(void __iomem *bar, const struct arm_step *step,
                       u32 expected)
 {
+    u32 mask = arm_mask(step->address);
+    u32 observed = arm_read(bar, step->address, step->direct);
+    u32 value;
+    if (observed == U32_MAX ||
+        (observed & mask) != (expected == step->after ? step->before : step->after))
+        return false;
+    value = (observed & ~mask) | expected;
     if (step->direct) {
         /* Neither the arming nor restore value sets the W1C latch bit. */
-        writel(expected, bar + step->address);
+        writel(value, bar + step->address);
     } else {
         writel(step->address, bar + L2);
         readl(bar + L1);
         if (readl(bar + L2) != step->address)
             return false;
-        writel(expected, bar + WINDOW);
+        writel(value, bar + WINDOW);
     }
-    return arm_read(bar, step->address, step->direct) == expected;
+    return arm_matches(bar, step, expected);
 }
 
 static bool arm_authority(void __iomem *bar)
@@ -286,25 +339,33 @@ static int arm_capture(void *opaque)
     if (!arm_authority(bar))
         goto out;
     if (!t->restore) {
-        /* These fields are already correct in both stock pre-command
-         * controls. Do not gratuitously rewrite their other bits. */
-        if (arm_read(bar, 0x830a4448, false) != 0x7de ||
-            arm_read(bar, 0x83007254, false) != 0x800f0 ||
-            arm_read(bar, 0x820e506c, false) != 0x43 ||
-            arm_read(bar, 0x820e5600, false) != 0xb0f0d0f ||
+        u32 ready = readl(bar + RMAC0);
+        const struct arm_profile *profile =
+            ready == cold_profile.rmac ? &cold_profile :
+            ready == warm_profile.rmac ? &warm_profile : NULL;
+        if (!profile ||
+            arm_read(bar, 0x830a4448, false) != 0x7de ||
+            arm_read(bar, 0x83007254, false) != profile->bb ||
+            (arm_read(bar, 0x820e506c, false) & ~RMAC6C_STATUS) != profile->receive ||
+            arm_read(bar, 0x820e5600, false) != profile->rmac600 ||
             arm_read(bar, 0x820e53e4, false) != 0xfffe7eff ||
             arm_read(bar, 0x830a5e88, false) != 0x08000000 ||
             readl(bar + DMA0) != 0xd803 ||
-            readl(bar + RMAC0) != 0x40d34d34 ||
             arm_read(bar, 0x8308f114, false) != 0x08000000 ||
             arm_read(bar, 0x83080018, false) != 0x200)
             goto out;
-        for (n = 0; n < ARRAY_SIZE(arm_steps); ++n) {
-            const struct arm_step *step = &arm_steps[n];
+        arm_profile = profile;
+        if (le32_to_cpu(samples[0].words[1]) != profile->rmac ||
+            le32_to_cpu(samples[0].words[8]) != profile->bb ||
+            (le32_to_cpu(samples[0].words[10]) & ~RMAC6C_STATUS) != profile->receive ||
+            le32_to_cpu(samples[0].words[11]) != profile->rmac600)
+            goto out;
+        for (n = 0; n < arm_profile->count; ++n) {
+            const struct arm_step *step = &arm_profile->steps[n];
             if (!arm_authority(bar) ||
                 readl(bar + DMA0) != (n ? 0xd001 : 0xd803) ||
-                readl(bar + RMAC0) != 0x40d34d34 ||
-                arm_read(bar, step->address, step->direct) != step->before)
+                readl(bar + RMAC0) != arm_profile->rmac ||
+                !arm_matches(bar, step, step->before))
                 goto out;
             /* Journal before the potentially ambiguous posted write. */
             arm_record.attempted = cpu_to_le32(n + 1);
@@ -316,16 +377,18 @@ static int arm_capture(void *opaque)
         }
     } else {
         while (n) {
-            const struct arm_step *step = &arm_steps[n-1];
+            const struct arm_step *step = &arm_profile->steps[n-1];
             u32 observed;
             if (!arm_authority(bar) ||
                 (n > 1 && readl(bar + DMA0) != 0xd001) ||
-                (n < ARRAY_SIZE(arm_steps) &&
-                 readl(bar + RMAC0) != 0x40d34d34))
+                (n < arm_profile->count &&
+                 readl(bar + RMAC0) != arm_profile->rmac))
                 goto out;
             observed = arm_read(bar, step->address, step->direct);
-            if (observed != step->before &&
-                (observed != step->after || !arm_write(bar, step, step->before))) {
+            if (observed == U32_MAX ||
+                ((observed & arm_mask(step->address)) != step->before &&
+                 ((observed & arm_mask(step->address)) != step->after ||
+                  !arm_write(bar, step, step->before)))) {
                 rc = -EIO;
                 goto out;
             }
@@ -335,7 +398,10 @@ static int arm_capture(void *opaque)
     }
     if (!arm_authority(bar) ||
         readl(bar + DMA0) != (t->restore ? 0xd803 : 0xd001) ||
-        readl(bar + RMAC0) != (t->restore ? 0x40d34d34 : 0xe0d34d34) ||
+        readl(bar + RMAC0) != (t->restore ? arm_profile->rmac : 0xe0d34d34) ||
+        arm_read(bar, 0x83007254, false) != (t->restore ? arm_profile->bb : 0x800f0) ||
+        (arm_read(bar, 0x820e506c, false) & ~RMAC6C_STATUS) != (t->restore ? arm_profile->receive : 0x43) ||
+        arm_read(bar, 0x820e5600, false) != (t->restore ? arm_profile->rmac600 : 0xb0f0d0f) ||
         arm_read(bar, 0x8308f114, false) !=
             (t->restore ? 0x08000000 : 0x08000084) ||
         arm_read(bar, 0x83080018, false) !=
@@ -369,14 +435,17 @@ static bool arm_sample(const struct fast_record *sample, bool armed)
 {
     const __le32 *w = sample->words;
     u32 dma = armed ? 0xd001 : 0xd803;
-    u32 rmac = armed ? 0xe0d34d34 : 0x40d34d34;
+    u32 rmac = armed ? 0xe0d34d34 : arm_profile->rmac;
 
     return le32_to_cpu(w[0]) == dma && le32_to_cpu(w[35]) == dma &&
            le32_to_cpu(w[1]) == rmac && le32_to_cpu(w[36]) == rmac &&
            !w[2] && !w[3] && !w[33] && !w[34] &&
            le32_to_cpu(w[4]) == 1 && le32_to_cpu(w[5]) == 255 &&
            le32_to_cpu(w[7]) == (armed ? 0x08000084 : 0x08000000) &&
+           le32_to_cpu(w[8]) == (armed ? 0x800f0 : arm_profile->bb) &&
            le32_to_cpu(w[9]) == (armed ? 0x201 : 0x200) &&
+           (le32_to_cpu(w[10]) & ~RMAC6C_STATUS) == (armed ? 0x43 : arm_profile->receive) &&
+           le32_to_cpu(w[11]) == (armed ? 0xb0f0d0f : arm_profile->rmac600) &&
            !w[17] && !w[31] &&
            !(le32_to_cpu(w[18]) & 0xff0000) &&
            !(le32_to_cpu(w[32]) & 0xff0000) &&
@@ -518,7 +587,7 @@ static int run_exchange(struct mt76_dev *mdev, void __iomem *bar)
     }
     if (arm_idle) {
         int arm_rc, restore_rc = 0;
-        arm_record.version = cpu_to_le32(1);
+        arm_record.version = cpu_to_le32(2);
         response_blob.size = 0;
         arm_rc = run_arm(bar, false);
         arm_record.arm_rc = cpu_to_le32(arm_rc);

@@ -58,6 +58,41 @@ def summarize(rows):
         "coherent_filters": dict(Counter(str(r["filter"]) for r in stable)),
     }
 
+# Immutable physical evidence retains its original receipt layout.
+# Version 2 extends the same journal to eight steps for a fresh boot.
+WARM_BEFORE = (0xd803, 0x08000000, 0x200, 0x08000004, 0x40d34d34)
+WARM_AFTER = (0xd001, 0x08000004, 0x201, 0x08000084, 0xe0d34d34)
+COLD_BEFORE = (0xd803, 0x40, 0x08000000, 0x80000, 0x200, 0x08000004, 0xb0f0f0f, 0x20000000)
+COLD_AFTER = (0xd001, 0x43, 0x08000004, 0x800f0, 0x201, 0x08000084, 0xb0f0d0f, 0xe0d34d34)
+
+def arm_journal(data, baseline):
+    version = struct.unpack_from("<I", data)[0]
+    count = {1: 5, 2: 8}.get(version)
+    if count is None:
+        raise ValueError("unrecognized arming receipt")
+    receipt = struct.unpack(f"<IIii{10+2*count}I", data)
+    cold = baseline[1] == 0x20000000
+    before, after = (COLD_BEFORE, COLD_AFTER) if cold else (WARM_BEFORE, WARM_AFTER)
+    if cold and version != 2:
+        raise ValueError("cold profile requires extended journal")
+    original = (0x20000000, 0x80000, 0x40, 0xb0f0f0f) if cold else (0x40d34d34, 0x800f0, 0x43, 0xb0f0d0f)
+    if (baseline[1], baseline[8], baseline[10] & ~0x01010000, baseline[11]) != original:
+        raise ValueError("wrong arming baseline")
+    expected = list(baseline)
+    if (baseline[0], baseline[4], baseline[5], baseline[7], baseline[9]) != (0xd803, 1, 255, 0x08000000, 0x200):
+        raise ValueError("wrong pre-arm control")
+    expected[0] = expected[35] = 0xd001
+    expected[1] = expected[36] = 0xe0d34d34
+    expected[7], expected[8], expected[9], expected[10], expected[11] = 0x08000084, 0x800f0, 0x201, 0x43, 0xb0f0d0f
+    if receipt[1] != len(before) or receipt[2] != 0:
+        raise ValueError(f"unqualified arming journal: {receipt[:6]}")
+    if receipt[6:8] != receipt[8:10] or receipt[14:14+len(after)] != after or any(receipt[14+len(after):14+count]):
+        raise ValueError("unverified arm writes or remap")
+    if receipt[4] and (receipt[3] or receipt[10:12] != receipt[12:14] or
+                        receipt[14+count:14+count+len(before)] != before or any(receipt[14+count+len(before):])):
+        raise ValueError("unverified reverse writes")
+    return receipt, cold, expected
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
@@ -79,16 +114,10 @@ def main():
     arm = p/"arm-receipt.bin"
     arm_result = None
     if arm.exists() and not host.exists():
-        receipt = struct.unpack("<IIii20I", arm.read_bytes())
-        version, attempted, arm_rc, restore_rc, restored, recovery = receipt[:6]
-        if (version, attempted, arm_rc, restore_rc, restored, recovery) != (1, 5, 0, 0, 1, 0):
+        baseline = RECORD.unpack_from(raw)[2:]
+        receipt, cold, expected = arm_journal(arm.read_bytes(), baseline)
+        if receipt[4:6] != (1, 0):
             raise ValueError(f"idle arming incomplete: {receipt[:6]}")
-        if receipt[6:8] != receipt[8:10] or receipt[10:12] != receipt[12:14]:
-            raise ValueError("remap restoration mismatch")
-        if receipt[14:19] != (0xd001, 0x08000004, 0x201, 0x08000084, 0xe0d34d34):
-            raise ValueError("arming write readback mismatch")
-        if receipt[19:24] != (0xd803, 0x08000000, 0x200, 0x08000004, 0x40d34d34):
-            raise ValueError("reverse write readback mismatch")
         summary = list(re.finditer(r"ftm_active: arm_idle rc=0 restore=0 samples=(\d+) capture_error=0 recovery=0", log))
         if not summary or (p/"response.bin").stat().st_size != 0:
             raise ValueError("missing idle-only control receipt")
@@ -97,15 +126,7 @@ def main():
         after = list(RECORD.iter_unpack((p/"arm-after.bin").read_bytes()))
         if len(observed) != 64 or len(after) != 1 or observed[-1][1] > after[0][0]:
             raise ValueError("wrong arming or restoration sample extent")
-        baseline = observed[0][2:]
         restored_words = after[0][2:]
-        expected = list(baseline)
-        if (baseline[0], baseline[1], baseline[4], baseline[5], baseline[7], baseline[9]) != (0xd803, 0x40d34d34, 1, 255, 0x08000000, 0x200):
-            raise ValueError("wrong pre-arm control")
-        expected[0] = expected[35] = 0xd001
-        expected[1] = expected[36] = 0xe0d34d34
-        expected[7] = 0x08000084
-        expected[9] = 0x201
         # Stock state-6 and post-idle captures independently establish
         # RMAC+0x6c bits 16/24 as changing receive status, not arming fields.
         # All other bits of this and every other register must still match.
@@ -116,7 +137,8 @@ def main():
             for i, word in enumerate(sample[2:])
         ):
             raise ValueError("armed observation differed from exact expected fields")
-        if restored_words != baseline:
+        if any((a ^ b) & ~(0x01010000 if cold and i == 10 else 0)
+               for i, (a, b) in enumerate(zip(restored_words, baseline))):
             raise ValueError("restored observation differed from baseline")
         if not all(row["coherent"] for row in rows):
             raise ValueError("incoherent armed observations")
@@ -130,11 +152,19 @@ def main():
                 {"register": "0x83080018", "before": "0x200", "after": "0x201"},
                 {"register": "WF_RMAC+0x60", "before": "0x40d34d34", "after": "0xe0d34d34"},
             ],
-            "full_restored_snapshot_equal": True,
+            "full_restored_snapshot_equal": restored_words == baseline,
             "rmac6c_live_status": dict(Counter(hex(sample[12]) for sample in observed[1:])),
             "receipt_sha256": hashlib.sha256(arm.read_bytes()).hexdigest(),
             "restored_snapshot_sha256": hashlib.sha256((p/"arm-after.bin").read_bytes()).hexdigest(),
         }
+        if cold:
+            arm_result["profile"] = "cold"
+            arm_result["changes"] += [
+                {"register": "0x820e506c", "before": "0x40", "after": "0x43"},
+                {"register": "0x83007254", "before": "0x80000", "after": "0x800f0"},
+                {"register": "0x820e5600", "before": "0xb0f0f0f", "after": "0xb0f0d0f"},
+            ]
+            arm_result["changes"][3]["before"] = "0x20000000"
     elif host.exists():
         host_log = host.read_text()
         window = re.search(r"host_window_ns=(\d+)", host_log)
@@ -209,19 +239,12 @@ def main():
     if host_result is not None:
         result["host_action"] = host_result
     if arm.exists() and host_result is not None:
-        receipt = struct.unpack("<IIii20I", arm.read_bytes())
-        version, attempted, arm_rc, restore_rc, restored, recovery = receipt[:6]
-        if (version, attempted, arm_rc) != (1, 5, 0) or (restored, recovery) not in ((1, 0), (0, 1)):
-            raise ValueError(f"unqualified arming journal: {receipt[:6]}")
-        if receipt[6:8] != receipt[8:10] or receipt[14:19] != (0xd001, 0x08000004, 0x201, 0x08000084, 0xe0d34d34):
-            raise ValueError("unverified arm writes or remap")
-        if restored and (restore_rc or receipt[10:12] != receipt[12:14] or
-                         receipt[19:24] != (0xd803, 0x08000000, 0x200, 0x08000004, 0x40d34d34)):
-            raise ValueError("unverified reverse writes")
         observed = list(RECORD.iter_unpack(raw))
         before = observed[0][2:]
-        if (before[0], before[1], before[4], before[5], before[7], before[9]) != (0xd803, 0x40d34d34, 1, 255, 0x08000000, 0x200):
-            raise ValueError("wrong pre-arm control")
+        receipt, cold, expected = arm_journal(arm.read_bytes(), before)
+        restored, recovery = receipt[4:6]
+        if (restored, recovery) not in ((1, 0), (0, 1)):
+            raise ValueError(f"unqualified arming journal: {receipt[:6]}")
         for sample in observed[1:]:
             v = sample[2:]
             if v[0] != 0xd001 or v[35] != 0xd001 or v[1] not in (0xe0d34d34, 0xf0d34d34) or v[36] not in (0xe0d34d34, 0xf0d34d34):
