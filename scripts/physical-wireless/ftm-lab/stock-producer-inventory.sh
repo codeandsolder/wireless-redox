@@ -6,8 +6,11 @@ cd "${2:?exact lab inventory directory required}"
 # Fixed ordinary associated HT20 responder experiment; read-only host
 # inventory, original stock firmware request and completion.
 mode=normal; channel=6; freq=2437; frames="${1:-16}"; delta=255; mask=0; value=0
-host_action=0
-if [[ "$frames" == host ]]; then
+host_action=0; arm_idle=0
+if [[ "$frames" == arm-idle ]]; then
+    arm_idle=1; frames=1; mode=arm-idle
+    [[ $# == 3 ]]
+elif [[ "$frames" == host ]]; then
     host_action=1; frames=8; delta=100
     [[ $# == 5 && -r "$4" && -r "$5" ]]
 else
@@ -135,6 +138,10 @@ rg -q "x86 ISA needed: x86-64-baseline$" "$out/host-helper-isa.txt"
 wyse "sha256sum $remote/host-ftm-request" | cut -d' ' -f1 >"$out/host-helper-sha256.txt"
 runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/run-host-action.sh'" <"$script_dir/run-host-action.sh"
 wyse "bash $remote/run-host-action.sh $remote" | tee "$out/host-action.txt"
+elif [[ $arm_idle == 1 ]]; then
+    wyse "sudo -n insmod $remote/ftm_active_fast.ko arm_idle=1"
+    wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/arm-receipt' >"$out/arm-receipt.bin"
+    wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/arm-after' >"$out/arm-after.bin"
 else
     wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta"
 fi

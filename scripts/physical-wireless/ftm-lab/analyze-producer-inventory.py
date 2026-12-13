@@ -76,7 +76,57 @@ def main():
     rows = records(raw)
     host = p/"host-action.txt"
     host_result = None
-    if host.exists():
+    arm = p/"arm-receipt.bin"
+    arm_result = None
+    if arm.exists():
+        receipt = struct.unpack("<IIii20I", arm.read_bytes())
+        version, attempted, arm_rc, restore_rc, restored, recovery = receipt[:6]
+        if (version, attempted, arm_rc, restore_rc, restored, recovery) != (1, 5, 0, 0, 1, 0):
+            raise ValueError(f"idle arming incomplete: {receipt[:6]}")
+        if receipt[6:8] != receipt[8:10] or receipt[10:12] != receipt[12:14]:
+            raise ValueError("remap restoration mismatch")
+        if receipt[14:19] != (0xd001, 0x08000004, 0x201, 0x08000084, 0xe0d34d34):
+            raise ValueError("arming write readback mismatch")
+        if receipt[19:24] != (0xd803, 0x08000000, 0x200, 0x08000004, 0x40d34d34):
+            raise ValueError("reverse write readback mismatch")
+        summary = list(re.finditer(r"ftm_active: arm_idle rc=0 restore=0 samples=(\d+) capture_error=0 recovery=0", log))
+        if not summary or (p/"response.bin").stat().st_size != 0:
+            raise ValueError("missing idle-only control receipt")
+        status = summary[-1]
+        observed = list(RECORD.iter_unpack(raw))
+        after = list(RECORD.iter_unpack((p/"arm-after.bin").read_bytes()))
+        if len(observed) != 64 or len(after) != 1 or observed[-1][1] > after[0][0]:
+            raise ValueError("wrong arming or restoration sample extent")
+        baseline = observed[0][2:]
+        restored_words = after[0][2:]
+        expected = list(baseline)
+        if (baseline[0], baseline[1], baseline[4], baseline[5], baseline[7], baseline[9]) != (0xd803, 0x40d34d34, 1, 255, 0x08000000, 0x200):
+            raise ValueError("wrong pre-arm control")
+        expected[0] = expected[35] = 0xd001
+        expected[1] = expected[36] = 0xe0d34d34
+        expected[7] = 0x08000084
+        expected[9] = 0x201
+        if not all(sample[2:] == tuple(expected) for sample in observed[1:]):
+            raise ValueError("armed observation differed from exact expected fields")
+        if restored_words != baseline:
+            raise ValueError("restored observation differed from baseline")
+        if not all(row["coherent"] for row in rows):
+            raise ValueError("incoherent armed observations")
+        send, reply = observed[0][1], observed[-1][1]
+        arm_result = {
+            "armed_samples": len(observed) - 1,
+            "armed_window_ns": observed[-1][1] - observed[1][0],
+            "changes": [
+                {"register": "WF_DMA+0x1c", "before": "0xd803", "after": "0xd001"},
+                {"register": "0x8308f114", "before": "0x08000000", "after": "0x08000084"},
+                {"register": "0x83080018", "before": "0x200", "after": "0x201"},
+                {"register": "WF_RMAC+0x60", "before": "0x40d34d34", "after": "0xe0d34d34"},
+            ],
+            "full_restored_snapshot_equal": True,
+            "receipt_sha256": hashlib.sha256(arm.read_bytes()).hexdigest(),
+            "restored_snapshot_sha256": hashlib.sha256((p/"arm-after.bin").read_bytes()).hexdigest(),
+        }
+    elif host.exists():
         host_log = host.read_text()
         window = re.search(r"host_window_ns=(\d+)", host_log)
         match = re.search(r"host_send_ns=(\d+)\nhost_done_ns=(\d+) reply=(\d+) netlink_ack=(\d+) cookie=(\d+) tx_status=(\d+) status_cookie=(\d+) ack=(\d+) error=(-?\d+)", host_log)
@@ -140,6 +190,11 @@ def main():
         "post_idle": summarize([r for r in rows if r["start"] >= reply and r["state"] == 1 and r["peer"] == 255]),
         "limitation": "Bracket-coherent observations are sampled values, not an MCU/DMA exclusion fence.",
     }
+    if arm_result is not None:
+        if any(deltas.values()):
+            raise ValueError("unexpected responder activity in idle-only experiment")
+        result["arm_idle"] = arm_result
+        result.pop("command_duration_ns")
     if host_result is not None:
         result["host_action"] = host_result
     if (p/"host-rxd.bin").exists():

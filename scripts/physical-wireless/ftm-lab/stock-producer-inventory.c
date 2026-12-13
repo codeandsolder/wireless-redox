@@ -46,6 +46,8 @@ struct fast_record {
 };
 static struct snapshot baseline;
 static struct fast_record samples[MAX_SAMPLES];
+static struct fast_record arm_after;
+static struct debugfs_blob_wrapper arm_after_blob = { .data = &arm_after, .size = sizeof(arm_after) };
 static unsigned int sample_count;
 static int sample_error;
 static DECLARE_COMPLETION(sample_done);
@@ -56,6 +58,8 @@ static u8 response[336];
 static struct debugfs_blob_wrapper response_blob = { .data = response };
 static const u8 peer_mac[6] = {0x08,0x5b,0xd6,0x35,0x2e,0x2e};
 static bool host_action;
+static bool arm_idle;
+module_param(arm_idle, bool, 0400);
 module_param(host_action, bool, 0400);
 static unsigned int frame_count = 8;
 static unsigned int min_delta = 100;
@@ -180,11 +184,218 @@ static int fast_capture(void *opaque)
     return readl(t->bar + L1) == l1 && readl(t->bar + L2) == l2 ? 0 : -EIO;
 }
 
+/*
+ * Diagnostic-only reversible idle arming control, never a firmware
+ * session, producer fence, or timing-report retirement. Exact values
+ * come from the original ROM paths and stock positive/negative control.
+ * No request is sent in this mode. Keep the route until every gate
+ * has been restored; do not acknowledge any unexpected held latch.
+ */
+struct arm_step {
+    u32 address, before, after;
+    bool direct;
+};
+
+static const struct arm_step arm_steps[] = {
+    {DMA0, 0xd803, 0xd001, true},
+    {0x8308f114, 0x08000000, 0x08000004, false},
+    {0x83080018, 0x200, 0x201, false},
+    {0x8308f114, 0x08000004, 0x08000084, false},
+    {RMAC0, 0x40d34d34, 0xe0d34d34, true},
+};
+
+struct arm_record {
+    __le32 version, attempted, arm_rc, restore_rc;
+    __le32 restored, recovery_required;
+    __le32 arm_l1, arm_l2, arm_final_l1, arm_final_l2;
+    __le32 restore_l1, restore_l2, restore_final_l1, restore_final_l2;
+    __le32 observed[ARRAY_SIZE(arm_steps)];
+    __le32 restored_words[ARRAY_SIZE(arm_steps)];
+};
+
+static struct arm_record arm_record;
+static struct debugfs_blob_wrapper arm_blob = {
+    .data = &arm_record, .size = sizeof(arm_record),
+};
+
+struct arm_transfer {
+    void __iomem *bar;
+    bool restore;
+};
+
+static u32 arm_read(void __iomem *bar, u32 address, bool direct)
+{
+    if (direct)
+        return readl(bar + address);
+    writel(address, bar + L2);
+    readl(bar + L1);
+    return readl(bar + L2) == address ? readl(bar + WINDOW) : U32_MAX;
+}
+
+static bool arm_write(void __iomem *bar, const struct arm_step *step,
+                      u32 expected)
+{
+    if (step->direct) {
+        /* Neither the arming nor restore value sets the W1C latch bit. */
+        writel(expected, bar + step->address);
+    } else {
+        writel(step->address, bar + L2);
+        readl(bar + L1);
+        if (readl(bar + L2) != step->address)
+            return false;
+        writel(expected, bar + WINDOW);
+    }
+    return arm_read(bar, step->address, step->direct) == expected;
+}
+
+static bool arm_authority(void __iomem *bar)
+{
+    return arm_read(bar, STATE, false) == 1 &&
+           arm_read(bar, STATE+4, false) == 255 &&
+           !arm_read(bar, 0x02264f88, false) &&
+           !arm_read(bar, 0x02264f8c, false) &&
+           !(arm_read(bar, 0x02239d60, false) & 0xff) &&
+           !(arm_read(bar, 0x02239d6c, false) & 0xff0000) &&
+           !arm_read(bar, 0x0225d93c, false) &&
+           !(arm_read(bar, 0x0225d95c, false) & 0xff0000) &&
+           !(readl(bar + RMAC0) & BIT(28));
+}
+
+static int arm_capture(void *opaque)
+{
+    struct arm_transfer *t = opaque;
+    void __iomem *bar = t->bar;
+    u32 l1 = readl(bar + L1), l2 = readl(bar + L2);
+    unsigned int n = le32_to_cpu(arm_record.attempted);
+    int rc = -EBUSY;
+
+    if (l1 == U32_MAX || l2 == U32_MAX)
+        goto uncertain;
+    if (t->restore) {
+        arm_record.restore_l1 = cpu_to_le32(l1);
+        arm_record.restore_l2 = cpu_to_le32(l2);
+    } else {
+        arm_record.arm_l1 = cpu_to_le32(l1);
+        arm_record.arm_l2 = cpu_to_le32(l2);
+    }
+    writel((l1 & 0x0000ffff) | L2_BASE, bar + L1);
+    if (readl(bar + L1) != ((l1 & 0x0000ffff) | L2_BASE)) {
+        rc = -EIO;
+        goto out;
+    }
+    if (!arm_authority(bar))
+        goto out;
+    if (!t->restore) {
+        /* These fields are already correct in both stock pre-command
+         * controls. Do not gratuitously rewrite their other bits. */
+        if (arm_read(bar, 0x830a4448, false) != 0x7de ||
+            arm_read(bar, 0x83007254, false) != 0x800f0 ||
+            arm_read(bar, 0x820e506c, false) != 0x43 ||
+            arm_read(bar, 0x820e5600, false) != 0xb0f0d0f ||
+            arm_read(bar, 0x820e53e4, false) != 0xfffe7eff ||
+            arm_read(bar, 0x830a5e88, false) != 0x08000000 ||
+            readl(bar + DMA0) != 0xd803 ||
+            readl(bar + RMAC0) != 0x40d34d34 ||
+            arm_read(bar, 0x8308f114, false) != 0x08000000 ||
+            arm_read(bar, 0x83080018, false) != 0x200)
+            goto out;
+        for (n = 0; n < ARRAY_SIZE(arm_steps); ++n) {
+            const struct arm_step *step = &arm_steps[n];
+            if (!arm_authority(bar) ||
+                readl(bar + DMA0) != (n ? 0xd001 : 0xd803) ||
+                readl(bar + RMAC0) != 0x40d34d34 ||
+                arm_read(bar, step->address, step->direct) != step->before)
+                goto out;
+            /* Journal before the potentially ambiguous posted write. */
+            arm_record.attempted = cpu_to_le32(n + 1);
+            if (!arm_write(bar, step, step->after)) {
+                rc = -EIO;
+                goto out;
+            }
+            arm_record.observed[n] = cpu_to_le32(step->after);
+        }
+    } else {
+        while (n) {
+            const struct arm_step *step = &arm_steps[n-1];
+            u32 observed;
+            if (!arm_authority(bar) ||
+                (n > 1 && readl(bar + DMA0) != 0xd001) ||
+                (n < ARRAY_SIZE(arm_steps) &&
+                 readl(bar + RMAC0) != 0x40d34d34))
+                goto out;
+            observed = arm_read(bar, step->address, step->direct);
+            if (observed != step->before &&
+                (observed != step->after || !arm_write(bar, step, step->before))) {
+                rc = -EIO;
+                goto out;
+            }
+            arm_record.restored_words[n-1] = cpu_to_le32(step->before);
+            --n;
+        }
+    }
+    if (!arm_authority(bar) ||
+        readl(bar + DMA0) != (t->restore ? 0xd803 : 0xd001) ||
+        readl(bar + RMAC0) != (t->restore ? 0x40d34d34 : 0xe0d34d34) ||
+        arm_read(bar, 0x8308f114, false) !=
+            (t->restore ? 0x08000000 : 0x08000084) ||
+        arm_read(bar, 0x83080018, false) !=
+            (t->restore ? 0x200 : 0x201))
+        goto out;
+    rc = 0;
+out:
+    writel(l2, bar + L2);
+    writel(l1, bar + L1);
+    {
+        u32 final_l1 = readl(bar + L1), final_l2 = readl(bar + L2);
+        if (t->restore) {
+            arm_record.restore_final_l1 = cpu_to_le32(final_l1);
+            arm_record.restore_final_l2 = cpu_to_le32(final_l2);
+        } else {
+            arm_record.arm_final_l1 = cpu_to_le32(final_l1);
+            arm_record.arm_final_l2 = cpu_to_le32(final_l2);
+        }
+        if (final_l1 != l1 || final_l2 != l2)
+            goto uncertain;
+    }
+    if (t->restore && !rc)
+        arm_record.restored = cpu_to_le32(1);
+    return rc;
+uncertain:
+    arm_record.recovery_required = cpu_to_le32(1);
+    return -EIO;
+}
+
+static bool arm_sample(const struct fast_record *sample, bool armed)
+{
+    const __le32 *w = sample->words;
+    u32 dma = armed ? 0xd001 : 0xd803;
+    u32 rmac = armed ? 0xe0d34d34 : 0x40d34d34;
+
+    return le32_to_cpu(w[0]) == dma && le32_to_cpu(w[35]) == dma &&
+           le32_to_cpu(w[1]) == rmac && le32_to_cpu(w[36]) == rmac &&
+           !w[2] && !w[3] && !w[33] && !w[34] &&
+           le32_to_cpu(w[4]) == 1 && le32_to_cpu(w[5]) == 255 &&
+           le32_to_cpu(w[7]) == (armed ? 0x08000084 : 0x08000000) &&
+           le32_to_cpu(w[9]) == (armed ? 0x201 : 0x200) &&
+           !w[17] && !w[31] &&
+           !(le32_to_cpu(w[18]) & 0xff0000) &&
+           !(le32_to_cpu(w[32]) & 0xff0000) &&
+           !(le32_to_cpu(w[24]) & 0xff) &&
+           !(le32_to_cpu(w[27]) & 0xff0000) &&
+           le32_to_cpu(w[14]) == 0x08000000;
+}
+
+static int run_arm(void __iomem *bar, bool restore)
+{
+    struct arm_transfer t = { .bar = bar, .restore = restore };
+    return stop_machine(arm_capture, &t, NULL);
+}
+
 static int sampler(void *opaque)
 {
     void __iomem *bar = opaque;
     unsigned int n;
-    for (n = 1; n < MAX_SAMPLES && !kthread_should_stop(); ++n) {
+    for (n = 1; n < (arm_idle ? 64 : MAX_SAMPLES) && !kthread_should_stop(); ++n) {
         struct fast_transfer t = { .bar = bar, .out = &samples[n] };
         sample_error = stop_machine(fast_capture, &t, NULL);
         if (sample_error)
@@ -210,7 +421,7 @@ static int run_exchange(struct mt76_dev *mdev, void __iomem *bar)
     int rc, length;
     char command[80];
     static_assert(sizeof(struct chip_request) == 336);
-    if (!frame_count || frame_count > 31 || !min_delta || min_delta > 255)
+    if ((host_action && arm_idle) || !frame_count || frame_count > 31 || !min_delta || min_delta > 255)
         return -EINVAL;
     length = scnprintf(command, sizeof(command),
                        "ftm 0 08:5b:d6:35:2e:2e 2 1 9 1 %u %u", frame_count, min_delta);
@@ -232,6 +443,59 @@ static int run_exchange(struct mt76_dev *mdev, void __iomem *bar)
         if (rc)
             return rc;
         sample_count = 1;
+    }
+    if (arm_idle) {
+        int arm_rc, restore_rc = 0;
+        arm_record.version = cpu_to_le32(1);
+        response_blob.size = 0;
+        arm_rc = run_arm(bar, false);
+        arm_record.arm_rc = cpu_to_le32(arm_rc);
+        if (!arm_rc) {
+            task = kthread_run(sampler, bar, "ftm_lab_capture");
+            if (IS_ERR(task)) {
+                sample_error = PTR_ERR(task);
+            } else {
+                unsigned int n;
+                bool completed = wait_for_completion_timeout(&sample_done,
+                                                msecs_to_jiffies(1000));
+                kthread_stop(task);
+                if (sample_error)
+                    arm_record.recovery_required = cpu_to_le32(1);
+                else if (!completed)
+                    sample_error = -ETIMEDOUT;
+                /* Any observation of an unexpected producer or latch
+                 * invalidates retirement even if it later disappears. */
+                for (n = 1; n < sample_count; ++n) {
+                    if (!arm_sample(&samples[n], true)) {
+                        arm_record.recovery_required = cpu_to_le32(1);
+                        sample_error = -EIO;
+                        break;
+                    }
+                }
+            }
+        }
+        /* Never restore an uncertain remap or clear an unowned report.
+         * The hardware lease owner must persist a recovery hold instead. */
+        if (le32_to_cpu(arm_record.attempted) &&
+            !le32_to_cpu(arm_record.recovery_required))
+            restore_rc = run_arm(bar, true);
+        if (restore_rc || (le32_to_cpu(arm_record.attempted) &&
+                           !le32_to_cpu(arm_record.restored)))
+            arm_record.recovery_required = cpu_to_le32(1);
+        if (le32_to_cpu(arm_record.restored)) {
+            struct fast_transfer after = { .bar = bar, .out = &arm_after };
+            int rc_after = stop_machine(fast_capture, &after, NULL);
+            if (rc_after || !arm_sample(&arm_after, false)) {
+                arm_record.recovery_required = cpu_to_le32(1);
+                arm_record.restored = 0;
+                restore_rc = rc_after ? rc_after : -EIO;
+            }
+        }
+        arm_record.restore_rc = cpu_to_le32(restore_rc);
+        pr_info("ftm_active: arm_idle rc=%d restore=%d samples=%u capture_error=%d recovery=%u\n",
+                arm_rc, restore_rc, sample_count, sample_error,
+                le32_to_cpu(arm_record.recovery_required));
+        return 0; /* Preserve even failed journal for hardware owner. */
     }
     memcpy(req.config.data, command, length + 1);
     task = kthread_run(sampler, bar, "ftm_lab_capture");
@@ -335,6 +599,10 @@ unlock:
     debugfs_create_blob("bytes", 0400, root, &blob);
     debugfs_create_blob("baseline", 0400, root, &baseline_blob);
     debugfs_create_blob("response", 0400, root, &response_blob);
+    if (arm_idle) {
+        debugfs_create_blob("arm-receipt", 0400, root, &arm_blob);
+        debugfs_create_blob("arm-after", 0400, root, &arm_after_blob);
+    }
     return 0;
 }
 static void __exit ftm_live_exit(void) { debugfs_remove_recursive(root); }
