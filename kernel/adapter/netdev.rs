@@ -10,6 +10,7 @@
 use core::{
     num::{NonZeroU64, NonZeroUsize},
     ptr::NonNull,
+    sync::atomic::{AtomicU64, Ordering},
 };
 use kernel::{
     bindings::{net_device, sk_buff},
@@ -19,7 +20,7 @@ use kernel::{
 };
 use wireless_cfg80211::{
     dispatch,
-    endpoint::{self, Activation, ClosedActivation, Queue, Rejected},
+    endpoint::{self, Activation, ClosedActivation, Queue, Rejected, RetryWhen},
 };
 
 use super::{
@@ -33,12 +34,12 @@ pub(super) struct Callbacks {
     stop: unsafe extern "C" fn(*const c_void, *mut net_device),
     renamed: unsafe extern "C" fn(*const c_void, *mut net_device, *const [u8; 16]),
     xmit: unsafe extern "C" fn(*const c_void, *mut net_device, *mut sk_buff) -> bool,
+    tx_stats: unsafe extern "C" fn(*const c_void, *mut TxSnapshot),
 }
 
 unsafe extern "C" {
     fn wireless_redox_netdev_queue(dev: *mut net_device, writable: bool);
     fn wireless_redox_netdev_carrier(dev: *mut net_device, connected: bool);
-    fn wireless_redox_netdev_tx_result(dev: *mut net_device, bytes: u32, accepted: bool);
     fn wireless_redox_netdev_rx_result(dev: *mut net_device, bytes: u32, accepted: bool);
 }
 
@@ -60,23 +61,58 @@ impl Device {
         // SAFETY: the interface remains live through the transition.
         unsafe { wireless_redox_netdev_carrier(self.0.as_ptr(), connected) };
     }
+}
 
-    fn tx_result(self, bytes: u32, accepted: bool) {
-        // SAFETY: the original netdev remains live until worker join.
-        unsafe { wireless_redox_netdev_tx_result(self.0.as_ptr(), bytes, accepted) };
+/// Original netdev lifetime counters, independent of the Linux device
+/// pointer. A shared station can retire its last packet after unregister
+/// without dereferencing a freed netdev or pinning its registration.
+#[derive(Default)]
+pub(crate) struct TxStats {
+    packets: AtomicU64,
+    bytes: AtomicU64,
+    dropped: AtomicU64,
+}
+
+#[repr(C)]
+struct TxSnapshot {
+    packets: u64,
+    bytes: u64,
+    dropped: u64,
+}
+
+impl TxStats {
+    pub(crate) fn record(&self, bytes: u32, published: bool) {
+        if published {
+            self.bytes.fetch_add(u64::from(bytes), Ordering::Relaxed);
+            self.packets.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> TxSnapshot {
+        TxSnapshot {
+            packets: self.packets.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+        }
     }
 }
 
 /// Native transmit result. Retry is permitted only for an original
 /// never-published packet; the endpoint retains its FIFO position.
 pub(crate) enum Submission {
-    Accepted,
+    /// Direct producer completed the device handoff.
+    Published,
+    /// Shared scheduler owns the original packet and its terminal accounting.
+    Deferred,
     Dropped,
-    Retry(HostSkb),
+    Retry(HostSkb, RetryWhen),
 }
 
-/// Process-context native TX submission. Accepted means the original packet
-/// transferred into native TX ownership, not a doorbell, ACK or completion.
+/// Process-context native TX submission. Deferred transfers the original
+/// packet and accounting to the shared scheduler; Published means a
+/// direct producer completed the device handoff, not an ACK.
 ///
 /// # Safety
 /// submit must never acquire RTNL, wiphy mutex or the endpoint transition
@@ -124,6 +160,7 @@ type Fifo<C> = Queue<<C as Transmit>::Route, HostSkb, Slots<Queued<C>>>;
 struct State<C: Transmit> {
     device: Option<Device>,
     published: bool,
+    closing: bool,
     name: [u8; 16],
     queue: Fifo<C>,
 }
@@ -132,6 +169,7 @@ struct State<C: Transmit> {
 pub(crate) struct Endpoint<C: Transmit> {
     tx: C,
     lifecycle: Arc<dyn Lifecycle>,
+    tx_stats: Arc<TxStats>,
     budget: NonZeroUsize,
     #[pin]
     transition: Mutex<()>,
@@ -180,14 +218,16 @@ impl<C: Transmit> Endpoint<C> {
             slots.push(None, GFP_KERNEL)?;
         }
         let queue = Queue::new(id, Slots(slots)).map_err(queue_error)?;
+        let tx_stats = Arc::new(TxStats::default(), GFP_KERNEL)?;
         Arc::pin_init(
             pin_init!(Self {
                 tx,
                 lifecycle,
+                tx_stats,
                 budget,
                 transition <- kernel::new_mutex!((), "wireless-netdev-transition"),
                 receive <- kernel::new_mutex!((), "wireless-netdev-receive"),
-                state <- Lock::new(State { device: None, published: false, name: [0; 16], queue },
+                state <- Lock::new(State { device: None, published: false, closing: false, name: [0; 16], queue },
                     kernel::c_str!("wireless-netdev-queue"), kernel::static_lock_class!()),
                 work <- DelayedWork::new(kernel::c_str!("wireless-netdev-tx"),
                     kernel::static_lock_class!(), kernel::c_str!("wireless-netdev-tx-delay"),
@@ -195,6 +235,12 @@ impl<C: Transmit> Endpoint<C> {
             }),
             GFP_KERNEL,
         )
+    }
+
+    /// The original shared station joins the same netdev lifetime counters
+    /// before the endpoint becomes externally visible.
+    pub(crate) fn tx_stats(&self) -> Arc<TxStats> {
+        self.tx_stats.clone()
     }
 
     /// Attach the private allocated device before any Linux registration.
@@ -230,14 +276,26 @@ impl<C: Transmit> Endpoint<C> {
         self.state.lock().queue.active()
     }
 
-    /// Open data admission only after native association and regulatory
-    /// programming has committed. Caller serializes the original MLME.
-    pub(crate) fn activate(&self, route: C::Route) -> Result<Activation<C::Route>> {
-        let _transition = self.transition.lock();
-        let _receive = self.receive.lock();
+    /// Join the exact shared association before publishing carrier or
+    /// queue admission. Caller holds Core and the native operation gates.
+    /// The callback is a non-sleeping shared state transition, not another
+    /// hardware operation. No RTNL/transition/receive lock is taken here.
+    pub(crate) fn activate(
+        &self,
+        route: C::Route,
+        join: impl FnOnce(Activation<C::Route>) -> dispatch::Result<()>,
+    ) -> dispatch::Result<Activation<C::Route>> {
         let mut state = self.state.lock();
-        let dev = state.device.ok_or(ENODEV)?;
-        let activation = state.queue.activate(route).map_err(queue_error)?;
+        if state.closing || !state.published {
+            return Err(dispatch::Error::BUSY);
+        }
+        let dev = state.device.ok_or(dispatch::Error::NO_DEVICE)?;
+        let prepared = state
+            .queue
+            .prepare_activation(route)
+            .map_err(|error| dispatch::Error::platform(queue_error(error).to_errno()))?;
+        join(prepared.activation())?;
+        let activation = prepared.commit();
         dev.carrier(true);
         dev.queue(true);
         Ok(activation)
@@ -291,7 +349,7 @@ impl<C: Transmit> Endpoint<C> {
         let device = state.device.ok_or(ENODEV)?;
         state.queue.resume(pause).map_err(queue_error)?;
         device.queue(state.queue.writable());
-        if state.queue.active().is_some() && state.queue.pending() != 0 {
+        if state.queue.ready() {
             let _ = workqueue::system().enqueue_delayed(this.clone(), 0);
         }
         Ok(())
@@ -324,7 +382,7 @@ impl<C: Transmit> Endpoint<C> {
     }
 
     fn close_locked(&self, close: Close<C::Route>, notify: Option<Device>) -> bool {
-        let dev = {
+        {
             // Close waits for in-flight RX publication, but does not hold
             // this mutex while joining TX: MCU progress may use RX workers.
             let _receive = self.receive.lock();
@@ -334,6 +392,7 @@ impl<C: Transmit> Endpoint<C> {
             {
                 return false;
             }
+            state.closing = true;
             if matches!(close, Close::Remove) {
                 state.published = false;
             }
@@ -346,8 +405,7 @@ impl<C: Transmit> Endpoint<C> {
                 dev.queue(false);
                 dev.carrier(false);
             }
-            state.device
-        };
+        }
         if let Some(device) = notify {
             self.lifecycle.down(device.0);
         }
@@ -358,15 +416,17 @@ impl<C: Transmit> Endpoint<C> {
             let packet = self.state.lock().queue.discard();
             let Some(packet) = packet else { break };
             let (_, owner) = packet.into_parts();
-            if let Some(dev) = dev {
-                dev.tx_result(owner.len(), false);
-            }
+            self.tx_stats.record(owner.len(), false);
             drop(owner);
         }
         // Detach the pointer under the same transition lock before Linux
         // frees it. Later endpoint clones may close, but cannot access it.
-        if matches!(close, Close::Remove) {
-            self.state.lock().device = None;
+        {
+            let mut state = self.state.lock();
+            if matches!(close, Close::Remove) {
+                state.device = None;
+            }
+            state.closing = false;
         }
         if let Some(device) = notify {
             self.lifecycle.host_drained(device.0);
@@ -400,7 +460,7 @@ impl<C: Transmit> Endpoint<C> {
         let mut state = this.state.lock();
         if state.device != Some(dev) {
             drop(state);
-            dev.tx_result(packet.len(), false);
+            this.tx_stats.record(packet.len(), false);
             drop(packet);
             return true;
         }
@@ -411,7 +471,9 @@ impl<C: Transmit> Endpoint<C> {
                 }
                 // Queue while the same lock excludes closure. The Arc
                 // work trampoline consumes exactly the queued reference.
-                let _ = workqueue::system().enqueue_delayed(Arc::from(this), 0);
+                if state.queue.ready() {
+                    let _ = workqueue::system().enqueue_delayed(Arc::from(this), 0);
+                }
                 true
             }
             Err(Rejected::Full(packet) | Rejected::Paused(packet)) => {
@@ -424,10 +486,19 @@ impl<C: Transmit> Endpoint<C> {
             Err(Rejected::Closed(packet)) => {
                 dev.queue(false);
                 drop(state);
-                dev.tx_result(packet.len(), false);
+                this.tx_stats.record(packet.len(), false);
                 drop(packet);
                 true
             }
+        }
+    }
+
+    /// A shared scheduler slot has returned. Queue work only if this
+    /// original active FIFO was waiting, under the same lock as close.
+    pub(crate) fn credit(this: &Arc<Self>) {
+        let mut state = this.state.lock();
+        if state.queue.credit() {
+            let _ = workqueue::system().enqueue_delayed(this.clone(), 0);
         }
     }
 
@@ -455,7 +526,16 @@ impl<C: Transmit> Endpoint<C> {
         stop: Self::ndo_stop,
         renamed: Self::renamed,
         xmit: Self::ndo_xmit,
+        tx_stats: Self::ndo_tx_stats,
     };
+
+    unsafe extern "C" fn ndo_tx_stats(owner: *const c_void, output: *mut TxSnapshot) {
+        // SAFETY: the C get_stats64 callback retains the registration Arc
+        // and passes exclusive writable stack storage for this snapshot.
+        let this = unsafe { ArcBorrow::<Self>::from_raw(owner.cast()) };
+        // SAFETY: the caller provided a writable TxSnapshot of this ABI.
+        unsafe { output.write(this.tx_stats.snapshot()) };
+    }
 
     unsafe extern "C" fn ndo_open(owner: *const c_void, dev: *mut net_device) -> c_int {
         // SAFETY: Registered retains the exact Arc throughout all
@@ -475,7 +555,7 @@ impl<C: Transmit> Endpoint<C> {
         };
         // Fence host and native control admission before joining the
         // original TX worker. Only then report host producer drainage.
-        this.close(Close::Down, Some(Device(dev)));
+        let _ = this.close(Close::Down, Some(Device(dev)));
     }
 
     unsafe extern "C" fn renamed(
@@ -548,10 +628,10 @@ impl<C: Transmit> WorkItem for Endpoint<C> {
             let (activation, packet) = packet.into_parts();
             let bytes = packet.len();
             match this.tx.submit(activation, packet) {
-                Submission::Retry(packet) => {
+                Submission::Retry(packet, when) => {
                     let result = {
                         let mut state = this.state.lock();
-                        let result = state.queue.retry(ticket, packet);
+                        let result = state.queue.retry(ticket, packet, when);
                         if let Err(error) = &result
                             && error.reason != endpoint::Error::State
                         {
@@ -559,15 +639,17 @@ impl<C: Transmit> WorkItem for Endpoint<C> {
                             dev.carrier(false);
                         }
                         dev.queue(state.queue.writable());
-                        if result.is_ok() && state.queue.active().is_some() {
-                            // Move any raced pending work to a bounded
-                            // retry deadline; no immediate busy loop.
-                            reschedule(this.clone(), 1);
+                        if result.is_ok() && state.queue.ready() {
+                            // A credit event racing the original dispatch
+                            // makes the FIFO runnable now. The isolated
+                            // direct-producer diagnostic has no event source.
+                            let delay = if when == RetryWhen::Credit { 0 } else { 1 };
+                            reschedule(this.clone(), delay);
                         }
                         result
                     };
                     if let Err(error) = result {
-                        dev.tx_result(bytes, false);
+                        this.tx_stats.record(bytes, false);
                         if error.reason != endpoint::Error::State {
                             pr_err!("wireless-redox netdev retry: {:?}\n", error.reason);
                         }
@@ -576,7 +658,10 @@ impl<C: Transmit> WorkItem for Endpoint<C> {
                     return;
                 }
                 result => {
-                    dev.tx_result(bytes, matches!(result, Submission::Accepted));
+                    if !matches!(result, Submission::Deferred) {
+                        this.tx_stats
+                            .record(bytes, matches!(result, Submission::Published));
+                    }
                     let mut state = this.state.lock();
                     if let Err(error) = state.queue.complete(ticket) {
                         state.queue.deactivate();
@@ -590,7 +675,7 @@ impl<C: Transmit> WorkItem for Endpoint<C> {
             }
         }
         let state = this.state.lock();
-        if state.queue.active().is_some() && state.queue.pending() != 0 {
+        if state.queue.ready() {
             let _ = workqueue::system().enqueue_delayed(this.clone(), 0);
         }
     }

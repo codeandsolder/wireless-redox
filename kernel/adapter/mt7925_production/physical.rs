@@ -23,7 +23,7 @@ use crate::{
     mt7925::ReceiveSink,
     mt7925_cqm, mt7925_device,
     mt7925_driver::{self, DeviceRetirement, Frontend, Live, Port},
-    mt7925_netdev::scheduled::{Account, terminal},
+    mt7925_netdev::scheduled::{Account, pump::Pump, terminal},
     mt7925_service,
     mt7925_station::Stations,
     mt7925_wiphy::Published,
@@ -228,6 +228,28 @@ fn wake<H: Host>(core: &FamilyCore<H>, id: WiphyId) {
     });
 }
 
+/// Reclaimed capacity must wake only the original live frontend.
+fn wake_data<H: Host>(core: &FamilyCore<H>, id: WiphyId, epoch: Epoch) {
+    let _ = core.live(id, |frontend, _| {
+        let device = H::project(frontend)?;
+        if device.data.epoch() != epoch {
+            return Err(dispatch::Error::STALE);
+        }
+        device.interfaces.credit();
+        if let Some(binding) = &device.binding {
+            Pump::kick(&binding.pump);
+        }
+        Ok(())
+    });
+}
+
+struct CreditWake<S: terminal::Sink>(Arc<terminal::Deferred<S>>);
+impl<S: terminal::Sink> Wake for CreditWake<S> {
+    fn kick(&self) {
+        terminal::Deferred::request_data(&self.0);
+    }
+}
+
 /// Actual original physical frontend. The callback Arcs exist before
 /// boot; no device is visible until they bind the same private wiphy.
 pub(crate) struct Physical<H: Host> {
@@ -316,8 +338,11 @@ impl<H: Host> Physical<H> {
             admin,
         )?;
         self.sink
-            .bind(family.core.clone(), id, family.publisher, data::<H>)
+            .bind(family.core.clone(), id, family.publisher, data::<H>, wake_data::<H>)
             .map_err(errno)?;
+        let credit: Arc<dyn Wake> = Arc::new(CreditWake(self.status.clone()), GFP_KERNEL)?;
+        family.core.preparing(id, |frontend| data::<H>(frontend)?.install_credit_wake(credit))
+            .map_err(errno)?.map_err(errno)?;
         self.rx
             .bind(Ingress::new(
                 family.core.clone(),

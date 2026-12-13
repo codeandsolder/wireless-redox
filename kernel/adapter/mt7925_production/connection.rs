@@ -2312,12 +2312,16 @@ where
         self.port
             .with_live(|mut live| {
                 let mut fault = false;
-                let result = live.association.with_producer(|producer| {
+                let result = live.stations.serialize_tx(|| live.association.with_producer(|producer| {
                     self.core.live(self.wiphy, |frontend, registry| {
                         let device = (self.project)(frontend)?;
                         let now = crate::mt7925::monotonic_ms();
                         match transition {
                             Ok(ticket) => {
+                                let installing = matches!(
+                                    device.data.station_mut(self.interface)?.native.driver_work(ticket),
+                                    Ok(wireless_mac80211::mlme::Work::InstallAssociation(..))
+                                );
                                 let mut applied = false;
                                 let result = self.apply_data_transition(
                                     device,
@@ -2328,6 +2332,26 @@ where
                                     now,
                                     &mut applied,
                                 );
+                                let result = result.and_then(|effect| {
+                                    if installing {
+                                        let primary = device.data.activation_primary(self.interface, ticket.connection())?;
+                                        producer.with_tx(|peer| live.stations.encode(|native| {
+                                            let route = wireless_mt7925::tx_admission::InterfaceRoute::new(native, primary)
+                                                .map_err(|_| dispatch::Error::STALE)?;
+                                            device.data.qualify_activation(
+                                                registry, self.interface, ticket.connection(), route, now,
+                                                |link| route.check(native, link.station).is_ok()
+                                                    && matches!(peer(link.station), Some(wireless_mt7925::tx_admission::OwnerContext::Peer(context)) if context.link == link),
+                                            )?;
+                                            let endpoint = device.endpoint(self.interface).ok_or(dispatch::Error::STALE)?;
+                                            endpoint.activate(route, |activation| {
+                                                device.data.activate(registry, self.interface, ticket.connection(), activation)
+                                            })?;
+                                            Ok::<_, dispatch::Error>(())
+                                        }))?;
+                                    }
+                                    Ok(effect)
+                                });
                                 fault = applied && result.is_err();
                                 result
                             }
@@ -2336,7 +2360,7 @@ where
                             ),
                         }
                     })?
-                });
+                }));
                 if fault {
                     live.interface_fault(kernel::error::code::EIO);
                 }

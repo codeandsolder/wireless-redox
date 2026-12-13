@@ -63,6 +63,9 @@ pub(crate) enum ReportPolicy {
 pub(crate) trait Delivery<T>: Send + Sync + 'static {
     fn complete(&self, packet: Retired<T>, evidence: Evidence);
     fn canceled(&self, packet: Packet<T>);
+    /// Physical queue capacity returned independently of terminal status.
+    /// Defer this notification; never reenter the shared Core from here.
+    fn credit(&self);
     fn record(&self, epoch: Epoch, record: Record);
     fn fault(&self, error: status::Error);
 }
@@ -676,6 +679,10 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
             return;
         }
         table.unattributed_txfree.merge(group.counters());
+    }
+
+    fn credit(&self) {
+        self.delivery.credit();
     }
 
     fn record(&self, epoch: Epoch, record: Record) {

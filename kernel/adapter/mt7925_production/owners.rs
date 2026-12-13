@@ -205,6 +205,18 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
             .clone()
     }
 
+    /// Wake only retained live host FIFOs. Endpoint::credit never enters
+    /// Core, Port or RTNL and holds the original registration during enqueue.
+    pub(crate) fn credit(&self) {
+        for endpoint in self
+            .table
+            .iter()
+            .filter_map(|record| record.live()?.endpoint())
+        {
+            Endpoint::credit(&endpoint);
+        }
+    }
+
     pub(crate) fn discovery_netdev(
         &self,
         namespace: Namespace,
