@@ -6,9 +6,14 @@ previous=$(sudo -n dmesg | rg 'ftm_active: host_window_ns=' | tail -1 || true)
 case "${2:-host}" in
     host) arm=0 ;;
     arm-host) arm=1 ;;
+    native-host) arm=native ;;
     *) exit 2 ;;
 esac
-sudo -n insmod "$dir/ftm_active_fast.ko" host_action=1 arm_idle="$arm" &
+if [[ "$arm" == native ]]; then
+    sudo -n insmod "$dir/ftm_active_fast.ko" &
+else
+    sudo -n insmod "$dir/ftm_active_fast.ko" host_action=1 arm_idle="$arm" &
+fi
 loader=$!
 ready=0
 for _ in {1..100}; do

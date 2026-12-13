@@ -6,12 +6,15 @@ cd "${2:?exact lab inventory directory required}"
 # Fixed ordinary associated HT20 responder experiment; read-only host
 # inventory, original stock firmware request and completion.
 mode=normal; channel=6; freq=2437; frames="${1:-16}"; delta=255; mask=0; value=0
-host_action=0; arm_idle=0; monitor=0
+host_action=0; arm_idle=0; monitor=0; native_host=0
 if [[ "$frames" == arm-idle || "$frames" == arm-idle-monitor ]]; then
     mode=$frames
     if [[ "$frames" == arm-idle-monitor ]]; then monitor=1; fi
     arm_idle=1; frames=1
     [[ $# == 3 ]]
+elif [[ "$frames" == native-host-monitor ]]; then
+    mode=$frames; native_host=1; monitor=1; host_action=1; frames=8; delta=100
+    [[ $# == 5 && -r "$4" && -r "$5" ]]
 elif [[ "$frames" == host || "$frames" == arm-host || "$frames" == arm-host-monitor ]]; then
     mode=$frames
     if [[ "$frames" == arm-host-monitor ]]; then monitor=1; arm_idle=1; elif [[ "$frames" == arm-host ]]; then arm_idle=1; fi
@@ -166,9 +169,15 @@ elif [[ $arm_idle == 1 ]]; then
 else
     wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta"
 fi
-wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/bytes' >"$out/snapshots.bin"
-wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/baseline' >"$out/baseline.bin"
-wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/response' >"$out/response.bin"
+if [[ $native_host == 1 ]]; then
+    for name in native-host native-host-outcome native-host-trace native-host-rxd; do
+        wyse "sudo -n cat /sys/kernel/debug/ftm_active_fast/$name" >"$out/$name.bin"
+    done
+else
+    wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/bytes' >"$out/snapshots.bin"
+    wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/baseline' >"$out/baseline.bin"
+    wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/response' >"$out/response.bin"
+fi
 wyse 'sudo -n rmmod ftm_active_fast'
 iw dev wlan0 ftm get_stats | tee "$out/responder-after.txt"
 wyse 'sudo -n dmesg | tail -60' | tee "$out/wyse-dmesg.txt"
