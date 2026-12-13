@@ -635,6 +635,26 @@ fn group_requires_original_gtk(
     Ok((rejection.packet, pointer))
 }
 
+fn drain_unpublished_group_while_published_remains(
+    radio: &mut TestRadio,
+    group: &mut tx::group::Group,
+    queued_ptr: *const u8,
+) -> Test {
+    let route = group.route().ok_or("group route")?;
+    check(radio.close_group(group))?;
+    assert!(radio.retire_group(group).is_err());
+    let (returned, terminal) = check(radio.drain_group(group))?
+        .ok_or("queued group owner")?
+        .retire();
+    assert_eq!(returned.as_ptr(), queued_ptr);
+    assert_eq!(terminal.ethernet(), Some((route.erase(), false)));
+    assert!(terminal.status().is_none());
+    assert!(check(radio.drain_group(group))?.is_none());
+    // CPU drainage cannot stand in for the already-published owner.
+    assert!(radio.retire_group(group).is_err());
+    Ok(())
+}
+
 #[test]
 fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
     use wireless_mac80211::runtime::tx::{GroupSource, group};
@@ -724,17 +744,7 @@ fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
     queued[..6].fill(0xff);
     let queued_ptr = queued.as_ptr();
     check(radio.enqueue_group(&rotated, queued, header, 4))?;
-    check(radio.close_group(&mut group))?;
-    assert!(radio.retire_group(&mut group).is_err());
-    let (returned, terminal) = check(radio.drain_group(&group))?
-        .ok_or("queued group owner")?
-        .retire();
-    assert_eq!(returned.as_ptr(), queued_ptr);
-    assert_eq!(terminal.ethernet(), Some((route.erase(), false)));
-    assert!(terminal.status().is_none());
-    assert!(check(radio.drain_group(&group))?.is_none());
-    // CPU drainage cannot stand in for the already-published owner.
-    assert!(radio.retire_group(&mut group).is_err());
+    drain_unpublished_group_while_published_remains(&mut radio, &mut group, queued_ptr)?;
     let terminal = check(radio.complete(publication.erase(), Completion::Unmeasured, 5))?;
     assert_eq!(terminal.ethernet(), Some((route.erase(), true)));
     assert!(terminal.status().is_none());
