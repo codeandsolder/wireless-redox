@@ -2885,3 +2885,21 @@ physical captures.
 
 Evidence `/home/jan/analysis/mt7925-station-fence-20261210/wow-owner-20261213-768f726d/`,
 raw run SHA256 7c3ca1698aceef97d67507b967dcefac28c5850a0cd0319335d8bf38b4e9ee08.
+
+
+### Deferred wake indications and continuation
+
+The retained packet list is not the complete WoW owner. The firmware
+routine e003fd9e records a deferred indication at base 0x02249ea0 +0xaa
+(byte 2 of 0x02249f48), with type at +0xab, associated context at +0xae;
+e003f746 checks +0xaa even when its packet list is empty, then calls
+e003f678 (constructs event 0x5b and publishes via e00850e6) or e0091990.
+e0040070 checks the HIF flag and wake reason 0xf, then sets +0xc0
+(low byte of 0x02249f60) and stores the original argument at +0xc1;
+e003f746 clears +0xc0 and calls e004f3ac with the stored argument.
+e003f476 resets both flags at wake arm. Both flags must be zero for
+non-WoW idle; they are distinct from the arm flag and packet metadata.
+The original disconnected capture includes +0xaa (zero throughout).
+The continuation word is taken from the independent original idle SRAM
+capture, not fabricated as part of the older physical pair. A live
+associated test is staged to observe both fields and retained packets.

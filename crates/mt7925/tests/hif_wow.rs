@@ -46,8 +46,16 @@ fn pairs() -> Result<Vec<Pair>, String> {
                     })
                     .collect::<Result<Registers, String>>()
             };
-            let first = read()?;
-            let last = read()?;
+            let mut first = read()?;
+            let mut last = read()?;
+            // The older physical pairs predate the separate continuation
+            // word. Its independently captured idle value is supplied only
+            // to isolate the original observations, not as a simultaneous
+            // physical capture. The deferred indication byte is original.
+            let continuation =
+                u32::from_le_bytes(*include_bytes!("fixtures/hif-wow-continuation-idle.bin"));
+            first.insert(0x0224_9f60, continuation);
+            last.insert(0x0224_9f60, continuation);
             if fields.next().is_some() {
                 return Err("extra words".into());
             }
@@ -114,6 +122,8 @@ fn independent_wake_owners_and_unavailable_or_changed_layout_cannot_qualify() ->
         (0x0224_9eb4, 1, GateObservation::Pending),
         (0x0224_9f28, 1, GateObservation::Pending),
         (0x0224_9f48, 1, GateObservation::Pending),
+        (0x0224_9f48, 0x0001_0000, GateObservation::Pending),
+        (0x0224_9f60, 1, GateObservation::Pending),
         (0x0224_9f50, 0x0223_0a8c, GateObservation::Pending),
         (0x0224_9f54, 0x0223_0a8c, GateObservation::Pending),
         (0x0224_9f58, 1, GateObservation::Pending),
@@ -127,6 +137,8 @@ fn independent_wake_owners_and_unavailable_or_changed_layout_cannot_qualify() ->
         (0x0224_5e68, 1, GateObservation::LayoutMismatch),
         (0x0224_5e6c, 0, GateObservation::LayoutMismatch),
         (0x0224_9f48, 2, GateObservation::LayoutMismatch),
+        (0x0224_9f48, 0x0002_0000, GateObservation::LayoutMismatch),
+        (0x0224_9f60, 2, GateObservation::LayoutMismatch),
         (0x0221_43c0, 0, GateObservation::LayoutMismatch),
         (0x0223_009c, 1, GateObservation::Recovery),
         (0x0223_00c8, 1, GateObservation::Recovery),
@@ -164,7 +176,8 @@ fn independent_wake_owners_and_unavailable_or_changed_layout_cannot_qualify() ->
     assert_eq!(
         layout.observe_non_wow_idle(|a| match a {
             0x0224_9eb4 | 0x0224_9f28 => Ok(0xffff_0000),
-            0x0224_9f48 | 0x0222_fea0 => Ok(0xffff_ff00),
+            0x0224_9f48 => Ok(0xff00_ff00),
+            0x0224_9f60 | 0x0222_fea0 => Ok(0xffff_ff00),
             0x0222_fdc4 => Ok(0x1234_0001),
             _ => read(&idle, a),
         }),

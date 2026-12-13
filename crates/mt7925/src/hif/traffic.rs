@@ -210,15 +210,16 @@ impl Traffic {
 // CID 5 (WoW), unlike ordinary HIF CID 7, owns original RX packet
 // objects in a software list. e003f52c appends them; e003f746 detaches
 // them before publication. Empty PSE/WFDMA does not account for them.
-const WOW_REGISTERS: [u32; 14] = [
+const WOW_REGISTERS: [u32; 15] = [
     0x0221_bf64, // CID
     0x0221_bf68, // handler
     0x0224_9eb4, // mode and wake trigger, low two bytes
     0x0224_9f28, // additional packet trigger, low halfword
-    0x0224_9f48, // armed flag, low byte
+    0x0224_9f48, // armed (byte 0), deferred indication (byte 2)
     0x0224_9f50, // retained packet head
     0x0224_9f54, // retained packet tail
     0x0224_9f58, // retained packet count
+    0x0224_9f60, // deferred scan continuation, low byte
     0x0222_fea0, // metadata count, low byte
     0x0224_5e54, // original wake timer next
     0x0224_5e58, // previous
@@ -247,10 +248,11 @@ fn wow_idle<E>(
         handler,
         mode,
         trigger,
-        armed,
+        flags,
         head,
         tail,
         count,
+        deferred,
         metadata,
         next,
         prev,
@@ -258,18 +260,24 @@ fn wow_idle<E>(
         argument,
         callback,
     ] = words;
+    let [armed, _, indication, _] = flags.to_le_bytes();
+    let continuation = deferred.to_le_bytes()[0];
     Ok(if words.contains(&u32::MAX) {
         GateObservation::Unavailable
     } else if cid != u32::from(WOW_CID)
         || handler != 0xe004_7b36
         || argument != 0
         || callback != 0xe003_f646
-        || armed.to_le_bytes()[0] > 1
+        || armed > 1
+        || indication > 1
+        || continuation > 1
     {
         GateObservation::LayoutMismatch
     } else if mode & 0xffff != 0
         || trigger & 0xffff != 0
-        || armed & 0xff != 0
+        || armed != 0
+        || indication != 0
+        || continuation != 0
         || head != 0
         || tail != 0
         || count != 0
@@ -299,7 +307,8 @@ impl PcieGateLayout {
     /// Ordinary HIF suspension is not `WoW` mode. The original wake command
     /// can retain RX objects outside PSE/WFDMA; STOP can disarm the owner
     /// while leaving wake triggers configured. Verify the original CID,
-    /// both trigger fields, armed byte, head/tail/count, metadata count
+    /// both trigger fields, armed and deferred indication bytes, deferred
+    /// scan continuation, head/tail/count, metadata count
     /// and exact wake timer in forward/reverse order, with recovery and
     /// WM timer-dispatch guards. Ignore unrelated packed neighbor fields.
     ///
