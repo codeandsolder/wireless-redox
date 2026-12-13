@@ -631,7 +631,10 @@ mod native_scan {
     use super::*;
     use wireless_ath12k::{
         radio_profile::BandProfile,
-        regulatory_policy::{Environment, Policy, SixGhz, native::Candidate},
+        regulatory_policy::{
+            Environment, Policy, SixGhz,
+            native::{Candidate, Evidence},
+        },
     };
     use wireless_cfg80211::regulatory as rf;
 
@@ -736,9 +739,10 @@ mod native_scan {
             environment: Environment::Indoor,
             ..Policy::MONITOR
         };
-        let candidates: Vec<_> =
-            Candidate::for_channel(&profile, host, policy, channel, |m| Some(evidence(m)))
-                .collect();
+        let candidates: Vec<_> = Candidate::for_channel(&profile, host, policy, channel, |m| {
+            Some(Evidence::AllTx(evidence(m)))
+        })
+        .collect();
         let mut fixed = [0; 78];
         fixed[10] = 20;
         fixed[11] = 160;
@@ -746,7 +750,56 @@ mod native_scan {
         let rules = rule(5170, 5250, 80, 24, 6, 0, Some(10));
         let bytes = event(&fixed, &rules);
         let parsed = parse(&bytes)?;
-        let row = Candidate::project(&candidates, parsed).ok_or("scan row")?;
+        let projection = Candidate::project(&candidates, parsed).ok_or("scan row")?;
+        let row = projection.row();
+        assert_eq!(projection.ap_power(), Some(evidence(Modulation::Legacy)));
+        let geometry = rf::ChannelDef::new(channel, rf::Width::Mhz20, 5_180_000, None, 0)
+            .map_err(|error| format!("{error:?}"))?;
+        let request = projection
+            .ap_request(geometry, rf::Phy::He, 1000)
+            .ok_or("20MHz AP waveform proof")?;
+        assert_eq!(request.channel, geometry);
+        let legacy = rf::ChannelDef::new(channel, rf::Width::Legacy20, 5_180_000, None, 0)
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(projection.ap_request(legacy, rf::Phy::Cck, 1000).is_none());
+        assert!(projection.ap_request(geometry, rf::Phy::He, 0).is_none());
+        let scan_only: Vec<_> = Candidate::for_channel(&profile, host, policy, channel, |m| {
+            Some(if m == Modulation::Legacy {
+                Evidence::ScanOnly(evidence(m))
+            } else {
+                Evidence::AllTx(evidence(m))
+            })
+        })
+        .collect();
+        let scan_only = Candidate::project(&scan_only, parsed).ok_or("scan-only row")?;
+        assert_eq!(scan_only.row(), row);
+        assert_eq!(scan_only.ap_power(), None);
+        assert!(scan_only.ap_request(geometry, rf::Phy::He, 1000).is_none());
+        assert_eq!(request.power, Some(evidence(Modulation::Legacy)));
+        assert_eq!(
+            request.operation,
+            rf::Operation::Initiate(rf::PowerClass::Legacy)
+        );
+        assert!(
+            projection
+                .ap_request(geometry, rf::Phy::Eht, 1000)
+                .is_none()
+        );
+        let wider = rf::ChannelDef::new(channel, rf::Width::Mhz40, 5_190_000, None, 0)
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(projection.ap_request(wider, rf::Phy::He, 1000).is_none());
+        let other = rf::ChannelDef::new(
+            Channel {
+                number: 40,
+                ..channel
+            },
+            rf::Width::Mhz20,
+            5_200_000,
+            None,
+            0,
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        assert!(projection.ap_request(other, rf::Phy::He, 1000).is_none());
         // Legacy waveform is the limiting waveform despite advertising HE:
         // min(24 dBm, 10 dBm/MHz + 8 dB spreading) - 5 dB gain = 13 dBm.
         assert_eq!(row.modulation, Modulation::He);
@@ -762,14 +815,22 @@ mod native_scan {
         fixed[7] = 1 << 5;
         let radar = rule(5170, 5250, 80, 24, 6, 1 << 3, Some(10));
         let bytes = event(&fixed, &radar);
-        let row = Candidate::project(&candidates, parse(&bytes)?).ok_or("radar row")?;
+        let projection = Candidate::project(&candidates, parse(&bytes)?).ok_or("radar row")?;
+        let row = projection.row();
+        assert_eq!(projection.ap_power(), Some(evidence(Modulation::Legacy)));
+        assert!(projection.ap_request(geometry, rf::Phy::He, 1000).is_none());
+        assert!(
+            projection
+                .ap_request(geometry, rf::Phy::Ofdm, 1000)
+                .is_some()
+        );
         assert_eq!(row.modulation, Modulation::Vht);
         assert_eq!((row.reg_power, row.max_power), (36, 26));
         assert!(row.passive && row.radar);
 
         // A missing lower mode's evidence cannot enable a higher mode.
         let missing: Vec<_> = Candidate::for_channel(&profile, host, policy, channel, |m| {
-            (m != Modulation::Legacy).then(|| evidence(m))
+            (m != Modulation::Legacy).then(|| Evidence::AllTx(evidence(m)))
         })
         .collect();
         assert!(Candidate::project(&missing, parsed).is_none());
@@ -781,8 +842,10 @@ mod native_scan {
             ..host
         };
         assert_eq!(
-            Candidate::for_channel(&profile, incomplete, policy, channel, |m| Some(evidence(m)))
-                .count(),
+            Candidate::for_channel(&profile, incomplete, policy, channel, |m| Some(
+                Evidence::AllTx(evidence(m))
+            ))
+            .count(),
             0
         );
         Ok(())
@@ -813,9 +876,10 @@ mod native_scan {
             dfs_region: rf::DfsRegion::Etsi,
         };
         let policy = Policy::MONITOR;
-        let candidates: Vec<_> =
-            Candidate::for_channel(&profile, host, policy, channel, |m| Some(evidence(m)))
-                .collect();
+        let candidates: Vec<_> = Candidate::for_channel(&profile, host, policy, channel, |m| {
+            Some(Evidence::AllTx(evidence(m)))
+        })
+        .collect();
         let mut fixed = [0; 78];
         fixed[35] = 20;
         fixed[36] = 320;
@@ -827,7 +891,11 @@ mod native_scan {
         rules.extend(rule(5925, 7125, 320, 36, 6, 0, None));
         let bytes = event(&fixed, &rules);
         let parsed = parse(&bytes)?;
-        let row = Candidate::project(&candidates, parsed).ok_or("LPI row")?;
+        let projection = Candidate::project(&candidates, parsed).ok_or("LPI row")?;
+        let row = projection.row();
+        let geometry = rf::ChannelDef::new(channel, rf::Width::Mhz20, 5_955_000, None, 0)
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(projection.ap_request(geometry, rf::Phy::He, 1000).is_none());
         assert_eq!(row.modulation, Modulation::He);
         assert_eq!((row.reg_power, row.max_power), (6, 0));
         assert!(row.passive);
@@ -836,8 +904,10 @@ mod native_scan {
             ..policy
         };
         assert_eq!(
-            Candidate::for_channel(&profile, host, standard, channel, |m| Some(evidence(m)))
-                .count(),
+            Candidate::for_channel(&profile, host, standard, channel, |m| Some(
+                Evidence::AllTx(evidence(m))
+            ))
+            .count(),
             0
         );
         let indoor = rf::HostScanPolicy {
@@ -848,10 +918,24 @@ mod native_scan {
             environment: Environment::Indoor,
             ..policy
         };
-        let candidates: Vec<_> =
-            Candidate::for_channel(&profile, indoor, policy, channel, |m| Some(evidence(m)))
-                .collect();
-        let row = Candidate::project(&candidates, parsed).ok_or("indoor LPI row")?;
+        let candidates: Vec<_> = Candidate::for_channel(&profile, indoor, policy, channel, |m| {
+            Some(Evidence::AllTx(evidence(m)))
+        })
+        .collect();
+        let projection = Candidate::project(&candidates, parsed).ok_or("indoor LPI row")?;
+        let row = projection.row();
+        let request = projection
+            .ap_request(geometry, rf::Phy::He, 1000)
+            .ok_or("indoor AP request")?;
+        assert_eq!(
+            request.operation,
+            rf::Operation::Initiate(rf::PowerClass::Lpi)
+        );
+        assert!(
+            projection
+                .ap_request(geometry, rf::Phy::Ofdm, 1000)
+                .is_none()
+        );
         assert!(!row.passive);
 
         // A self-managed firmware radio does not get the global world
@@ -863,10 +947,12 @@ mod native_scan {
         };
         let candidates: Vec<_> =
             Candidate::for_channel(&profile, self_managed, policy, channel, |m| {
-                Some(evidence(m))
+                Some(Evidence::AllTx(evidence(m)))
             })
             .collect();
-        let row = Candidate::project(&candidates, parsed).ok_or("self-managed LPI row")?;
+        let row = Candidate::project(&candidates, parsed)
+            .ok_or("self-managed LPI row")?
+            .row();
         assert_eq!((row.reg_power, row.max_power), (6, 0));
         assert!(!row.passive);
         let no_firmware_class = Policy {
@@ -875,7 +961,7 @@ mod native_scan {
         };
         let candidates: Vec<_> =
             Candidate::for_channel(&profile, self_managed, no_firmware_class, channel, |m| {
-                Some(evidence(m))
+                Some(Evidence::AllTx(evidence(m)))
             })
             .collect();
         assert!(Candidate::project(&candidates, parsed).is_none());

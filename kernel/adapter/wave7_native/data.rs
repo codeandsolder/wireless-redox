@@ -395,6 +395,66 @@ impl Data {
             .ok_or(Failure::Kernel(ENODEV))
     }
 
+    /// Start the exact provisioned BSS using the original installed RF
+    /// policy and firmware program. The caller serializes the original
+    /// group/HIF/Core owner through this preparation and later advances.
+    #[inline(never)]
+    pub(super) fn start_ap<P: htc::Protocol, I: ProfileSource>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        registry: &mut Registry<'_, I>,
+        firmware: &crate::regulatory_control::Owner,
+        socket: Socket,
+        command: &dispatch::ap::Start<'_>,
+        phy: wireless_cfg80211::regulatory::Phy,
+    ) -> Outcome<()> {
+        if self.closed
+            || runtime.controller.boot() != self.boot
+            || command.target.id().wiphy() != self.id
+        {
+            return Err(Failure::Dispatch(dispatch::Error::STALE));
+        }
+        let bss = self
+            .accounting
+            .bsses
+            .iter_mut()
+            .flatten()
+            .find(|bss| bss.id() == command.target.id() && !bss.closed())
+            .ok_or(Failure::Kernel(ENODEV))?;
+        let active = self
+            .rf
+            .as_mut()
+            .ok_or(Failure::Dispatch(dispatch::Error::PERMISSION))?;
+        let now = crate::monitor_control::now_ms();
+        let channel = command
+            .channel
+            .ok_or(Failure::Dispatch(dispatch::Error::INVALID))?;
+        let policy = NativePolicy::current_policy(
+            active.authority().map_err(Failure::Kernel)?,
+            runtime.controller,
+            bss.target().radio,
+            now,
+        )
+        .map_err(Failure::Dispatch)?
+        .ok_or(Failure::Dispatch(dispatch::Error::PERMISSION))?;
+        let request = policy
+            .ap_request(runtime.controller, channel, phy, now)
+            .map_err(Failure::Dispatch)?;
+        let (_, mut rf) = active.owner().map_err(Failure::Kernel)?;
+        bss.start(
+            runtime,
+            &mut Authority {
+                registry,
+                rf: &mut rf,
+                firmware,
+            },
+            socket,
+            command,
+            request,
+            now,
+        )
+    }
+
     pub(super) fn attach_group(&mut self, id: InterfaceId) -> Outcome<()> {
         self.accounting
             .bsses

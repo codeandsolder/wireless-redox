@@ -302,7 +302,7 @@ impl Published {
         power: impl FnMut(
             wireless_ieee80211::channel::Channel,
             wireless_ath12k::wmi_regulatory::Modulation,
-        ) -> Option<wireless_cfg80211::regulatory::PowerEvidence>,
+        ) -> Option<wireless_ath12k::regulatory_policy::native::Evidence>,
     ) -> Result<super::regulatory_control::Input> {
         use wireless_ath12k::regulatory_policy::Environment;
         use wireless_cfg80211::regulatory as rf;

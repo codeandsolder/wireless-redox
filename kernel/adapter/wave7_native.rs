@@ -1075,6 +1075,17 @@ mod ap_composition {
     ) -> Outcome<ap::Progress> = data::Data::provision_bss::<Protocol, Published>;
 
     #[used]
+    static START_AP: fn(
+        &mut data::Data,
+        &Runtime<'_>,
+        &mut Registry<'_, Published>,
+        &super::super::regulatory_control::Owner,
+        dispatch::Socket,
+        &dispatch::ap::Start<'_>,
+        wireless_cfg80211::regulatory::Phy,
+    ) -> Outcome<()> = data::Data::start_ap::<Protocol, Published>;
+
+    #[used]
     static ATTACH_GROUP: fn(&mut data::Data, InterfaceId) -> Outcome<()> = data::Data::attach_group;
 
     #[used]

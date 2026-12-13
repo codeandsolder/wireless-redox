@@ -2175,7 +2175,8 @@ mod startup_codegen {
     use wireless_cfg80211::regulatory as rf;
     use wireless_ieee80211::channel::Channel;
 
-    type ScanPower = fn(Channel, Modulation) -> Option<rf::PowerEvidence>;
+    type ScanPower =
+        fn(Channel, Modulation) -> Option<wireless_ath12k::regulatory_policy::native::Evidence>;
     #[used]
     static NATIVE_REGULATORY_INPUT: fn(
         &BootBands,

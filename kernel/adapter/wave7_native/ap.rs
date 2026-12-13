@@ -57,6 +57,7 @@ pub(super) struct Bss {
     vdev: KBox<data_vdev::Owner>,
     local: Option<KBox<data_peer::Owner>>,
     ap: Option<KBox<Ap>>,
+    private_grant: Option<KBox<rf::Grant>>,
     retained: Option<KBox<Retired>>,
     pub(super) group: Option<group_owner::Owner>,
     stats: Arc<TxStats>,
@@ -106,6 +107,7 @@ impl Bss {
             vdev,
             local: None,
             ap: None,
+            private_grant: None,
             retained: None,
             group: None,
             stats: host.endpoint.tx_stats(),
@@ -212,6 +214,55 @@ impl Bss {
         }
     }
 
+    /// Reserve the original shared RF ticket before handing it to the
+    /// existing AP start owner. No WMI publication occurs in this step.
+    /// A failed release retains the private ticket in this same BSS for
+    /// fenced retirement rather than losing its RF capacity reservation.
+    #[inline(never)]
+    pub(super) fn start<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        socket: Socket,
+        command: &wireless_cfg80211::dispatch::ap::Start<'_>,
+        request: rf::Request,
+        now: u64,
+    ) -> Outcome<()> {
+        if self.closed
+            || self.private_grant.is_some()
+            || command.target.id() != self.id()
+            || command.channel != Some(request.channel)
+            || authority.rf.radio() != self.vdev.binding().physical()
+        {
+            return Err(Failure::Dispatch(wireless_cfg80211::dispatch::Error::STALE));
+        }
+        let ap = self.ap.as_deref_mut().ok_or(Failure::Kernel(EBUSY))?;
+        let storage =
+            KBox::new_uninit(GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
+        let grant = wireless_cfg80211::dispatch::owners::reserve_channel(
+            authority.rf,
+            request.channel,
+            request,
+            now,
+        )
+        .map_err(Failure::Dispatch)?;
+        self.private_grant = Some(storage.write(grant));
+        let result = ap.start(runtime, authority, socket, command, &mut self.private_grant);
+        if let Some(grant) = &self.private_grant {
+            // Ap::start only prepares the original shared operation. A
+            // returned grant was never published by any firmware producer.
+            authority
+                .rf
+                .release_after_drain(grant.ticket, None, crate::monitor_control::now_ms())
+                .map_err(|_| Failure::Kernel(EIO))?;
+            self.private_grant = None;
+            if result.is_ok() {
+                return Err(Failure::Kernel(EIO));
+            }
+        }
+        result
+    }
+
     /// The actual acknowledged AP owns the link and GTK table. Register
     /// the original group queue only after that acknowledgement; retain
     /// the owner if queue population is temporarily blocked.
@@ -273,6 +324,14 @@ impl Bss {
     ) -> Outcome<()> {
         if self.host.is_some() || !proof.quiesced().contains(self.target().radio.boot) {
             return Err(Failure::Kernel(EINVAL));
+        }
+        if let Some(grant) = &self.private_grant {
+            authority
+                .as_deref_mut()
+                .ok_or(Failure::Kernel(ENODEV))?
+                .release_after_drain(grant.ticket, None, crate::monitor_control::now_ms())
+                .map_err(|_| Failure::Kernel(EIO))?;
+            self.private_grant = None;
         }
         if self.group.is_some() {
             group_owner::Owner::retire(&mut self.group, radio).map_err(Failure::Dispatch)?;
