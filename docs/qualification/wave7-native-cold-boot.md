@@ -53,8 +53,9 @@ change boot selection, flash, alter firmware, write bootfail, unload,
 reboot or power-cycle. Only the explicitly named NAND stage, arm and
 cleanup commands below perform the separately authorized flash operations. Physical actions require a canonical #404 lease.
 Do not nest these commands inside hardware-run; the harness invokes
-the scheduler operation itself. Only the explicit start command invokes
-the image's original one-shot startup. Maintain the lease continuously across
+the scheduler operation itself. Only the explicit `start` and `development-start` commands invoke a
+one-shot radio startup. `development-start` inserts the separately
+admitted replacement instead of the original image module. Maintain the lease continuously across
 the diagnostic transition and recovery. No other worker may exercise
 the device while retained DMA owners are exposed.
 
@@ -100,10 +101,16 @@ worker can acquire a recovery lease, but other issues cannot acquire
 Wave7 while held. Do not clear the hold merely because the lease expires.
 The ordinary exclusive operation lease is still required for every command.
 
-Use the separately qualified external cold-power and RAM boot procedure.
-Do not use the stock production auto-probe/watchdog or ordinary warm
-reboot workflow. When the verified RAM diagnostic is running but before
-the one-shot startup, after the image's offline preflight completes:
+Use the independently qualified UART-free NAND staging and one-shot
+arming procedure below. The attempted TFTP route never delivered a
+request and is not an alternative qualified loader. On the NAND route,
+use the stage's exact original stock snapshot (`$OUT/stage/stock`) as
+`$STOCK` throughout the entire observation, startup and restoration
+chain; a separate snapshot is not the stage's baseline. Otherwise use
+the original stock snapshot for the qualified boot route. Do not use
+the stock production auto-probe/watchdog or ordinary warm reboot
+workflow. When the verified RAM diagnostic is running but before the
+one-shot startup, after the image's offline preflight completes:
 
 The physical operator must remount /sys read-only before observing or
 exposing the diagnostic driver (in the actual startup mount namespace).
@@ -122,7 +129,7 @@ authorize diagnostic traffic.
 
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh observe unexposed \
-    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" none "$OUT/unexposed"
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$STOCK" none "$OUT/unexposed"
 ```
 
 The observation requires actual changed boot ID, wired management on the
@@ -149,7 +156,7 @@ leaves the receipt incomplete and the original recovery hold active.
 
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh start \
-    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$STOCK" \
     "$OUT/unexposed" "$INITIAL_POWER_EVIDENCE" "$OBSERVATION_SECONDS" "$OUT/start"
 ```
 
@@ -178,7 +185,7 @@ interrupts the harness itself, collect the same evidence separately:
 
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh diagnose \
-    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$STOCK" \
     "$OUT/unexposed" "$OBSERVATION_SECONDS" "$OUT/failure-diagnostic"
 ```
 
@@ -204,7 +211,7 @@ Collect the same original boot and artifact identity:
 
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh observe running \
-    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$OUT/stock" "$OUT/start" "$OUT/running"
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/pins" "$STOCK" "$OUT/start" "$OUT/running"
 ```
 
 Requires the exact one-shot attempt directory, same boot and sealed pins,
@@ -254,11 +261,11 @@ stock and the diagnostic:
 
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh restored \
-    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stock" "$OUT/unexposed" \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$STOCK" "$OUT/unexposed" \
     "$RESTORE_POWER_EVIDENCE" "$OUT/restored"
-# Only after independent power-loss evidence AND successful stock verification:
-"$CAMPAIGN" hardware-unhold "$WORKER" "$LEASE" "Cold-power witness and restored stock: $OUT/restored/restoration.sha256" Wave7
-"$CAMPAIGN" hardware-release "$WORKER" "$LEASE"
+# The qualified NAND route also requires restoration of the staging area:
+scripts/physical-wireless/wave7-cold-boot.sh nand-cleanup \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stage" "$OUT/restored" "$OUT/cleanup"
 ```
 
 This reuses the exact #400 stock restoration comparison inside the
@@ -268,8 +275,20 @@ stock and diagnostic receipt hashes and original active recovery hold.
 It does not itself clear that hold. If no diagnostic boot was observed,
 use `none` only for that missing observation; it is not evidence that
 no DMA was exposed. Stock identity equality does not by itself prove
-supply loss. The physical operator must independently verify the
-external evidence before clearing the hold.
+supply loss. For NAND staging, require `nand-restored`, the full original
+partition hash and original raw boot environment as well as
+`diagnostic-restored`. Restore the original stock SSH trust and verify
+strict stock SSH again. Only then may the supervising operator release
+the hold and lease, recording both restoration seals (for the NAND route):
+
+```sh
+"$CAMPAIGN" hardware-unhold "$WORKER" "$LEASE" \
+    "Cold-power witness, stock and NAND restored: $OUT/restored/restoration.sha256 $OUT/cleanup/cleanup.sha256" Wave7
+"$CAMPAIGN" hardware-release "$WORKER" "$LEASE"
+```
+
+A different independently qualified boot route without NAND staging has
+no NAND cleanup receipt; its own recovery contract still applies.
 
 ## Implementation and evidence, 2026-12-10
 
@@ -883,7 +902,9 @@ never reaches insertion. It does not change `/lib/modules`, the FIT, or
 the original module. The remote start independently rechecks the full
 original payload and replacement digest immediately before one insertion.
 The supplied timeout is applied separately to staging and observation;
-allow sufficient time on the same lease for both. Use:
+allow sufficient time on the same lease for both plus an independent
+read-only diagnostic capture if insertion fails. The external execution
+budget must cover all three operations and receipt sealing. Use:
 
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh development-pins "$PINS" "$MODULE_ADMISSION"
