@@ -19,7 +19,7 @@ const GUARDS: [(u32, u32); 10] = [
 const RADIO_ROOTS: [u32; 2] = [0x0225_e060, 0x0225_e338];
 const RADIO_LIST: u32 = 0x2ac;
 const RADIO_NODES: [u32; 3] = [0x6c, 0x12c, 0x1ec];
-const OTHER_LISTS: [u32; 2] = [0x0225_e020, 0x0225_e054];
+const REQUEST_LISTS: [u32; 4] = [0x0225_e020, 0x0225_e054, RADIO_ROOTS[0], RADIO_ROOTS[1]];
 const FIXED_VECTOR: u32 = 0x0225_e614;
 const ROW_BASE: u32 = 0x0225_ec7c;
 const ROW_STRIDE: u32 = 0x2c;
@@ -45,7 +45,7 @@ fn valid_node(address: u32, radio: Option<u32>) -> bool {
     if let Some(root) = radio {
         return RADIO_NODES.iter().any(|offset| address == root + offset);
     }
-    address.is_multiple_of(4) && (SRAM_START..=SRAM_END - 20).contains(&address)
+    address.is_multiple_of(4) && (SRAM_START..=SRAM_END - 0x38).contains(&address)
 }
 
 fn node_membership(bss: u8, radio: bool, vector: u32, count: u32) -> bool {
@@ -61,10 +61,12 @@ fn node_membership(bss: u8, radio: bool, vector: u32, count: u32) -> bool {
                     .all(|&member| member <= BSS_COUNT && member != bss)
         });
     }
-    // e00661dc compares bytes +0xc/+0xd, and e009701c
-    // removes request nodes with the matching selector at +0xd.
-    let selector = selectors[1];
-    selector != bss && (selector <= BSS_COUNT || selector == u8::MAX)
+    // e0096710 and e00967aa resolve the BSS using byte +0xc.
+    // e00669ae collects the BSSes sharing a token at +0xd.
+    // The global lists and radio-root lists contain the same
+    // request layout (e0068944 copies all 0x38 bytes).
+    let selector = selectors[0];
+    selector <= BSS_COUNT && selector != bss
 }
 
 fn head<E>(read: &mut impl FnMut(u32) -> Result<u32, E>, address: u32) -> Result<[u32; 3], E> {
@@ -153,8 +155,9 @@ fn fixed<E>(read: &mut impl FnMut(u32) -> Result<u32, E>, bss: u8) -> Result<Bss
 
 impl Layout {
     /// Observe retirement from both radio scheduler member lists,
-    /// two channel-request lists, three fixed selectors and five fixed
-    /// active rows. The caller retains the original BSS and prevents reuse.
+    /// four channel-request lists (including both radio-root lists),
+    /// three fixed selectors and five fixed active rows. The caller retains
+    /// the original BSS and prevents reuse.
     ///
     /// The two complete observations check known firmware-owned reference
     /// positions only. They are not a firmware stop, exhaustive inventory
@@ -181,15 +184,15 @@ impl Layout {
                     return Ok(observation);
                 }
             }
-            for sentinel in OTHER_LISTS {
+            let observation = fixed(&mut read, bss)?;
+            if observation != BssObservation::Clean {
+                return Ok(observation);
+            }
+            for sentinel in REQUEST_LISTS {
                 let observation = list(&mut read, bss, sentinel, None)?;
                 if observation != BssObservation::Clean {
                     return Ok(observation);
                 }
-            }
-            let observation = fixed(&mut read, bss)?;
-            if observation != BssObservation::Clean {
-                return Ok(observation);
             }
         }
         guards(&mut read)
