@@ -684,7 +684,7 @@ impl ResetIo<()> for Io {
     fn disable_for_recovery(
         &mut self,
         _: &StagePermit,
-        _: &(),
+        (): &(),
     ) -> Result<u64, ResetError<Self::ResetError>> {
         Ok(0)
     }
@@ -693,7 +693,7 @@ impl ResetIo<()> for Io {
         &mut self,
         _: &StagePermit,
         _: u64,
-        _: &(),
+        (): &(),
     ) -> Result<ResetProgress, ResetError<Self::ResetError>> {
         Ok(ResetProgress::Restored)
     }
