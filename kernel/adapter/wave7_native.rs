@@ -3,7 +3,10 @@
 //! original firmware-qualified wiphy, with no interface roles or RF grants.
 //! Later MAC operations must use these same original physical routes.
 
-use core::{marker::PhantomData, num::NonZeroU32};
+use core::{
+    marker::PhantomData,
+    num::{NonZeroU32, NonZeroU64},
+};
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     platform_lifecycle::{Admission, DevicesDrained, Inventory, MAX_DEVICES},
@@ -13,19 +16,23 @@ use wireless_ath12k::{
 };
 use wireless_cfg80211::{
     dispatch::{
-        self, ApState, DiscoveryNetdev, InterfaceState, Limits, ScanChannel, Target, replies,
+        self, ApState, DiscoveryNetdev, InterfaceState, Limits, ScanChannel, Target,
+        operations::ControlFrame, replies,
     },
+    endpoint::Activation as EndpointActivation,
     inventory::{
-        InterfaceId, InterfaceView, Namespace, Registry, WiphyId,
+        Activation, InterfaceId, InterfaceView, Namespace, Registry, WiphyId,
         capability::{Combination, Common},
     },
     nl80211::uapi as u,
     runtime::{
+        control_port,
         production::{
             Accepted, Control, Frontend, Phase, PrivateRegulatory, Reservation, Response,
             WiphyReport,
         },
         regulatory::{Change, CountryCompletion, CountryWork, RadioPolicy},
+        station::Rejected,
     },
 };
 
@@ -33,14 +40,21 @@ use super::{
     ath12k_platform::{BootGroup, ReadyGroup},
     ath12k_production::{self, FaultSignal},
     genl::{self, RequestBuffer},
-    hif_start, htc,
+    hif_start,
+    host_skb::HostSkb,
+    htc,
     production_core::{Capacities, Execute},
     recovery::{self, GroupUpper, Platform},
     regdb::{Global, Loader, Snapshot},
+    wave7_datapath::{
+        self as tx, Staged,
+        producer::{Cursor, Step},
+        pump::{self, Clock},
+    },
     wave7_module::{
         self, BootControl, Family, GroupRecovery, Published, RadioRegistration, RuntimeUpper,
     },
-    wave7_protocol::{Member, Protocol},
+    wave7_protocol::{Member, Protocol, TxControl},
     wave7_services::{PhysicalRadios, Services},
 };
 
@@ -48,15 +62,41 @@ use super::{
 mod ap;
 #[path = "wave7_native/data.rs"]
 mod data;
+pub(crate) use ap::Host;
+pub(crate) use data::Producer;
+use wireless_mac80211::{runtime::tx as mac, tx_scheduler::Ac};
 
 type DResult<T> = dispatch::Result<T>;
-type Work = CountryWork<Loader>;
-type Completion = CountryCompletion<Snapshot>;
+pub(crate) enum Work {
+    Country(CountryWork<Loader>),
+    ControlPort(TxControl),
+}
+pub(crate) enum Completion {
+    Country(CountryCompletion<Snapshot>),
+    ControlPort(DResult<Response>),
+}
 
+impl From<CountryWork<Loader>> for Work {
+    fn from(work: CountryWork<Loader>) -> Self {
+        Self::Country(work)
+    }
+}
+impl TryFrom<Completion> for CountryCompletion<Snapshot> {
+    type Error = dispatch::Error;
+    fn try_from(completion: Completion) -> DResult<Self> {
+        match completion {
+            Completion::Country(completion) => Ok(completion),
+            Completion::ControlPort(_) => Err(dispatch::Error::STALE),
+        }
+    }
+}
 impl Execute for Work {
     type Completion = Completion;
     fn execute(self, _: genl::Publisher) -> Completion {
-        self.run()
+        match self {
+            Self::Country(work) => Completion::Country(work.run()),
+            Self::ControlPort(work) => Completion::ControlPort(work.execute()),
+        }
     }
 }
 
@@ -72,6 +112,25 @@ pub(crate) struct Device {
 }
 
 impl Device {
+    pub(super) fn bind_producer(&mut self, producer: Arc<dyn Producer>) -> DResult<()> {
+        self.data
+            .as_deref_mut()
+            .ok_or(dispatch::Error::STALE)?
+            .bind_producer(producer)
+    }
+
+    pub(super) fn producer(&self) -> Option<Arc<dyn Producer>> {
+        self.data.as_deref().and_then(data::Data::producer)
+    }
+
+    pub(super) fn take_producer(&mut self) -> Option<Arc<dyn Producer>> {
+        self.data.as_deref_mut().and_then(data::Data::take_producer)
+    }
+
+    pub(super) fn take_host(&mut self) -> Option<Host> {
+        self.data.as_deref_mut().and_then(data::Data::take_host)
+    }
+
     pub(super) fn tx_owners(
         &mut self,
     ) -> DResult<super::wave7_datapath::core_sink::Projection<'_>> {
@@ -132,7 +191,7 @@ impl Device {
         &mut self,
         proof: &DevicesDrained<'_>,
     ) -> core::result::Result<
-        Option<super::wave7_services::ActiveRf<super::regulatory_control::NativePolicy>>,
+        Option<KBox<super::wave7_services::ActiveRf<super::regulatory_control::NativePolicy>>>,
         super::ap_control::Failure,
     > {
         if !self.closed {
@@ -156,6 +215,95 @@ impl Device {
         {
             data.credit();
         }
+    }
+}
+
+// The actual process producer reuses the same boot-qualified Core, RF,
+// scheduler and per-AP attachment graph. It cannot reenter the HIF mutex.
+impl pump::Owner<Protocol, Published> for Device {
+    fn boot(&self) -> BootIdentity {
+        self.member.boot()
+    }
+
+    fn tx_owners(&mut self) -> DResult<tx::core_sink::Projection<'_>> {
+        Self::tx_owners(self)
+    }
+
+    fn enqueue(
+        &mut self,
+        registry: &mut Registry<'_, Published>,
+        activation: EndpointActivation<Activation>,
+        packet: HostSkb,
+        clock: Clock,
+    ) -> core::result::Result<(), Rejected<HostSkb>> {
+        let Some(data) = self.data.as_deref_mut() else {
+            return Err(Rejected {
+                reason: dispatch::Error::STALE,
+                packet,
+            });
+        };
+        data.enqueue(registry, activation, packet, clock)
+    }
+
+    fn qualify_control<'a>(
+        &self,
+        registry: &Registry<'_, Published>,
+        target: Target,
+        frame: ControlFrame<'a>,
+    ) -> DResult<control_port::Transmit<'a, mac::Source>> {
+        self.data
+            .as_deref()
+            .ok_or(dispatch::Error::STALE)?
+            .qualify_control(registry, target, frame)
+    }
+
+    fn enqueue_control(
+        &mut self,
+        registry: &mut Registry<'_, Published>,
+        target: Target,
+        frame: ControlFrame<'_>,
+        request: control_port::Transmit<'_, mac::Source>,
+        packet: HostSkb,
+        clock: Clock,
+    ) -> core::result::Result<Option<NonZeroU64>, Rejected<HostSkb>> {
+        let Some(data) = self.data.as_deref_mut() else {
+            return Err(Rejected {
+                reason: dispatch::Error::STALE,
+                packet,
+            });
+        };
+        data.enqueue_control(registry, target, frame, request, packet, clock)
+    }
+
+    fn pick(
+        &mut self,
+        registry: &mut Registry<'_, Published>,
+        controller: &htc::Controller<Protocol>,
+        cursor: &mut Cursor,
+        staged: &mut Staged<Protocol>,
+        ac: Ac,
+        clock: Clock,
+    ) -> core::result::Result<Step, tx::Failure> {
+        self.data
+            .as_deref_mut()
+            .ok_or(dispatch::Error::STALE)?
+            .pick(registry, controller, cursor, staged, ac, clock)
+    }
+
+    fn publish(
+        &mut self,
+        registry: &mut Registry<'_, Published>,
+        controller: &htc::Controller<Protocol>,
+        cursor: &mut Cursor,
+        staged: &mut Staged<Protocol>,
+        ac: Ac,
+        rings: &[u8],
+        clock: Clock,
+    ) -> core::result::Result<Step, tx::Failure> {
+        self.data
+            .as_deref_mut()
+            .ok_or(dispatch::Error::STALE)?
+            .publish(registry, controller, cursor, staged, ac, rings, clock)
     }
 }
 
@@ -202,19 +350,34 @@ impl Control<Published, RequestBuffer> for Device {
     type Completion = Completion;
     fn reserve(
         &mut self,
-        _: &mut Registry<'_, Published>,
-        _: Reservation<'_, '_, RequestBuffer>,
+        registry: &mut Registry<'_, Published>,
+        request: Reservation<'_, '_, RequestBuffer>,
     ) -> DResult<Accepted<Work>> {
-        Err(dispatch::Error::UNSUPPORTED)
+        if self.closed || !self.member.open() {
+            return Err(dispatch::Error::NO_DEVICE);
+        }
+        if !matches!(
+            request.command().operation,
+            dispatch::Operation::ControlPort(..)
+        ) {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        let producer = self.producer().ok_or(dispatch::Error::NO_DEVICE)?;
+        producer
+            .reserve_control(self, registry, request)
+            .map(|work| Accepted::Execute(Work::ControlPort(work)))
     }
     fn complete(
         &mut self,
         _: &mut Registry<'_, Published>,
-        _: Completion,
+        completion: Completion,
         _: replies::Encoding<'_>,
     ) -> DResult<Response> {
-        // Country completions belong exclusively to the real Global owner.
-        Err(dispatch::Error::STALE)
+        match completion {
+            Completion::ControlPort(response) => response,
+            // Country completions belong exclusively to the real Global owner.
+            Completion::Country(_) => Err(dispatch::Error::STALE),
+        }
     }
     fn socket_closed(&mut self, _: &mut Registry<'_, Published>, _: dispatch::Socket) {}
 }
@@ -364,8 +527,12 @@ impl RuntimeUpper for Upper {
             device.data = Some(data);
             Ok(())
         })??;
-        self.member
-            .bind(family.core.clone(), registration.id(), family.publisher)
+        self.member.bind(
+            family.core.clone(),
+            registration.id(),
+            family.publisher,
+            hif.clone(),
+        )
     }
 
     fn runtime(
@@ -398,15 +565,9 @@ impl RuntimeUpper for Upper {
 /// or return preserves the entire checked-out original authority.
 #[inline(never)]
 pub(super) fn finish_rf(
-    mut active: super::wave7_services::ActiveRf<super::regulatory_control::NativePolicy>,
-) -> core::result::Result<
-    (),
-    (
-        Error,
-        super::wave7_services::ActiveRf<super::regulatory_control::NativePolicy>,
-    ),
-> {
-    let save = (|| -> Result {
+    active: &mut super::wave7_services::ActiveRf<super::regulatory_control::NativePolicy>,
+) -> Result {
+    {
         let (journal, mut owner) = active.owner()?;
         if !owner.drained() {
             return Err(EBUSY);
@@ -418,10 +579,6 @@ pub(super) fn finish_rf(
             let snapshot = journal.begin(&mut owner, None, bytes)?;
             snapshot.write().complete(&mut owner)?;
         }
-        Ok(())
-    })();
-    if let Err(error) = save {
-        return Err((error, active));
     }
     active.finish().map(drop)
 }
@@ -702,6 +859,13 @@ mod ap_composition {
 
     #[used]
     static ATTACH_PEER: fn(&mut data::Data, Single) -> Outcome<()> = data::Data::attach_peer;
+
+    #[used]
+    static BIND_HOST: fn(
+        &mut data::Data,
+        &crate::native_netdev::Registered<crate::wave7_protocol::Tx>,
+        genl::Net,
+    ) -> Outcome<()> = data::Data::bind_host;
 
     use crate::wave7_datapath::{
         Failure as TxFailure, Staged,

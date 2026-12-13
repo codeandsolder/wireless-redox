@@ -642,6 +642,7 @@ impl Pair {
     /// Changing mailbox samples and known CE backpressure remain pending.
     /// Expiry, ambiguous protocol state or backend failure permanently closes
     /// this recovery instance; only terminal lifecycle retirement may follow.
+    #[inline(never)]
     pub fn advance<O: PairOps>(
         &mut self,
         ops: &mut O,

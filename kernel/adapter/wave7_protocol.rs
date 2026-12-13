@@ -4,7 +4,7 @@
 //! no data publication authority until an actual interface owner exists.
 
 use core::{
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     sync::atomic::{AtomicBool, Ordering},
 };
 use kernel::{
@@ -21,20 +21,20 @@ use wireless_ath12k::{
 
 use super::{
     ath12k_production::FaultSignal,
-    completions, datapath, genl, htc, napi,
+    completions, datapath, genl, hif_start, htc, napi,
     packets::RxPacket,
     production_core::Core,
     regdb::Global,
     regulatory_control::NativePolicy,
     streaming::CpuPacket,
     tx_skb,
-    wave7_datapath::{self as data, core_sink, terminal},
+    wave7_datapath::{self as data, core_sink, pump, terminal},
     wave7_module::Published,
-    wave7_native::Device,
+    wave7_native::{Device, Producer},
     wave7_services::{ActiveRf, BootRadio},
 };
 
-struct Signals {
+pub(crate) struct Signals {
     boot: BootIdentity,
     fault: Arc<dyn FaultSignal>,
 }
@@ -50,9 +50,48 @@ impl core_sink::Signals for Signals {
     }
 }
 
-type Sink = Arc<core_sink::CoreSink<Published, Device, Global, Signals>>;
+pub(crate) type Sink = Arc<core_sink::CoreSink<Published, Device, Global, Signals>>;
 type Inbox = terminal::Deferred<data::DataCharge, Sink>;
 type Packet = tx_skb::Owner<data::DataCharge>;
+type Pump = pump::Pump<Protocol, Published, Device, Global, Sink>;
+pub(crate) type Tx = pump::EndpointTx<Protocol, Published, Device, Global, Sink>;
+pub(crate) type TxControl = pump::ControlWork<Protocol, Published, Device, Global, Sink>;
+
+/// Erase only the Arc's recursive type. No second queue or work item.
+struct TxProducer(Arc<Pump>);
+
+impl Producer for TxProducer {
+    fn endpoint_tx(&self) -> Tx {
+        super::wave7_datapath::pump::EndpointTx(self.0.clone())
+    }
+    fn kick(&self) {
+        Pump::kick(&self.0);
+    }
+    fn close_join(&self) -> core::result::Result<(), data::Failure> {
+        Pump::close_join(&self.0)
+    }
+    fn pause(
+        &self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        wake: &Arc<dyn super::wlfw_group::Kick>,
+    ) -> core::result::Result<bool, data::Failure> {
+        Pump::pause_recovery(&self.0, permit, wake)
+    }
+    fn resume(
+        &self,
+        completed: wireless_ath12k::htt::umac_recovery::Completed,
+    ) -> core::result::Result<(), data::Failure> {
+        Pump::resume_recovery(&self.0, completed)
+    }
+    fn reserve_control(
+        &self,
+        owner: &Device,
+        registry: &wireless_cfg80211::inventory::Registry<'_, Published>,
+        request: wireless_cfg80211::runtime::production::Reservation<'_, '_, genl::RequestBuffer>,
+    ) -> wireless_cfg80211::dispatch::Result<TxControl> {
+        Pump::reserve_control(&self.0, owner, registry, request)
+    }
+}
 
 /// One original boot's shared admission and final logical retirement.
 /// No boot-local reference is retained by a successor's persistent owner.
@@ -64,7 +103,7 @@ pub(crate) struct Member {
     sink: Sink,
     terminal: Arc<Inbox>,
     #[pin]
-    rf_retirement: Mutex<Option<ActiveRf<NativePolicy>>>,
+    rf_retirement: Mutex<Option<KBox<ActiveRf<NativePolicy>>>>,
 }
 
 impl Member {
@@ -91,20 +130,77 @@ impl Member {
         )?)
     }
 
+    #[inline(never)]
     pub(super) fn bind(
         &self,
         core: Core<Published, Device, Global>,
         id: wireless_cfg80211::inventory::WiphyId,
         publisher: genl::Publisher,
+        hif: hif_start::Owner<Protocol>,
     ) -> wireless_cfg80211::dispatch::Result<()> {
+        use wireless_cfg80211::dispatch;
         self.sink.bind(
-            core,
+            core.clone(),
             id,
             publisher,
             Device::tx_owners,
             Device::credit,
             Device::data_drained,
+        )?;
+        // RadioOwners::matches requires all four exact original TCL
+        // indices. No separate physical queue or ring is allocated.
+        let pump = Pump::allocate(
+            core.clone(),
+            id,
+            hif,
+            self.terminal.clone(),
+            NonZeroUsize::MIN.saturating_add(31),
+            &[0, 1, 2, 3],
         )
+        .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        let producer: Arc<dyn Producer> = Arc::new(TxProducer(pump), GFP_KERNEL)
+            .map_err(|error| dispatch::Error::platform(Error::from(error).to_errno()))?;
+        core.preparing(id, |owner| owner.bind_producer(producer))?
+    }
+
+    /// Same-boot paired recovery must join the private staged producer
+    /// before the physical ring fence, without waiting under the HIF gate.
+    pub(crate) fn pause_producer(
+        &self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        wake: &Arc<dyn super::wlfw_group::Kick>,
+    ) -> Result<bool> {
+        if permit.setup().boot() != self.boot() {
+            return Err(EINVAL);
+        }
+        let producer = self
+            .sink
+            .with_retained_owner(|device| device.producer())
+            .map_err(|error| Error::from_errno(error.linux()))?
+            .flatten();
+        producer.map_or(Ok(true), |producer| {
+            producer.pause(permit, wake).map_err(|reason| {
+                pr_err!("Wave7 TX producer pause failed: {:?}\n", reason);
+                EIO
+            })
+        })
+    }
+
+    pub(crate) fn resume_producer(
+        &self,
+        completed: wireless_ath12k::htt::umac_recovery::Completed,
+    ) -> Result {
+        let producer = self
+            .sink
+            .with_retained_owner(|device| device.producer())
+            .map_err(|error| Error::from_errno(error.linux()))?
+            .flatten();
+        producer.map_or(Ok(()), |producer| {
+            producer.resume(completed).map_err(|reason| {
+                pr_err!("Wave7 TX producer resume failed: {:?}\n", reason);
+                EIO
+            })
+        })
     }
 
     pub(crate) const fn boot(&self) -> BootIdentity {
@@ -144,6 +240,36 @@ impl Member {
                 pr_err!("Wave7 AP close failed: {:?}\n", reason);
                 EIO
             })?;
+        }
+        // Original host FIFO joins outside Core and the HIF gate.
+        while let Some(host) = self
+            .sink
+            .with_retained_owner(Device::take_host)
+            .map_err(|error| Error::from_errno(error.linux()))?
+            .flatten()
+        {
+            host.endpoint.deactivate();
+        }
+        let producer = self
+            .sink
+            .with_retained_owner(|device| device.producer())
+            .map_err(|error| Error::from_errno(error.linux()))?
+            .flatten();
+        if let Some(producer) = producer {
+            producer.close_join().map_err(|reason| {
+                pr_err!("Wave7 TX producer join failed: {:?}\n", reason);
+                EIO
+            })?;
+            let old = self
+                .sink
+                .with_retained_owner(Device::take_producer)
+                .map_err(|error| Error::from_errno(error.linux()))?
+                .flatten()
+                .ok_or(EIO)?;
+            if !Arc::ptr_eq(&old, &producer) {
+                return Err(EIO);
+            }
+            drop(old);
         }
         loop {
             let result = self
@@ -189,10 +315,10 @@ impl Member {
                 })?
                 .flatten()
         };
-        if let Some(active) = active {
+        if let Some(mut active) = active {
             // The group cursor retains the checked-out history across failures,
             // independently of the frontend route. Do not lock during journal I/O.
-            if let Err((error, active)) = super::wave7_native::finish_rf(active) {
+            if let Err(error) = super::wave7_native::finish_rf(&mut active) {
                 *self.rf_retirement.lock() = Some(active);
                 return Err(error);
             }

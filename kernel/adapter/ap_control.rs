@@ -34,6 +34,7 @@ const RETRY_MS: u64 = 10;
 pub(crate) struct TemplateBytes {
     head: KVVec<u8>,
     tail: KVVec<u8>,
+    wmm: wireless_mac80211::tx_scheduler::Wmm,
 }
 
 impl TemplateBytes {
@@ -55,7 +56,16 @@ impl TemplateBytes {
         tail.extend_from_slice(frame.tail(), GFP_KERNEL)
             .map_err(|error| E::from(error.into()))?;
         edit(head.as_mut_slice(), tail.as_mut_slice())?;
-        Ok(Self { head, tail })
+        let wmm = BeaconTemplate::new(&head, &tail)
+            .and_then(BeaconTemplate::wmm)
+            .map_err(|_| E::from(EINVAL))?;
+        Ok(Self { head, tail, wmm })
+    }
+}
+
+impl TemplateBytes {
+    pub(crate) const fn wmm(&self) -> wireless_mac80211::tx_scheduler::Wmm {
+        self.wmm
     }
 }
 

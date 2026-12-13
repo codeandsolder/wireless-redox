@@ -1009,6 +1009,7 @@ impl<P: htc::Protocol> Owner<P> {
         result
     }
 
+    #[inline(never)]
     fn step(
         &mut self,
         firmware: [&UserPd; 2],

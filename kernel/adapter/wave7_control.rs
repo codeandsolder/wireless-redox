@@ -120,6 +120,7 @@ pub(crate) struct ApData<'a> {
     pub(crate) binding: Binding,
     pub(crate) vdev: data_vdev::Binding,
     pub(crate) policy: PortPolicy,
+    pub(crate) wmm: wireless_mac80211::tx_scheduler::Wmm,
 }
 
 /// Borrowed original association and physical owner for the shared producer.
@@ -198,6 +199,11 @@ impl Ap {
             binding: self.binding,
             vdev: self.provision,
             policy: self.port_policy.ok_or(Failure::State(ApError::Stale))?,
+            wmm: link
+                .active()
+                .ok_or(Failure::State(ApError::Stale))?
+                .template
+                .wmm(),
         })
     }
 

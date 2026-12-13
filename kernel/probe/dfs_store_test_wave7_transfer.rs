@@ -73,14 +73,14 @@ fn start(
     radio: &BootRadio,
     policy: Policy<'static>,
     dfs: &[Channel],
-) -> Result<ActiveRf<Policy<'static>>> {
+) -> Result<KBox<ActiveRf<Policy<'static>>>> {
     radio
         .activate(policy, dfs, NOP, (2, 1))
         .map_err(|(error, _)| error)
 }
 
-fn finish(active: ActiveRf<Policy<'static>>) -> Result {
-    active.finish().map(drop).map_err(|(error, _)| error)
+fn finish(mut active: KBox<ActiveRf<Policy<'static>>>) -> Result {
+    active.finish().map(drop)
 }
 
 #[inline(never)]

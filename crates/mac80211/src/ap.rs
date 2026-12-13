@@ -214,6 +214,45 @@ impl<'a> BeaconTemplate<'a> {
         Ok(Self { head, tail })
     }
 
+    /// WMM admission policy from the actual advertised beacon parameters.
+    /// No TSPECs are admitted by this initial native AP policy.
+    ///
+    /// # Errors
+    /// Malformed or duplicate WMM parameter element, or duplicate AC.
+    pub fn wmm(self) -> Result<crate::tx_scheduler::Wmm, Error> {
+        let mut policy = crate::tx_scheduler::Wmm::default();
+        let mut found = false;
+        for element in Elements::new(&self.head[36..]).chain(Elements::new(self.tail)) {
+            let element = element.map_err(|_| Error::Template)?;
+            if element.id != ElementId::Standard(221)
+                || !element.payload.starts_with(&[0x00, 0x50, 0xf2, 2])
+            {
+                continue;
+            }
+            // WMM Parameter Element: OUI/type, subtype, version, QoS
+            // Info/reserved, and exactly four four-byte AC records.
+            let payload = element.payload;
+            if found || payload.len() != 24 || payload[4..6] != [1, 1] {
+                return Err(Error::Template);
+            }
+            found = true;
+            let mut seen = 0u8;
+            for record in payload[8..].chunks_exact(4) {
+                let aci = (record[0] >> 5) & 3;
+                let bit = 1 << aci;
+                if seen & bit != 0 {
+                    return Err(Error::Template);
+                }
+                seen |= bit;
+                if record[0] & 0x10 != 0 {
+                    // Wire ACI order: BE, BK, VI, VO; ordinary UPs 0..7.
+                    policy.admission_required |= [0x09, 0x06, 0x30, 0xc0][usize::from(aci)];
+                }
+            }
+        }
+        Ok(policy)
+    }
+
     /// Borrow the immutable region before TIM.
     #[must_use = "the returned region is not otherwise used"]
     pub const fn head(self) -> &'a [u8] {

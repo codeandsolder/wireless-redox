@@ -245,6 +245,10 @@ impl<C: Transmit> Registered<C> {
         self.id
     }
 
+    pub(crate) const fn namespace(&self) -> Namespace {
+        self.namespace
+    }
+
     pub(crate) const fn ifindex(&self) -> NonZeroU32 {
         self.ifindex
     }

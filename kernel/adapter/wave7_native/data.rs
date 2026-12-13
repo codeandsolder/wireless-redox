@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Original Wave7 radio-wide shared TX and status ownership.
 
-use super::ap::{Bss, Progress, Remote};
+use super::ap::{Bss, Host, Progress, Remote};
+use core::num::NonZeroU64;
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     htc_ingress::Event,
@@ -11,14 +12,21 @@ use wireless_ath12k::{
     transport::{BootIdentity, RadioReady},
 };
 use wireless_cfg80211::{
-    dispatch::{Socket, Target},
-    inventory::{InterfaceId, LinkId, Physical, ProfileSource, Registry},
+    dispatch::{self, Socket, Target, operations::ControlFrame},
+    endpoint::Activation as EndpointActivation,
+    inventory::{Activation, InterfaceId, LinkId, Physical, ProfileSource, Registry},
     regulatory::{Grant, PolicyProvider},
 };
-use wireless_cfg80211::{inventory::WiphyId, runtime::control_port::Cookies};
+use wireless_cfg80211::{
+    inventory::WiphyId,
+    runtime::{
+        control_port::{self, Cookies},
+        station::{Rejected, mac_error},
+    },
+};
 use wireless_mac80211::{
     runtime::tx::{self as mac, queues::LINK_QUEUES},
-    tx_scheduler::{Ac, Policy},
+    tx_scheduler::{Ac, Policy, PriorityInput, Wmm},
 };
 
 use crate::{
@@ -31,9 +39,10 @@ use crate::{
     regulatory_control::NativePolicy,
     wave7_datapath::{
         self as tx, Authorities, DataCharge, Staged,
-        ap_owner::Pairwise,
+        ap_owner::{self, Pairwise},
         core_sink::Projection,
-        producer::{Cursor, Step},
+        group_owner,
+        producer::{self, ControlBinding, Cursor, Queues, Step},
         pump::Clock,
         status,
     },
@@ -43,14 +52,32 @@ use crate::{
 
 /// Wake the original process producer and retained host FIFO, without
 /// reentering Core. Its concrete binding is installed before host admission.
-pub(crate) trait Credit: Send + Sync + 'static {
+pub(crate) trait Producer: Send + Sync + 'static {
+    fn endpoint_tx(&self) -> crate::wave7_protocol::Tx;
     fn kick(&self);
+    fn close_join(&self) -> TxOutcome<()>;
+    fn pause(
+        &self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        wake: &Arc<dyn crate::wlfw_group::Kick>,
+    ) -> TxOutcome<bool>;
+    fn resume(&self, completed: wireless_ath12k::htt::umac_recovery::Completed) -> TxOutcome<()>;
+    fn reserve_control(
+        &self,
+        owner: &super::Device,
+        registry: &Registry<'_, crate::wave7_module::Published>,
+        request: wireless_cfg80211::runtime::production::Reservation<
+            '_,
+            '_,
+            crate::genl::RequestBuffer,
+        >,
+    ) -> dispatch::Result<crate::wave7_protocol::TxControl>;
 }
 
 struct Accounting {
     bsses: Arena<Option<KBox<Bss>>>,
     peers: Arena<Option<KBox<Remote>>>,
-    credit: Option<Arc<dyn Credit>>,
+    credit: Option<Arc<dyn Producer>>,
 }
 
 type TxLink<'a> = tx::Link<'a, Pairwise<Key>, Pairwise<Key>, KBox<Grant>, TemplateBytes>;
@@ -69,6 +96,75 @@ fn projection_failure(error: Failure) -> tx::Failure {
 }
 
 impl Accounting {
+    fn bss(&self, id: InterfaceId) -> dispatch::Result<&Bss> {
+        self.bsses
+            .iter()
+            .flatten()
+            .find(|bss| bss.id() == id)
+            .map(|bss| &**bss)
+            .ok_or(dispatch::Error::NO_DEVICE)
+    }
+
+    fn destination(
+        &self,
+        bss: &Bss,
+        address: [u8; 6],
+    ) -> dispatch::Result<(&Remote, &ap_owner::Owner<Key>)> {
+        let remote = self
+            .peers
+            .iter()
+            .flatten()
+            .find(|remote| {
+                remote.control.target() == bss.target() && remote.control.address() == address
+            })
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        Ok((
+            remote,
+            remote
+                .data
+                .as_deref()
+                .ok_or(dispatch::Error::NOT_CONNECTED)?,
+        ))
+    }
+
+    #[inline(never)]
+    fn ap_link<'a>(
+        bss: &'a Bss,
+        peer: &'a Remote,
+        owner: &'a ap_owner::Owner<Key>,
+    ) -> TxOutcome<(TxLink<'a>, Wmm)> {
+        let ap = bss.ap().map_err(projection_failure)?;
+        let ap_data = ap.data().map_err(projection_failure)?;
+        let peer = peer.control.data(ap).map_err(projection_failure)?;
+        let link = owner.link(
+            ap_data.shared,
+            peer.station,
+            peer.port,
+            ap_data.binding,
+            ap_data.vdev,
+            peer.physical,
+            // Raw clear-control requires independent sequence authority.
+            None,
+        )?;
+        Ok((tx::Link::Ap(link), ap_data.wmm))
+    }
+
+    #[inline(never)]
+    fn group_link<'a>(bss: &'a Bss, owner: &'a group_owner::Owner) -> TxOutcome<TxLink<'a>> {
+        let ap = bss.ap().map_err(projection_failure)?;
+        let ap_data = ap.data().map_err(projection_failure)?;
+        let physical = bss.local().ok_or(tx::Failure::Ownership)?;
+        let (keys, selected) = ap.group_data().ok_or(EBUSY)?;
+        Ok(tx::Link::Group(owner.link(
+            ap_data.link,
+            ap_data.binding,
+            ap_data.vdev,
+            physical,
+            keys,
+            selected,
+        )?))
+    }
+
     /// Resolve only the live attachment owning the exact selected queue.
     /// The current AP and association may have closed while its original
     /// terminal accounting remains retained; they cannot authorize TX.
@@ -87,7 +183,7 @@ impl Accounting {
                 if !owner.contains(route) {
                     // A close between selection and mapping is not a lost
                     // owner. Cancel its original private reservation.
-                    return Err(wireless_cfg80211::dispatch::Error::STALE.into());
+                    return Err(dispatch::Error::STALE.into());
                 }
                 let bss = self
                     .bsses
@@ -95,19 +191,7 @@ impl Accounting {
                     .flatten()
                     .find(|bss| bss.target() == peer.control.target())
                     .ok_or(tx::Failure::Ownership)?;
-                let ap = bss.ap().map_err(projection_failure)?;
-                let ap_data = ap.data().map_err(projection_failure)?;
-                let peer = peer.control.data(ap).map_err(projection_failure)?;
-                Ok(tx::Link::Ap(owner.link(
-                    ap_data.shared,
-                    peer.station,
-                    peer.port,
-                    ap_data.binding,
-                    ap_data.vdev,
-                    peer.physical,
-                    // Raw clear-control requires independent sequence authority.
-                    None,
-                )?))
+                Ok(Self::ap_link(bss, peer, owner)?.0)
             }
             mac::Source::Group(_) => {
                 let route = route.group()?;
@@ -118,21 +202,60 @@ impl Accounting {
                     .filter_map(|bss| Some((bss, bss.group.as_ref()?)))
                     .find(|(_, owner)| owner.contains(route))
                     .ok_or(tx::Failure::Ownership)?;
-                let ap = bss.ap().map_err(projection_failure)?;
-                let ap_data = ap.data().map_err(projection_failure)?;
-                let physical = bss.local().ok_or(tx::Failure::Ownership)?;
-                let (keys, selected) = ap.group_data().ok_or(EBUSY)?;
-                Ok(tx::Link::Group(owner.link(
-                    ap_data.link,
-                    ap_data.binding,
-                    ap_data.vdev,
-                    physical,
-                    keys,
-                    selected,
-                )?))
+                Self::group_link(bss, owner)
             }
             mac::Source::Station(_) => Err(tx::Failure::Ownership),
         }
+    }
+
+    /// Qualify actual Ethernet destination using the original AP self
+    /// peer or original associated remote, never a firmware peer number.
+    #[inline(never)]
+    fn ethernet<'a>(
+        &'a self,
+        bss: &'a Bss,
+        address: [u8; 6],
+    ) -> dispatch::Result<(TxLink<'a>, Queues<'a>, Wmm)> {
+        if address[0] & 1 != 0 {
+            let group = bss.group.as_ref().ok_or(dispatch::Error::NOT_CONNECTED)?;
+            let link = Self::group_link(bss, group).map_err(tx::Failure::dispatch)?;
+            return Ok((link, Queues::Group, Wmm::default()));
+        }
+        let (peer, owner) = self.destination(bss, address)?;
+        let (link, wmm) = Self::ap_link(bss, peer, owner).map_err(tx::Failure::dispatch)?;
+        Ok((link, Queues::Ap(owner.queues()?), wmm))
+    }
+
+    /// Qualify the exact original controlled port and route before
+    /// retaining userspace request storage; no queue is charged yet.
+    #[inline(never)]
+    fn control<'a>(
+        &self,
+        registry: &Registry<'_, impl ProfileSource>,
+        target: Target,
+        frame: ControlFrame<'a>,
+    ) -> dispatch::Result<(control_port::Transmit<'a, mac::Source>, ControlBinding)> {
+        let bss = self.bss(target.id())?;
+        let (peer, owner) = self.destination(bss, frame.destination)?;
+        let (link, wmm) = Self::ap_link(bss, peer, owner).map_err(tx::Failure::dispatch)?;
+        let binding = ControlBinding::Ap(
+            bss.ap()
+                .map_err(projection_failure)
+                .and_then(|ap| ap.control_port().map_err(projection_failure))
+                .map_err(tx::Failure::dispatch)?,
+        );
+        let route = owner
+            .queues()?
+            .select(
+                frame.protocol == owner.peer()?.policy().ethertype,
+                PriorityInput::Default,
+                wmm,
+                None,
+            )
+            .map_err(mac_error)?
+            .erase();
+        let qualified = binding.transmit(registry, &link, route, target, frame)?;
+        Ok((qualified, binding))
     }
 }
 
@@ -164,7 +287,7 @@ pub(super) struct Data {
     accounting: Accounting,
     ps: wireless_core::ApPackets<HostSkb>,
     retirement: status::SoftwareTerminal,
-    rf: Option<ActiveRf<NativePolicy>>,
+    rf: Option<KBox<ActiveRf<NativePolicy>>>,
     closed: bool,
 }
 
@@ -446,6 +569,146 @@ impl Data {
         } ? Error))
     }
 
+    /// Admit the exact original normalized host skb. Check the actual
+    /// Linux endpoint token as well as the shared inventory activation.
+    #[inline(never)]
+    pub(super) fn enqueue<I: ProfileSource>(
+        &mut self,
+        registry: &Registry<'_, I>,
+        activation: EndpointActivation<Activation>,
+        packet: HostSkb,
+        clock: Clock,
+    ) -> core::result::Result<(), Rejected<HostSkb>> {
+        let result = (|| {
+            if self.closed || activation.route().interface().wiphy() != self.id {
+                return Err(dispatch::Error::STALE);
+            }
+            let id = activation.route().interface();
+            if registry.running(id)? != activation.route() {
+                return Err(dispatch::Error::STALE);
+            }
+            let bss = self.accounting.bss(id)?;
+            let expected = bss
+                .host()
+                .and_then(|host| host.endpoint.active())
+                .ok_or(dispatch::Error::NOT_CONNECTED)?;
+            if expected != activation {
+                return Err(dispatch::Error::STALE);
+            }
+            let header = packet.header().ok_or(dispatch::Error::PROTOCOL)?;
+            let (link, queues, wmm) = self.accounting.ethernet(bss, header.destination)?;
+            Ok((expected, link, queues, wmm))
+        })();
+        let (expected, link, queues, wmm) = match result {
+            Ok(value) => value,
+            Err(reason) => return Err(Rejected { reason, packet }),
+        };
+        let Some(active) = self.rf.as_mut() else {
+            return Err(Rejected {
+                reason: dispatch::Error::DOWN,
+                packet,
+            });
+        };
+        let (_, mut rf) = match active.owner() {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(Rejected {
+                    reason: dispatch::Error::platform(error.to_errno()),
+                    packet,
+                });
+            }
+        };
+        producer::enqueue(
+            &mut Authorities {
+                registry,
+                rf: &mut rf,
+                radio: &mut self.radio,
+                clock: (clock.ms, clock.us),
+            },
+            &link,
+            (activation, expected),
+            queues,
+            wmm,
+            None,
+            packet,
+        )
+    }
+
+    pub(super) fn qualify_control<'a, I: ProfileSource>(
+        &self,
+        registry: &Registry<'_, I>,
+        target: Target,
+        frame: ControlFrame<'a>,
+    ) -> dispatch::Result<control_port::Transmit<'a, mac::Source>> {
+        if self.closed || self.rf.is_none() || target.id().wiphy() != self.id {
+            return Err(dispatch::Error::DOWN);
+        }
+        Ok(self.accounting.control(registry, target, frame)?.0)
+    }
+
+    #[inline(never)]
+    pub(super) fn enqueue_control<I: ProfileSource>(
+        &mut self,
+        registry: &Registry<'_, I>,
+        target: Target,
+        frame: ControlFrame<'_>,
+        request: control_port::Transmit<'_, mac::Source>,
+        packet: HostSkb,
+        clock: Clock,
+    ) -> core::result::Result<Option<NonZeroU64>, Rejected<HostSkb>> {
+        let result = (|| {
+            if self.closed || target.id().wiphy() != self.id {
+                return Err(dispatch::Error::STALE);
+            }
+            let (current, binding) = self.accounting.control(registry, target, frame)?;
+            if current != request {
+                return Err(dispatch::Error::STALE);
+            }
+            let bss = self.accounting.bss(target.id())?;
+            let host = bss.host().ok_or(dispatch::Error::NOT_CONNECTED)?;
+            let link = self
+                .accounting
+                .resolve(request.route())
+                .map_err(tx::Failure::dispatch)?;
+            Ok((binding, &host.net, link))
+        })();
+        let (binding, net, link) = match result {
+            Ok(value) => value,
+            Err(reason) => return Err(Rejected { reason, packet }),
+        };
+        let Some(active) = self.rf.as_mut() else {
+            return Err(Rejected {
+                reason: dispatch::Error::DOWN,
+                packet,
+            });
+        };
+        let (_, mut rf) = match active.owner() {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(Rejected {
+                    reason: dispatch::Error::platform(error.to_errno()),
+                    packet,
+                });
+            }
+        };
+        producer::enqueue_control(
+            &mut Authorities {
+                registry,
+                rf: &mut rf,
+                radio: &mut self.radio,
+                clock: (clock.ms, clock.us),
+            },
+            &link,
+            target,
+            frame,
+            &request,
+            packet,
+            &mut self.statuses,
+            binding,
+            net,
+        )
+    }
+
     /// Select from the one radio scheduler under Core. This radio uses
     /// unmetered policy; no measured or invented airtime is supplied.
     #[inline(never)]
@@ -528,9 +791,60 @@ impl Data {
         }
     }
 
+    pub(super) fn bind_producer(&mut self, producer: Arc<dyn Producer>) -> dispatch::Result<()> {
+        if self.closed || self.accounting.credit.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.accounting.credit = Some(producer);
+        Ok(())
+    }
+
+    pub(super) fn producer(&self) -> Option<Arc<dyn Producer>> {
+        self.accounting.credit.clone()
+    }
+
+    pub(super) fn take_producer(&mut self) -> Option<Arc<dyn Producer>> {
+        if self.closed {
+            self.accounting.credit.take()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn bind_host(
+        &mut self,
+        owner: &crate::native_netdev::Registered<crate::wave7_protocol::Tx>,
+        net: crate::genl::Net,
+    ) -> Outcome<()> {
+        if self.closed || self.accounting.credit.is_none() {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        self.bss_mut(owner.id())?.bind_host(owner, net)
+    }
+
+    pub(super) fn take_host(&mut self) -> Option<Host> {
+        if !self.closed {
+            return None;
+        }
+        self.accounting
+            .bsses
+            .iter_mut()
+            .flatten()
+            .find_map(|bss| bss.take_host())
+    }
+
     pub(super) fn credit(&self) {
         if let Some(credit) = &self.accounting.credit {
             credit.kick();
+        }
+        for host in self
+            .accounting
+            .bsses
+            .iter()
+            .flatten()
+            .filter_map(|bss| bss.host())
+        {
+            host.endpoint.credit();
         }
     }
 
@@ -613,6 +927,7 @@ impl Data {
             || !proof.quiesced().contains(self.boot)
             || !self.statuses.empty()
             || !self.retirement.empty()
+            || self.accounting.credit.is_some()
         {
             return Err(Failure::Kernel(EBUSY));
         }
@@ -644,13 +959,12 @@ impl Data {
         if !self.radio.drained() || rf.as_ref().is_some_and(|owner| !owner.drained()) {
             return Err(Failure::Kernel(EBUSY));
         }
-        self.accounting.credit = None;
         Ok(())
     }
 
     /// Move the original closed RF owner outside Core only after complete
     /// logical and physical retirement, for durable journal I/O.
-    pub(super) fn take_rf(&mut self) -> Option<ActiveRf<NativePolicy>> {
+    pub(super) fn take_rf(&mut self) -> Option<KBox<ActiveRf<NativePolicy>>> {
         self.rf.take()
     }
 

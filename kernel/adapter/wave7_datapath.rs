@@ -143,7 +143,7 @@ impl Failure {
             || matches!(self, Self::Kernel(error) if *error == EIO)
     }
 
-    fn dispatch(self) -> dispatch::Error {
+    pub(crate) fn dispatch(self) -> dispatch::Error {
         match self {
             Self::Kernel(error) => dispatch::Error::platform(error.to_errno()),
             Self::Shared(error) => error,

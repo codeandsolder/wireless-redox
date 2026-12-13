@@ -193,12 +193,13 @@ static RF_CHECKOUT: fn(
     &[Channel],
     u64,
     (usize, usize),
-) -> core::result::Result<ActiveRf<NativePolicy>, (Error, NativePolicy)> = BootRadio::activate;
+) -> core::result::Result<
+    KBox<ActiveRf<NativePolicy>>,
+    (Error, NativePolicy),
+> = BootRadio::activate;
 
 #[used]
-static RF_RETURN: fn(
-    ActiveRf<NativePolicy>,
-) -> core::result::Result<NativePolicy, (Error, ActiveRf<NativePolicy>)> = ActiveRf::finish;
+static RF_RETURN: fn(&mut ActiveRf<NativePolicy>) -> Result<NativePolicy> = ActiveRf::finish;
 
 // Code-generate the actual coherent allocation, ordered mailbox
 // operations and proof-gated release. No firmware command or IRQ is

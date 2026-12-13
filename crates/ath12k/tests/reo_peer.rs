@@ -147,6 +147,23 @@ fn read_command(backend: &Backend, failed: bool) -> Result<(Status, u64), String
     Ok((check(Status::parse(kind.status_tag(), &status))?, address))
 }
 
+fn check_closed_allocation(arena: &TestArena, allocation: AllocationId) -> Result<usize, String> {
+    let i = usize::try_from(allocation.serial.get() - 1).map_err(|e| e.to_string())?;
+    let tid =
+        wireless_ath12k::reo::Tid::new(u8::try_from(i).map_err(|e| e.to_string())?).ok_or("tid")?;
+    assert_eq!(arena.allocation_tid(allocation), Some(tid));
+    assert!(arena.queue(tid).is_none(), "closed queue cannot admit RX");
+    let foreign = AllocationId {
+        boot: BootIdentity {
+            generation: NonZeroU64::new(2).ok_or("generation")?,
+            ..BOOT
+        },
+        ..allocation
+    };
+    assert!(arena.allocation_tid(foreign).is_none());
+    Ok(i)
+}
+
 fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
     let backend = Backend::default();
     let source = Source::new(check(Geometry::new(4, 48))?, backend.clone());
@@ -199,21 +216,8 @@ fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
             None
         );
 
-        let i = usize::try_from(completion.owner.allocation().serial.get() - 1)
-            .map_err(|e| e.to_string())?;
         let allocation = completion.owner.allocation();
-        let tid = wireless_ath12k::reo::Tid::new(u8::try_from(i).map_err(|e| e.to_string())?)
-            .ok_or("tid")?;
-        assert_eq!(arena.allocation_tid(allocation), Some(tid));
-        assert!(arena.queue(tid).is_none(), "closed queue cannot admit RX");
-        let foreign = AllocationId {
-            boot: BootIdentity {
-                generation: NonZeroU64::new(2).ok_or("generation")?,
-                ..BOOT
-            },
-            ..allocation
-        };
-        assert!(arena.allocation_tid(foreign).is_none());
+        let i = check_closed_allocation(arena, allocation)?;
         if !retained.contains(&allocation) {
             retained.push(allocation);
         }
@@ -894,7 +898,10 @@ fn recovery_never_rewrites_detached_or_uninstalled_queues_and_retains_failed_own
     })
 }
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "shared WMI fixtures provide additional INIT geometries to other tests"
+)]
 #[path = "support/wmi_init.rs"]
 mod wmi_fixture;
 

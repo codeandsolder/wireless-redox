@@ -198,7 +198,13 @@ where
     }
 }
 
-#[allow(dead_code)]
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "fixture compiled independently by tests that drive individual stages"
+    )
+)]
 pub fn run_recoveries(
     boots: [BootIdentity; 2],
     clock: &Rc<Cell<u64>>,

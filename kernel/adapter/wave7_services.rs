@@ -6,6 +6,7 @@ use super::{
     wireless_core::{Arena, Rf, RfResources},
 };
 use core::{
+    mem::MaybeUninit,
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -373,7 +374,7 @@ impl BootRadio {
         possible_dfs: &[Channel],
         nop_ms: u64,
         capacity: (usize, usize),
-    ) -> core::result::Result<ActiveRf<P>, (Error, P)> {
+    ) -> core::result::Result<KBox<ActiveRf<P>>, (Error, P)> {
         let Ok(_activity) = self.admission.enter() else {
             return Err((ENODEV, policy));
         };
@@ -413,6 +414,12 @@ impl BootRadio {
             Ok(networks) => networks,
             Err(error) => return Err((error, policy)),
         };
+        // Allocate the final boot-local owner before extracting history.
+        // Allocation failure cannot lose the checked-out physical slot.
+        let storage = match KBox::new_uninit(GFP_KERNEL) {
+            Ok(storage) => storage,
+            Err(error) => return Err((error.into(), policy)),
+        };
         let Some(stored) = slot.history.take() else {
             return Err((EBUSY, policy));
         };
@@ -431,6 +438,7 @@ impl BootRadio {
         };
         self.start_rf(
             slot,
+            storage,
             store,
             RfResources {
                 history,
@@ -447,9 +455,10 @@ impl BootRadio {
     fn start_rf<P: PolicyProvider>(
         &self,
         slot: &mut PhysicalRadio,
+        storage: KBox<MaybeUninit<ActiveRf<P>>>,
         store: Store,
         resources: RfResources<P>,
-    ) -> core::result::Result<ActiveRf<P>, (Error, P)> {
+    ) -> core::result::Result<KBox<ActiveRf<P>>, (Error, P)> {
         let authority = match Rf::start(resources, monotonic_ms()) {
             Ok(authority) => authority,
             Err((_, resources)) => {
@@ -457,10 +466,10 @@ impl BootRadio {
                 return Err((EINVAL, resources.policy));
             }
         };
-        Ok(ActiveRf {
+        Ok(storage.write(ActiveRf {
             radio: self.clone(),
             active: Some((store, authority)),
-        })
+        }))
     }
 }
 
@@ -494,22 +503,22 @@ impl<P: PolicyProvider> ActiveRf<P> {
     /// only after every producer, network and checkpoint has drained.
     /// A failed return preserves the entire live owner, without reopening.
     #[inline(never)]
-    pub(crate) fn finish(mut self) -> core::result::Result<P, (Error, Self)> {
+    pub(crate) fn finish(&mut self) -> Result<P> {
         let group = self.radio.group.clone();
         let mut state = group.state.lock();
         let slot = match self.radio.current(&mut state) {
             Ok(slot) if slot.history.is_none() => slot,
-            Ok(_) => return Err((EBUSY, self)),
-            Err(error) => return Err((error, self)),
+            Ok(_) => return Err(EBUSY),
+            Err(error) => return Err(error),
         };
         let Some((store, authority)) = self.active.take() else {
-            return Err((EINVAL, self));
+            return Err(EINVAL);
         };
         let resources = match authority.into_resources() {
             Ok(resources) => resources,
             Err(authority) => {
                 self.active = Some((store, authority));
-                return Err((EBUSY, self));
+                return Err(EBUSY);
             }
         };
         slot.history = Some(Stored::Qualified(store, resources.history));
