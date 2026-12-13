@@ -455,6 +455,51 @@ check_hostap_common_packages() (
     echo WAVE7_STANDALONE_HOSTAP_PACKAGE_CLOSURES_PASS
 )
 
+# Every fresh image, including a diagnostic, must pass the same
+# complete userspace gate. Standalone package solving is limited to the
+# exact authenticated installed archives, not other versions elsewhere
+# in the build's repository. Historical receipts remain evidence for
+# their original admission, not a new qualification.
+check_image_userspace() (
+    local apk=$1 root=$2 repo=$3 keys=$4 scratch=$5 arch=$6 evidence=$7
+    local scripts work name version wpad_version wifi_version
+    scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+    sha256sum -c --quiet "$scratch/installed-archives.sha256" ||
+        fail 'authenticated APK inputs changed before image userspace gate'
+    work=$(mktemp -d "$scratch/image-userspace.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
+        "$root" "$scratch/selected-packages" "$evidence/userspace-closure.json" || return 1
+    check_userspace_package_dependencies "$apk" "$root" "$repo" "$keys" "$scratch" "$arch" \
+        "$evidence/userspace-closure.json" "$evidence/userspace-package-dependencies.json" || return 1
+    mkdir "$work/repo" || return 1
+    while IFS=$'\t' read -r name version _; do
+        ln -s "$(realpath -e "$repo/$name-$version.apk")" "$work/repo/$name-$version.apk" || return 1
+    done < "$scratch/installed-identities"
+    # Reuse the index constructed by the full image graph solver from
+    # precisely these archives. The standalone audit also authenticates
+    # all selected identities against a fresh index of the private repo.
+    cp "$scratch/userspace-package-solve/packages.adb" "$work/repo/packages.adb" || return 1
+    wpad_version=$(awk -F '\t' '$1=="wpad-basic-mbedtls" {print $2; n++} END {exit n!=1}' \
+        "$scratch/installed-identities") || fail 'missing exact wpad version'
+    wifi_version=$(awk -F '\t' '$1=="wifi-scripts" {print $2; n++} END {exit n!=1}' \
+        "$scratch/installed-identities") || fail 'missing exact wifi-scripts version'
+    check_hostap_common_packages "$apk" "$work/repo" "$keys" "$arch" "$work/standalone" \
+        "$wpad_version" "$wifi_version" "$evidence/hostap-standalone-packages.json" || return 1
+    # Independently compare every standalone name, version and package
+    # identity with the original authenticated installed set.
+    jq -e --rawfile installed "$scratch/installed-identities" '
+        ($installed|split("\n")|map(select(length>0)|split("\t")|
+            {key:.[0],value:{version:.[1],identity:.[2]}})|from_entries) as $image |
+        all((.wpad.installed + .wifi_scripts.installed)[];
+            . as $pkg | $image[$pkg.name]=={version:$pkg.version,identity:$pkg.identity})
+    ' "$evidence/hostap-standalone-packages.json" >/dev/null ||
+        fail 'standalone userspace identity differs from image'
+    sha256sum -c --quiet "$scratch/installed-archives.sha256" ||
+        fail 'authenticated APK inputs changed during image userspace gate'
+    echo WAVE7_EXACT_IMAGE_USERSPACE_PASS
+)
+
 # Verify the original image repository, using only the actual build trust
 # anchor. Every explicit package must be the same archive the image used.
 check_image_package_authenticity() (
@@ -1329,6 +1374,8 @@ main() (
         --require-module "$module.ko" > "$work/closure.json"
     check_module_package_dependencies "$apk" "$tree/staging_dir/packages/qualcommbe" \
         "$work/image-keys" "$work" "$arch" "$work/closure.json" "$evidence/module-package-dependencies.json"
+    check_image_userspace "$apk" "$root" "$tree/staging_dir/packages/qualcommbe" \
+        "$work/image-keys" "$work" "$arch" "$evidence"
     band=$("$tree/scripts/wave7/stage-firmware.sh" selected-band "$config")
     "$tree/scripts/wave7/stage-firmware.sh" verify-root "$root" "$band"
 

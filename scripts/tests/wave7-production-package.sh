@@ -100,11 +100,10 @@ if [[ ${1:-} == --userspace-package-dependencies && $# == 7 ]]; then
     work=$(mktemp -d "$test_scratch/userspace-package-contract.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     check_installed_package_identities "$test_apk" "$test_root" "$test_repo" "$test_keys" "$work"
-    cut -f1 "$work/installed-identities" > "$work/selected"
-    uv run --offline --no-project python -B "$test_scripts/wave7-userspace-closure.py" \
-        "$test_root" "$work/selected" "$work/closure.json"
-    check_userspace_package_dependencies "$test_apk" "$test_root" "$test_repo" "$test_keys" \
-        "$work" "$test_arch" "$work/closure.json" "$work/qualified.json"
+    cut -f1 "$work/installed-identities" > "$work/selected-packages"
+    check_image_userspace "$test_apk" "$test_root" "$test_repo" "$test_keys" \
+        "$work" "$test_arch" "$work"
+    cp "$work/userspace-package-dependencies.json" "$work/qualified.json"
     jq -e 'any(.edges[]; .consumer=="hostapd-common" and
         .provider=="ucode-mod-rtnl" and .kind=="ucode-import" and
         .file=="usr/share/hostap/common.uc" and .dependency=="usr/lib/ucode/rtnl.so")' \

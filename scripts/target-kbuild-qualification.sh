@@ -260,11 +260,12 @@ wave7_preflight() (
             check_installed_kernel_payload "$2" "$3" "$4" "$6" "$7"' \
             sh "$scripts/wave7-production-package.sh" "$apk" "$image_root" "$work/repo" "$work/keys" "$work" \
             "$(cat "$kernel/include/config/kernel.release")" "$(cat "$kernel/.vermagic")"
-        uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
-            "$image_root" "$evidence/package/selected-packages" "$work/userspace-elf-closure.json"
-        bash -c 'source "$1"; shift; check_userspace_package_dependencies "$@"' \
-            sh "$scripts/wave7-production-package.sh" "$apk" "$image_root" "$work/repo" "$work/keys" \
-            "$work" "$arch" "$work/userspace-elf-closure.json" "$work/userspace-package-dependencies.json"
+        # The exact authenticated image gate already executed the target
+        # loader, compiler and independent package solves. Do not solve
+        # again against a broader repository which may contain other versions.
+        cp "$evidence/package/userspace-closure.json" "$work/userspace-elf-closure.json"
+        cp "$evidence/package/userspace-package-dependencies.json" \
+            "$evidence/package/hostap-standalone-packages.json" "$work/"
         cmp -s "$wireless_apk" "$work/repo/${wireless_apk##*/}"
         cmp -s "$binary" "$image_root/usr/sbin/wpad"
         for applet in hostapd wpa_supplicant; do
@@ -304,9 +305,11 @@ wave7_preflight() (
     done
     iw_version=$(sed -n 's/^iw=//p' "$work/runtime-packages")
     wifi_version=$(sed -n 's/^wifi-scripts=//p' "$work/runtime-packages")
-    bash -c 'source "$1"; shift; check_hostap_common_packages "$@"' \
-        sh "$scripts/wave7-production-package.sh" "$apk" "$work/repo" "$work/keys" "$arch" \
-        "$work/standalone-hostap" "$version" "$wifi_version" "$work/hostap-standalone-packages.json"
+    if [ "$phase" != production ]; then
+        bash -c 'source "$1"; shift; check_hostap_common_packages "$@"' \
+            sh "$scripts/wave7-production-package.sh" "$apk" "$work/repo" "$work/keys" "$arch" \
+            "$work/standalone-hostap" "$version" "$wifi_version" "$work/hostap-standalone-packages.json"
+    fi
     "$apk" --allow-untrusted --network=no --root "$work/root" --arch "$arch" \
         --repositories-file /dev/null --repository "file://$work/repo/packages.adb" \
         add --usermode --initdb --no-scripts "$@"

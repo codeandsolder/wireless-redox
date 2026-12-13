@@ -160,7 +160,7 @@ arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$config")
 test -n "$arch"
 check_module_package_dependencies "$apk" "$package_repo" "$work/image-keys" "$work" "$arch" \
     "$evidence/module-closure.json" "$evidence/module-package-dependencies.json"
-uv run --offline --no-project python -B "$here/wave7-userspace-closure.py" "$root" "$work/selected-packages" "$evidence/userspace-closure.json"
+check_image_userspace "$apk" "$root" "$package_repo" "$work/image-keys" "$work" "$arch" "$evidence"
 printf '%s\n' "$owrt_revision" > "$evidence/openwrt-revision"
 printf '%s\n' "$revision" > "$evidence/wireless-revision"
 printf '%s\n' "$source_receipt" > "$evidence/wireless-integration-head"

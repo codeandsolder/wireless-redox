@@ -193,7 +193,27 @@ Evidence: admissions/wave7-coldboot-package-reconcile-20261213-c521/.
 
 ## Userspace APK dependency closure
 
-The production gate now uses the same exact-version APK dependency
+Every new production or diagnostic image now uses one exact-image
+userspace gate in `check_image_userspace`. It performs the target
+loader/compiler audit, exact-version signed APK dependency solves and
+both independent hostap package installations. The standalone
+repository contains only authenticated installed archive identities
+and the index generated from those archives, not other versions in the
+build repository. Every resulting standalone name/version/identity is
+compared back to the full image's installed identity set. The outer
+production qualification consumes the image admission reports rather
+than rerunning these expensive checks against a broader repository.
+The historical admission receipts remain immutable; an old diagnostic
+root must not be newly admitted if its package graph fails this gate.
+The actual mixed-version repository regression contains both the
+retained r5/r10 and corrected r7/r11 archives. The corrected 129-APK
+root passes all 434 concrete edges, 69 owner solves, and independent
+18/24-package closures; the historical root fails the original
+wpad-to-wifi-scripts dependency even with the corrected archives
+available. Evidence:
+admissions/wave7-exact-image-userspace-20261213-c521/.
+
+The userspace gate uses the same exact-version APK dependency
 solver as the linked kernel module gate. Each observed userspace loader
 scope is resolved to the actual signed APK file owners; direct DT_NEEDED
 entries are checked against the target loader's resolution, including
