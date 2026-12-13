@@ -12,8 +12,15 @@ use core::ops::DerefMut;
 pub enum Rejected<T> {
     /// All preallocated slots are occupied.
     Full(T),
-    /// The original receive admission was permanently closed.
+    /// The original receive admission was paused or permanently closed.
     Closed(T),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Admission {
+    Open,
+    Paused,
+    Closed,
 }
 
 /// Caller-allocated circular storage. Serialization is external.
@@ -23,7 +30,7 @@ pub struct Queue<T, S> {
     head: usize,
     tail: usize,
     len: usize,
-    closed: bool,
+    admission: Admission,
     types: core::marker::PhantomData<T>,
 }
 
@@ -40,7 +47,7 @@ impl<T, S: DerefMut<Target = [Option<T>]>> Queue<T, S> {
             head: 0,
             tail: 0,
             len: 0,
-            closed: false,
+            admission: Admission::Open,
             types: core::marker::PhantomData,
         })
     }
@@ -49,7 +56,7 @@ impl<T, S: DerefMut<Target = [Option<T>]>> Queue<T, S> {
     /// # Errors
     /// Closed or full FIFO returns the original owner unchanged.
     pub fn push(&mut self, owner: T) -> Result<(), Rejected<T>> {
-        if self.closed {
+        if self.closed() {
             return Err(Rejected::Closed(owner));
         }
         if self.len == self.slots.len() {
@@ -64,21 +71,44 @@ impl<T, S: DerefMut<Target = [Option<T>]>> Queue<T, S> {
     /// Check out the next owner only while receive admission is live.
     #[must_use = "consume the original receive owner outside the FIFO lock"]
     pub fn pop(&mut self) -> Option<T> {
-        if self.closed {
+        if self.closed() {
             return None;
         }
         self.remove()
     }
 
+    /// Pause the original FIFO for same-boot recovery. Pending complete
+    /// MPDUs can be discarded after joining the checked-out consumer.
+    /// A terminally closed queue cannot be paused or reopened.
+    #[must_use]
+    pub fn pause(&mut self) -> bool {
+        if self.admission != Admission::Open {
+            return false;
+        }
+        self.admission = Admission::Paused;
+        true
+    }
+
+    /// Reopen only an empty paused FIFO after the sole consumer joins.
+    /// The caller must establish that join and the same-boot readmission.
+    #[must_use]
+    pub fn resume(&mut self) -> bool {
+        if self.admission != Admission::Paused || !self.is_empty() {
+            return false;
+        }
+        self.admission = Admission::Open;
+        true
+    }
+
     /// Seal admission before joining the sole consumer.
     pub const fn close(&mut self) {
-        self.closed = true;
+        self.admission = Admission::Closed;
     }
 
     /// Retire pending owners after closure, outside the FIFO lock.
     #[must_use = "release every original owner before freeing storage"]
     pub fn discard(&mut self) -> Option<T> {
-        if !self.closed {
+        if !self.closed() {
             return None;
         }
         self.remove()
@@ -103,6 +133,6 @@ impl<T, S: DerefMut<Target = [Option<T>]>> Queue<T, S> {
     /// Whether no further receive owners may enter.
     #[must_use = "do not rearm the worker after closure"]
     pub const fn closed(&self) -> bool {
-        self.closed
+        !matches!(self.admission, Admission::Open)
     }
 }

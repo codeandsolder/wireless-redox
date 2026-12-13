@@ -20,6 +20,7 @@ use kernel::{
     workqueue::{DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
+    htt::umac_recovery::{Completed, StagePermit},
     peer::Registry,
     rx_admission::{KeyTables, Policy},
     rx_delivery::{Queue, Rejected},
@@ -294,6 +295,8 @@ pub(crate) enum IngressRejected {
 struct State {
     queue: Queue<Deferred, Arena<Option<Deferred>>>,
     armed: bool,
+    pause: Option<super::RecoveryPause>,
+    last_serial: u64,
 }
 
 /// One original radio's bounded whole-MPDU handoff. The physical caller
@@ -326,7 +329,7 @@ impl<S: Sink> Worker<S> {
         Arc::pin_init(
             pin_init!(Self {
                 boot, sink, budget,
-                state <- Lock::new(State { queue, armed: false }, kernel::c_str!("wave7-rx-delivery"), kernel::static_lock_class!()),
+                state <- Lock::new(State { queue, armed: false, pause: None, last_serial: 0 }, kernel::c_str!("wave7-rx-delivery"), kernel::static_lock_class!()),
                 work <- DelayedWork::new(kernel::c_str!("wave7-rx-work"), kernel::static_lock_class!(),
                     kernel::c_str!("wave7-rx-delay"), kernel::static_lock_class!()),
             }),
@@ -352,10 +355,59 @@ impl<S: Sink> Worker<S> {
         Ok(())
     }
 
+    /// Close same-boot RX admission and asynchronously join every
+    /// original checked-out or queued MPDU. Old queued owners are dropped
+    /// by the existing process worker, never under the IRQ lock.
+    /// The paired runtime lock may be held; no synchronous worker flush.
+    pub(crate) fn pause_recovery(
+        this: &Arc<Self>,
+        permit: &StagePermit,
+        wake: &Arc<dyn crate::wlfw_group::Kick>,
+    ) -> Result<bool> {
+        let mut state = this.state.lock();
+        if let Some(old) = &state.pause {
+            if !old.matches(permit, wake) {
+                return Err(EINVAL);
+            }
+        } else {
+            let pause = super::RecoveryPause::new(this.boot, permit, state.last_serial, wake)?;
+            if !state.queue.pause() {
+                return Err(EBUSY);
+            }
+            state.last_serial = pause.serial.get();
+            state.pause = Some(pause);
+        }
+        if !state.armed && !state.queue.is_empty() {
+            state.armed = true;
+            reschedule(this.clone(), 0);
+        }
+        Ok(!state.armed && state.queue.is_empty())
+    }
+
+    /// Reopen the original FIFO only after both final firmware ACKs and
+    /// the actual process-consumer join. No old MPDU survives readmission.
+    pub(crate) fn resume_recovery(this: &Arc<Self>, completed: Completed) -> Result {
+        let pause = {
+            let mut state = this.state.lock();
+            let old = state.pause.as_ref().ok_or(EINVAL)?;
+            if !old.completed(completed) || state.armed || !state.queue.resume() {
+                return Err(EBUSY);
+            }
+            state.pause.take()
+        };
+        drop(pause);
+        Ok(())
+    }
+
     /// Close admission and join the one process consumer before releasing
     /// endpoint or native owners. Call outside HIF/Core and physical locks.
     pub(crate) fn close_join(this: &Arc<Self>) -> Result {
-        this.state.lock().queue.close();
+        let pause = {
+            let mut state = this.state.lock();
+            state.queue.close();
+            state.pause.take()
+        };
+        drop(pause);
         flush(&this.work);
         loop {
             let item = {
@@ -376,15 +428,33 @@ impl<S: Sink> WorkItem for Worker<S> {
 
     fn run(this: Arc<Self>) {
         for _ in 0..this.budget.get() {
-            let next = this.state.lock().queue.pop();
+            let (next, discard) = {
+                let mut state = this.state.lock();
+                if state.queue.closed() {
+                    (state.queue.discard(), true)
+                } else {
+                    (state.queue.pop(), false)
+                }
+            };
             let Some(batch) = next else { break };
-            this.sink.deliver(batch);
+            if discard {
+                drop(batch);
+            } else {
+                this.sink.deliver(batch);
+            }
         }
-        let mut state = this.state.lock();
-        if state.queue.closed() || state.queue.is_empty() {
-            state.armed = false;
-        } else {
-            reschedule(this.clone(), 0);
+        let wake = {
+            let mut state = this.state.lock();
+            if state.queue.is_empty() || (state.queue.closed() && state.pause.is_none()) {
+                state.armed = false;
+                state.pause.as_ref().map(|pause| pause.wake.clone())
+            } else {
+                reschedule(this.clone(), 0);
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            wake.kick();
         }
     }
 }

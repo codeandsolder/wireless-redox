@@ -249,7 +249,10 @@ pub fn run_recoveries(
         for words in &mut ops.fw.words {
             words[8..12].fill(0);
         }
-        assert_eq!(check(pair.advance(&mut ops))?, PairProgress::Recovered);
+        assert!(matches!(
+            check(pair.advance(&mut ops))?,
+            PairProgress::Recovered(_)
+        ));
     }
     Ok(())
 }

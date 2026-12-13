@@ -55,6 +55,54 @@ use super::{
     wireless_core,
 };
 
+/// Shared upper-worker binding to one exact paired recovery. A stale
+/// completion or another member's permit cannot reopen this worker.
+struct RecoveryPause {
+    setup: wireless_ath12k::htt::umac_recovery::Setup,
+    peer: wireless_ath12k::htt::umac_recovery::Setup,
+    serial: core::num::NonZeroU64,
+    wake: Arc<dyn super::wlfw_group::Kick>,
+}
+
+impl RecoveryPause {
+    fn new(
+        boot: wireless_ath12k::transport::BootIdentity,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        last: u64,
+        wake: &Arc<dyn super::wlfw_group::Kick>,
+    ) -> Result<Self> {
+        use wireless_ath12k::htt::umac_recovery::Stage;
+        if permit.setup().boot() != boot
+            || permit.stage() != Stage::PreReset
+            || permit.serial().get() <= last
+        {
+            return Err(EINVAL);
+        }
+        Ok(Self {
+            setup: permit.setup(),
+            peer: permit.peer(),
+            serial: permit.serial(),
+            wake: wake.clone(),
+        })
+    }
+
+    fn matches(
+        &self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        wake: &Arc<dyn super::wlfw_group::Kick>,
+    ) -> bool {
+        permit.stage() == wireless_ath12k::htt::umac_recovery::Stage::PreReset
+            && self.setup == permit.setup()
+            && self.peer == permit.peer()
+            && self.serial == permit.serial()
+            && Arc::ptr_eq(&self.wake, wake)
+    }
+
+    fn completed(&self, completed: wireless_ath12k::htt::umac_recovery::Completed) -> bool {
+        completed.contains(self.setup, self.peer, self.serial)
+    }
+}
+
 /// Copyable receipt metadata; the skb itself has a single physical owner.
 /// The original role identity survives in the erased receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

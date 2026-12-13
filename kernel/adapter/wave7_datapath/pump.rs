@@ -4,7 +4,7 @@
 //! between those Core transactions. All native callbacks defer to workers.
 
 use super::{
-    DataCharge, Failure, Staged,
+    DataCharge, Failure, RecoveryPause, Staged,
     core_sink::Projection,
     producer::{Cursor, Step},
     terminal,
@@ -25,7 +25,10 @@ use kernel::{
     time::{ClockSource, Monotonic, NSEC_PER_MSEC, NSEC_PER_USEC},
     workqueue::{DelayedWork, WorkItem},
 };
-use wireless_ath12k::transport::BootIdentity;
+use wireless_ath12k::{
+    htt::umac_recovery::{Completed, StagePermit},
+    transport::BootIdentity,
+};
 use wireless_cfg80211::{
     dispatch::{self, Operation, Target, operations::ControlFrame},
     endpoint::{Activation, RetryWhen},
@@ -36,7 +39,7 @@ use wireless_cfg80211::{
         station,
     },
 };
-use wireless_mac80211::tx_scheduler::Ac;
+use wireless_mac80211::tx_scheduler::{Ac, Cancel};
 
 type Endpoint = Activation<inventory::Activation>;
 type Rejected = station::Rejected<HostSkb>;
@@ -121,6 +124,9 @@ struct State<P: htc::Protocol> {
     armed: bool,
     closed: bool,
     failed: bool,
+    pause: Option<RecoveryPause>,
+    pause_joined: bool,
+    last_serial: u64,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -202,7 +208,7 @@ where
                 core, id, hif, terminal, budget, rings: ring_set,
                 state <- kernel::new_mutex!(State {
                     scratch: Some(scratch), requested: false, armed: false,
-                    closed: false, failed: false,
+                    closed: false, failed: false, pause: None, pause_joined: false, last_serial: 0,
                 }, "wave7-shared-tx"),
                 work <- DelayedWork::new(kernel::c_str!("wave7-shared-tx-work"),
                     kernel::static_lock_class!(), kernel::c_str!("wave7-shared-tx-delay"),
@@ -216,7 +222,7 @@ where
     /// the same original producer. No HIF/Core lock acquisition here.
     pub(crate) fn kick(this: &Arc<Self>) {
         let mut state = this.state.lock();
-        if state.closed || state.failed {
+        if state.closed || state.failed || state.pause.is_some() {
             return;
         }
         state.requested = true;
@@ -346,10 +352,83 @@ where
         Ok(Pass::Continue)
     }
 
+    #[inline(never)]
+    fn join_private(&self, scratch: &mut Scratch<P>, how: Cancel) -> Outcome<()> {
+        self.finish(&mut scratch.cursor)?;
+        scratch.staged.unmap_private()?;
+        self.core.terminal(self.id, |owner, _| {
+            self.check(owner)?;
+            let radio = owner.tx_owners()?.radio;
+            let Scratch { cursor, staged, .. } = scratch;
+            cursor.join_private(staged, radio, how, Clock::now().us)
+        })??;
+        self.finish(&mut scratch.cursor)?;
+        if !scratch.cursor.idle() || !scratch.staged.idle() {
+            return Err(Failure::Ownership);
+        }
+        Ok(())
+    }
+
+    /// Pause the original process producer and return private reservations
+    /// to their original scheduler in order. Never flush under the group
+    /// runtime lock. Pending work wakes that exact paired worker on join.
+    pub(crate) fn pause_recovery(
+        this: &Arc<Self>,
+        permit: &StagePermit,
+        wake: &Arc<dyn crate::wlfw_group::Kick>,
+    ) -> Outcome<bool> {
+        let mut state = this.state.lock();
+        if state.closed || state.failed {
+            return Err(EBUSY.into());
+        }
+        if let Some(old) = &state.pause {
+            if !old.matches(permit, wake) {
+                return Err(EINVAL.into());
+            }
+        } else {
+            let pause = RecoveryPause::new(this.hif.boot(), permit, state.last_serial, wake)?;
+            state.last_serial = pause.serial.get();
+            state.pause = Some(pause);
+            state.pause_joined = false;
+        }
+        if !state.armed && !state.pause_joined {
+            state.armed = true;
+            reschedule(this.clone(), 0);
+        }
+        Ok(!state.armed && state.pause_joined)
+    }
+
+    /// Resume the same producer only after both final firmware ACKs and
+    /// the original private-owner join. CPU queued frames remain owned.
+    pub(crate) fn resume_recovery(this: &Arc<Self>, completed: Completed) -> Outcome<()> {
+        let pause = {
+            let mut state = this.state.lock();
+            let old = state.pause.as_ref().ok_or(Failure::Ownership)?;
+            if !old.completed(completed)
+                || state.closed
+                || state.failed
+                || state.armed
+                || !state.pause_joined
+            {
+                return Err(EBUSY.into());
+            }
+            state.pause_joined = false;
+            state.pause.take()
+        };
+        drop(pause);
+        Self::kick(this);
+        Ok(())
+    }
+
     /// Close only after host/control admission is closed. No HIF borrow
     /// survives the worker join; any failed private rollback is retained.
     pub(crate) fn close_join(this: &Arc<Self>) -> Outcome<()> {
-        this.state.lock().closed = true;
+        let pause = {
+            let mut state = this.state.lock();
+            state.closed = true;
+            state.pause.take()
+        };
+        drop(pause);
         flush(&this.work);
         let mut scratch = {
             let mut state = this.state.lock();
@@ -358,21 +437,11 @@ where
             }
             state.scratch.take().ok_or(Failure::Ownership)?
         };
-        let result = (|| {
-            if scratch.cursor.idle() && scratch.staged.idle() {
-                return Ok(());
-            }
-            this.finish(&mut scratch.cursor)?;
-            scratch.staged.unmap_private()?;
-            this.core.terminal(this.id, |owner, _| {
-                this.check(owner)?;
-                let radio = owner.tx_owners()?.radio;
-                let Scratch { cursor, staged, .. } = &mut *scratch;
-                cursor.close(staged, radio, Clock::now().us)
-            })??;
-            this.finish(&mut scratch.cursor)?;
+        let result = if scratch.cursor.idle() && scratch.staged.idle() {
             Ok(())
-        })();
+        } else {
+            this.join_private(&mut scratch, Cancel::Return)
+        };
         this.state.lock().scratch = Some(scratch);
         result
     }
@@ -411,47 +480,70 @@ where
     type Pointer = Arc<Self>;
 
     fn run(this: Arc<Self>) {
-        let Some(mut scratch) = ({
+        let (scratch, paused) = {
             let mut state = this.state.lock();
             state.requested = false;
             if state.closed || state.failed {
                 state.armed = false;
-                None
+                (None, false)
             } else {
-                state.scratch.take()
+                (state.scratch.take(), state.pause.is_some())
             }
-        }) else {
-            return;
         };
-        let result = this
-            .hif
-            .with_runtime(|runtime| Ok(this.pass(runtime.controller, &mut scratch)));
-        let outcome = match result {
-            Ok(result) => result,
-            Err(ENODEV) if scratch.cursor.idle() && scratch.staged.idle() => Ok(Pass::Idle),
-            Err(error) => Err(error.into()),
+        let Some(mut scratch) = scratch else { return };
+        let outcome = if paused {
+            this.join_private(&mut scratch, Cancel::Requeue)
+                .map(|()| Pass::Idle)
+        } else {
+            let result = this
+                .hif
+                .with_runtime(|runtime| Ok(this.pass(runtime.controller, &mut scratch)));
+            match result {
+                Ok(result) => result,
+                Err(ENODEV) if scratch.cursor.idle() && scratch.staged.idle() => Ok(Pass::Idle),
+                Err(error) => Err(error.into()),
+            }
         };
         let outcome = if outcome.is_ok() && (!scratch.cursor.idle() || !scratch.staged.idle()) {
             Err(Failure::Ownership)
         } else {
             outcome
         };
-        {
+        let wake = {
             let mut state = this.state.lock();
             state.failed = outcome.is_err();
             state.armed = false;
             state.scratch = Some(scratch);
-            if let Ok(pass) = &outcome {
-                if !state.closed && (state.requested || *pass != Pass::Idle) {
-                    state.armed = true;
-                    let delay = if !state.requested && *pass == Pass::ResourceRetry {
-                        1
-                    } else {
-                        0
-                    };
-                    reschedule(this.clone(), delay);
+            if state.pause.is_some() && !state.closed {
+                if paused && outcome.is_ok() {
+                    state.pause_joined = true;
                 }
+                if state.failed || state.pause_joined {
+                    state.pause.as_ref().map(|pause| pause.wake.clone())
+                } else {
+                    // This pass started before the pause. Run the exact
+                    // private-owner join next, without another HIF borrow.
+                    state.armed = true;
+                    reschedule(this.clone(), 0);
+                    None
+                }
+            } else {
+                if let Ok(pass) = &outcome {
+                    if !state.closed && (state.requested || *pass != Pass::Idle) {
+                        state.armed = true;
+                        let delay = if !state.requested && *pass == Pass::ResourceRetry {
+                            1
+                        } else {
+                            0
+                        };
+                        reschedule(this.clone(), delay);
+                    }
+                }
+                None
             }
+        };
+        if let Some(wake) = wake {
+            wake.kick();
         }
         if let Err(failure) = outcome {
             this.terminal.producer_fault(failure);
