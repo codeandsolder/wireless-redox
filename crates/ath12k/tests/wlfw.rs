@@ -1076,7 +1076,7 @@ fn paired_retirement_publishes_both_actual_off_commands_before_receiving() -> Re
         |member, origin| fixture.borrow_mut().publish(member, origin, true),
         |member, origin| fixture.borrow_mut().acknowledge(member, origin, true),
     ))?;
-    assert_eq!(off.map(|off| off.identity()), [ORIGIN, PEER_ORIGIN]);
+    assert_eq!(off.map(wireless_ath12k::firmware_boot::Off::identity), [ORIGIN, PEER_ORIGIN]);
     assert_eq!(pair.receipts(), Some(off));
     assert_eq!(
         check(pair.advance(
@@ -1111,7 +1111,7 @@ fn paired_retirement_preserves_peer_receipt_after_rejected_off_without_resending
     assert_eq!(pair.receipts(), None);
     assert_eq!(pair.acknowledgement(0), None);
     assert_eq!(
-        pair.acknowledgement(1).map(|off| off.identity()),
+        pair.acknowledgement(1).map(wireless_ath12k::firmware_boot::Off::identity),
         Some(PEER_ORIGIN)
     );
     assert_eq!(
