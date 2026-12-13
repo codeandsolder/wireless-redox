@@ -614,3 +614,23 @@ fn occurrence_window_matches_enumeration_at_multiple_rates_and_scales() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn signed_interval_extrema_and_compensation_are_exact() -> Result<()> {
+    assert_eq!(Interval::new(1, 0), Err(Error::Invalid));
+    let full = Interval::new(i128::MIN, i128::MAX)?;
+    assert_eq!(full.width(), u128::MAX);
+    assert!(full.contains(i128::MIN));
+    assert!(full.contains(i128::MAX));
+    let anchor = at(tsf(1, 1_000_000_000), 0);
+    let compensated = CrossTime::around(anchor, i64::MAX, u64::MAX).ns();
+    assert_eq!(
+        compensated.lower(),
+        i128::from(i64::MAX) - i128::from(u64::MAX)
+    );
+    assert_eq!(
+        compensated.upper(),
+        i128::from(i64::MAX) + i128::from(u64::MAX)
+    );
+    Ok(())
+}

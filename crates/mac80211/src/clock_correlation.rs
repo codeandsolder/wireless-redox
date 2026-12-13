@@ -9,7 +9,10 @@ mod counter;
 mod estimator;
 mod math;
 
-use crate::telemetry::{Clock, Stamp};
+use crate::{
+    telemetry::{Clock, Stamp},
+    wide_math::ClosedInterval,
+};
 use core::num::NonZeroU64;
 pub use counter::Counter;
 pub use estimator::{Estimator, Limits, Mapping, Slot, Workspace};
@@ -139,68 +142,61 @@ impl Pair {
 /// Inclusive signed interval, used for nanoseconds relative to an explicit
 /// anchor or for the dimensionless oscillator rate in parts per billion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Interval {
-    lo: i128,
-    hi: i128,
-}
+pub struct Interval(ClosedInterval<i128>);
 
 impl Interval {
     /// The exact zero interval.
-    pub const ZERO: Self = Self { lo: 0, hi: 0 };
+    pub const ZERO: Self = Self::point(0);
+
+    const fn point(value: i128) -> Self {
+        Self(ClosedInterval::point(value))
+    }
 
     /// Checked inclusive bounds.
     /// # Errors
     /// Reversed bounds.
     pub const fn new(lo: i128, hi: i128) -> Result<Self> {
-        if lo > hi {
-            return Err(Error::Invalid);
+        match ClosedInterval::<i128>::new(lo, hi) {
+            Some(interval) => Ok(Self(interval)),
+            None => Err(Error::Invalid),
         }
-        Ok(Self { lo, hi })
     }
 
     /// Inclusive lower bound.
     #[must_use = "retain the lower uncertainty bound"]
     pub const fn lower(self) -> i128 {
-        self.lo
+        self.0.lower()
     }
 
     /// Inclusive upper bound.
     #[must_use = "retain the upper uncertainty bound"]
     pub const fn upper(self) -> i128 {
-        self.hi
+        self.0.upper()
     }
 
     /// Whether this interval contains the exact signed value.
     #[must_use = "test the qualified uncertainty coverage"]
     pub const fn contains(self, value: i128) -> bool {
-        value >= self.lo && value <= self.hi
+        self.0.contains(value)
     }
 
     /// Width of the inclusive bounds, in the same units.
     #[must_use = "measure the uncertainty width"]
     pub const fn width(self) -> u128 {
-        self.hi.abs_diff(self.lo)
+        self.0.width()
     }
 
     pub(super) fn add(self, other: Self) -> Result<Self> {
-        Self::new(
-            self.lo.checked_add(other.lo).ok_or(Error::Overflow)?,
-            self.hi.checked_add(other.hi).ok_or(Error::Overflow)?,
-        )
+        self.0.add(other.0).map(Self).ok_or(Error::Overflow)
     }
 
     pub(super) fn sub(self, other: Self) -> Result<Self> {
-        Self::new(
-            self.lo.checked_sub(other.hi).ok_or(Error::Overflow)?,
-            self.hi.checked_sub(other.lo).ok_or(Error::Overflow)?,
-        )
+        self.0.sub(other.0).map(Self).ok_or(Error::Overflow)
     }
 
     pub(super) fn expand(self, amount: i128) -> Result<Self> {
-        Self::new(
-            self.lo.checked_sub(amount).ok_or(Error::Overflow)?,
-            self.hi.checked_add(amount).ok_or(Error::Overflow)?,
-        )
+        let [lo, hi] = self.0.expanded_endpoints(amount).ok_or(Error::Overflow)?;
+        Self::new(lo, hi)
     }
 }
 
@@ -229,14 +225,9 @@ impl CrossTime {
     /// in nanoseconds relative to the original sample.
     #[must_use = "retain both compensation and measurement uncertainty"]
     pub fn around(stamp: Stamp, compensation_ns: i64, uncertainty_ns: u64) -> Self {
-        let correction = i128::from(compensation_ns);
-        let uncertainty = i128::from(uncertainty_ns);
         Self::new(
             stamp,
-            Interval {
-                lo: correction - uncertainty,
-                hi: correction + uncertainty,
-            },
+            Interval(ClosedInterval::around(compensation_ns, uncertainty_ns)),
         )
     }
 
@@ -270,11 +261,11 @@ impl CrossTime {
     pub fn tick_bounds(self) -> Result<[Stamp; 2]> {
         let ticks = relative_ticks(self.ns, self.anchor.clock.hz.get())?;
         let half = i128::from(HALF);
-        if ticks.lo <= -half || ticks.hi >= half || ticks.width() >= u128::from(HALF) {
+        if ticks.lower() <= -half || ticks.upper() >= half || ticks.width() >= u128::from(HALF) {
             return Err(Error::Ambiguous);
         }
-        let lo = i64::try_from(ticks.lo).map_err(|_| Error::Overflow)?;
-        let hi = i64::try_from(ticks.hi).map_err(|_| Error::Overflow)?;
+        let lo = i64::try_from(ticks.lower()).map_err(|_| Error::Overflow)?;
+        let hi = i64::try_from(ticks.upper()).map_err(|_| Error::Overflow)?;
         Ok([
             Stamp {
                 ticks: self.anchor.ticks.wrapping_add_signed(lo),
@@ -328,7 +319,7 @@ impl Sample {
         let target = CrossTime::around(before, compensation_ns, uncertainty_ns);
         Ok(Self {
             source: CrossTime::point(source),
-            target: CrossTime::new(before, target.ns.add(Interval::new(0, elapsed.hi)?)?),
+            target: CrossTime::new(before, target.ns.add(Interval::new(0, elapsed.upper())?)?),
         })
     }
 }
