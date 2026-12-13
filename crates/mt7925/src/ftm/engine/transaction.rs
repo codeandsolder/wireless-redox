@@ -4,8 +4,8 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
 use super::{
-    Banks, CoefficientImage, CoefficientUpload, EngineInput, Preparation, RegisterChange,
-    StageConfig, candidate_selector,
+    Banks, Coefficient, CoefficientImage, CoefficientUpload, EngineInput, Preparation,
+    RegisterChange, StageConfig, candidate_selector,
 };
 use crate::{
     ftm::{
@@ -495,58 +495,44 @@ enum UploadPhase {
     Done,
 }
 
-/// Original bounded coefficient programming sequence, separate from the
-/// report-specific gain/noise/gate setup and estimator.
+/// Bounded original coefficient-command and busy-poll sequence.
 ///
-/// No ownership or coefficient-RAM retention certificate is implied by its completion.
-///
-/// The caller must retain the original exclusive access across every
-/// step, and handle physical cleanup/recovery on interruption. This
-/// program neither changes the report route nor acknowledges a latch.
+/// The caller supplies the original, geometry-appropriate command order
+/// and retains exclusive PHY access across every step. Completion says
+/// only that the supplied sequence was executed; no complete-image or
+/// RAM residency certificate can be inferred from this primitive.
 #[derive(Debug)]
-#[must_use = "retain the original coefficient program until completion or recovery"]
-pub struct CoefficientProgram {
-    upload: CoefficientUpload,
+#[must_use = "retain the coefficient sequence until completion or recovery"]
+pub struct CoefficientSequence<S> {
+    source: S,
     phase: UploadPhase,
     wait: Option<Wait>,
 }
 
-impl CoefficientProgram {
-    /// Construct a full program from the recovered width/primary geometry.
-    #[must_use = "program the exact geometry of the owned engine"]
-    pub fn new(width: u8, primary: u8) -> Option<Self> {
-        CoefficientUpload::new(width, primary).map(Self::from_upload)
-    }
-
-    const fn from_upload(upload: CoefficientUpload) -> Self {
+impl<S: Iterator<Item = Coefficient>> CoefficientSequence<S> {
+    /// Execute a caller-supplied sequence of valid coefficient commands.
+    #[must_use = "retain the sequence while the exclusive PHY is owned"]
+    pub const fn new(source: S) -> Self {
         Self {
-            upload,
+            source,
             phase: UploadPhase::Select,
             wait: None,
         }
     }
 
-    /// The intended full image, not a physical residency witness.
-    #[must_use = "distinguish the requested image from proven residency"]
-    pub const fn image(&self) -> CoefficientImage {
-        self.upload.image()
-    }
-
-    /// Execute one bounded original operation or one busy poll.
+    /// Advance one bounded original command or busy poll.
     ///
-    /// The caller shares its total remaining poll budget across this
-    /// program and any other operations in its owned transaction.
-    /// Completion is returned once, only after the final clear poll.
-    /// On any failure the program is terminal; never resume a partial
-    /// upload or infer RAM content from its intended image.
+    /// Returns true once after the last clear poll. Any error permanently
+    /// terminates the sequence; the physical access owner must recover
+    /// from a possibly partial upload before releasing the PHY.
     ///
     /// # Errors
-    /// Physical access, ownership, exhausted polls, or terminated program.
+    /// Invalid command, ownership, access, exhausted polls, or termination.
     pub fn step<I: CoefficientIo>(
         &mut self,
         io: &mut I,
         polls: &mut u32,
-    ) -> Result<Option<CoefficientImage>, EngineFault<I::Error>> {
+    ) -> Result<bool, EngineFault<I::Error>> {
         let result = self.step_inner(io, polls);
         if result.is_err() {
             self.phase = UploadPhase::Done;
@@ -559,19 +545,23 @@ impl CoefficientProgram {
         &mut self,
         io: &mut I,
         polls: &mut u32,
-    ) -> Result<Option<CoefficientImage>, EngineFault<I::Error>> {
+    ) -> Result<bool, EngineFault<I::Error>> {
         if let Some(wait) = &mut self.wait {
             if wait.poll(io, polls)? {
                 self.wait = None;
             }
-            return Ok(None);
+            return Ok(false);
         }
         match self.phase {
             UploadPhase::Select => {
-                let Some(coefficient) = self.upload.next() else {
+                let Some(coefficient) = self.source.next() else {
                     self.phase = UploadPhase::Done;
-                    return Ok(Some(self.image()));
+                    return Ok(true);
                 };
+                // Reject an out-of-field command before any physical access.
+                if coefficient.value > 0x1fff || coefficient.index > 0xfff {
+                    return Err(EngineFault::Input);
+                }
                 let previous = io.selector()?;
                 io.write_selector(coefficient.selector_word(previous))?;
                 self.phase = UploadPhase::Set;
@@ -589,7 +579,59 @@ impl CoefficientProgram {
             }
             UploadPhase::Done => return Err(EngineFault::Terminated),
         }
-        Ok(None)
+        Ok(false)
+    }
+}
+
+/// Original bounded complete-image programming sequence, separate from
+/// report-specific gain/noise/gate setup and estimation.
+///
+/// Completion names the commanded image, not its physical residency.
+/// The caller must retain exclusive access across every step and handle
+/// physical recovery on interruption; no route or ACK is changed here.
+#[derive(Debug)]
+#[must_use = "retain the original coefficient program until completion or recovery"]
+pub struct CoefficientProgram {
+    sequence: CoefficientSequence<CoefficientUpload>,
+}
+
+impl CoefficientProgram {
+    /// Construct a full program from the recovered width/primary geometry.
+    #[must_use = "program the exact geometry of the owned engine"]
+    pub fn new(width: u8, primary: u8) -> Option<Self> {
+        CoefficientUpload::new(width, primary).map(Self::from_upload)
+    }
+
+    const fn from_upload(upload: CoefficientUpload) -> Self {
+        Self {
+            sequence: CoefficientSequence::new(upload),
+        }
+    }
+
+    /// The intended full image, not a physical residency witness.
+    #[must_use = "distinguish the requested image from proven residency"]
+    pub const fn image(&self) -> CoefficientImage {
+        self.sequence.source.image()
+    }
+
+    /// Execute one bounded original operation or one busy poll.
+    ///
+    /// Share the total remaining poll budget with other operations in
+    /// the owned transaction. Completion is returned once after the last
+    /// clear poll. Any error permanently terminates the program.
+    ///
+    /// # Errors
+    /// Invalid command, physical access, ownership, polls, or termination.
+    pub fn step<I: CoefficientIo>(
+        &mut self,
+        io: &mut I,
+        polls: &mut u32,
+    ) -> Result<Option<CoefficientImage>, EngineFault<I::Error>> {
+        if self.sequence.step(io, polls)? {
+            Ok(Some(self.image()))
+        } else {
+            Ok(None)
+        }
     }
 }
 

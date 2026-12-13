@@ -11,10 +11,10 @@ mod preparation;
 mod transaction;
 
 pub use transaction::{
-    CoefficientIo, CoefficientProgram, EngineFailure, EngineFault, EngineHistory, EngineIo,
-    EngineMeasurement, EngineOwner, EngineProgress, EngineTransaction, ReportInput, ReportIo,
-    ReportMeasurement, ReportProgress, ReportTransaction, RetiredReport, RetirementError,
-    SelectorReadback, measure,
+    CoefficientIo, CoefficientProgram, CoefficientSequence, EngineFailure, EngineFault,
+    EngineHistory, EngineIo, EngineMeasurement, EngineOwner, EngineProgress, EngineTransaction,
+    ReportInput, ReportIo, ReportMeasurement, ReportProgress, ReportTransaction, RetiredReport,
+    RetirementError, SelectorReadback, measure,
 };
 
 pub use preparation::{PassConfig, Preparation};
