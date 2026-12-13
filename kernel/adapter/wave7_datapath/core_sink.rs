@@ -280,6 +280,19 @@ impl<I: ProfileSource, F, G, H: Signals> CoreSink<I, F, G, H> {
         })?
     }
 
+    pub(crate) fn with_retained_owner<T>(
+        &self,
+        operation: impl FnOnce(&mut F) -> T,
+    ) -> dispatch::Result<Option<T>> {
+        let Some(target) = self.target() else {
+            return Ok(None);
+        };
+        target.core.inspect_retained(target.id, |frontend, _| {
+            target.owner(frontend)?;
+            Ok(Some(operation(frontend)))
+        })?
+    }
+
     /// Caller has sealed and joined all physical and software producers.
     pub(crate) fn detach(&self) -> dispatch::Result<()> {
         if !self.empty() {

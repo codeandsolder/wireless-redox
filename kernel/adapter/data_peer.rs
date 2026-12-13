@@ -606,12 +606,12 @@ impl Owner {
         self.key.as_deref_mut().ok_or(ENODEV)?.wmi_complete(receipt)
     }
 
-    pub(crate) fn fail_key_fenced<P: htc::Protocol, K>(
+    pub(crate) fn fail_key_fenced<K>(
         &mut self,
-        proof: &super::hif_start::Drained<'_, P>,
+        proof: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
         keys: &mut wireless_mac80211::rx_security::Keys<K>,
     ) -> Result {
-        if proof.boot() != self.boot {
+        if !proof.quiesced().contains(self.boot) {
             return Err(EINVAL);
         }
         if let Some(key) = self.key.as_deref_mut() {
@@ -691,11 +691,11 @@ impl Owner {
 
     /// Retire the frontend token after exact device drainage. Group recovery
     /// owns physical peer registry retirement and retained DMA allocations.
-    pub(crate) fn retire_fenced<P: htc::Protocol>(
+    pub(crate) fn retire_fenced(
         &mut self,
-        proof: &super::hif_start::Drained<'_, P>,
+        proof: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
     ) -> Result {
-        if proof.boot() != self.boot || self.key.is_some() {
+        if !proof.quiesced().contains(self.boot) || self.key.is_some() {
             return Err(EINVAL);
         }
         self.mapped = None;

@@ -1358,15 +1358,49 @@ mod mixed_role {
         }
     }
 
-    #[test]
-    fn station_ap_unicast_and_group_share_original_radio_and_completion_receipts() -> Test {
-        let mut radio = radio()?;
+    fn finish_shared<L: Copy + Into<Source>>(
+        radio: &mut TestRadio,
+        q: QueueId,
+        route: Route<Source>,
+        publication: runtime::Publication<L>,
+        i: u64,
+    ) -> Test {
+        check(radio.return_queue(q, 6001 + i))?;
+        let terminal =
+            check(radio.complete(publication.erase(), Completion::Unmeasured, 6100 + i))?;
+        assert_eq!(terminal.ethernet(), Some((route, true)));
+        assert!(terminal.status().is_none());
+        assert!(
+            radio
+                .complete(publication, Completion::Unmeasured, 6100 + i)
+                .is_err()
+        );
+        assert_eq!(radio.pending_us(), 0);
+        Ok(())
+    }
+
+    fn enqueue_group_fixture(
+        radio: &mut TestRadio,
+        link: &group::Link<'_, Keys<[u8; 16]>, u32, u32>,
+    ) -> Test<*const u8> {
+        let mut packet = packet(0x800);
+        packet[..6].fill(0xff);
+        let ptr = packet.as_ptr();
+        check(radio.enqueue_group(
+            link,
+            packet,
+            |p| Ethernet::from_wire(Span::linear(p)).ok().map(|f| f.header),
+            6000,
+        ))?;
+        Ok(ptr)
+    }
+
+    fn open_station(
+        radio: &mut TestRadio,
+        policy: PortPolicy,
+    ) -> Test<(mlme::Station, TestPeer, Route)> {
         let (mut sta, id, sta_link, prep) = station(1, Security::Open)?;
-        let policy = PortPolicy {
-            protected_data: false,
-            ..POLICY
-        };
-        let peer: TestPeer = check(radio.register(
+        let peer = check(radio.register(
             &sta,
             id,
             policy,
@@ -1377,7 +1411,18 @@ mod mixed_role {
             return Err("port".into());
         };
         check(sta.port_result(ticket, true, 6))?;
-        let sr = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
+        let route = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
+        Ok((sta, peer, route))
+    }
+
+    #[test]
+    fn station_ap_unicast_and_group_share_original_radio_and_completion_receipts() -> Test {
+        let mut radio = radio()?;
+        let policy = PortPolicy {
+            protected_data: false,
+            ..POLICY
+        };
+        let (sta, peer, sr) = open_station(&mut radio, policy)?;
         let fixture = Fixture::new(&mut radio, policy)?;
         let al = fixture.link();
         let ar = check(radio.add_ap_queue(&al, Traffic::NonQos))?;
@@ -1403,15 +1448,7 @@ mod mixed_role {
             keys: &keys,
             selected: None,
         };
-        let mut gp = packet(0x800);
-        gp[..6].fill(0xff);
-        let gp_ptr = gp.as_ptr();
-        check(radio.enqueue_group(
-            &gl,
-            gp,
-            |p| Ethernet::from_wire(Span::linear(p)).ok().map(|f| f.header),
-            6000,
-        ))?;
+        let gp_ptr = enqueue_group_fixture(&mut radio, &gl)?;
         let sp = packet(0x800);
         let ap_packet = packet(0x800);
         let sp_ptr = sp.as_ptr();
@@ -1441,19 +1478,7 @@ mod mixed_role {
                     let publication =
                         check(radio.prepare(&peer, &sta, check(r.erase().station())?))?;
                     check(radio.arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta))))?;
-                    check(radio.return_queue(q, 6001 + i))?;
-                    let terminal = check(radio.complete(
-                        publication.erase(),
-                        Completion::Unmeasured,
-                        6100 + i,
-                    ))?;
-                    assert_eq!(terminal.ethernet(), Some((route, true)));
-                    assert!(terminal.status().is_none());
-                    assert!(
-                        radio
-                            .complete(publication, Completion::Unmeasured, 6100 + i)
-                            .is_err()
-                    );
+                    finish_shared(&mut radio, q, route, publication, i)?;
                 }
                 Source::Ap(_) => {
                     assert!(!ap_seen);
@@ -1464,19 +1489,7 @@ mod mixed_role {
                     assert!(r.erase().station().is_err());
                     let publication = check(radio.prepare_ap(&al, check(r.erase().ap())?))?;
                     check(radio.arm_ap_batch(&[publication], |p| p, |_| Ok(fixture.link())))?;
-                    check(radio.return_queue(q, 6001 + i))?;
-                    let terminal = check(radio.complete(
-                        publication.erase(),
-                        Completion::Unmeasured,
-                        6100 + i,
-                    ))?;
-                    assert_eq!(terminal.ethernet(), Some((route, true)));
-                    assert!(terminal.status().is_none());
-                    assert!(
-                        radio
-                            .complete(publication, Completion::Unmeasured, 6100 + i)
-                            .is_err()
-                    );
+                    finish_shared(&mut radio, q, route, publication, i)?;
                 }
                 Source::Group(_) => {
                     assert!(!group_seen);
@@ -1488,28 +1501,39 @@ mod mixed_role {
                     assert!(r.erase().ap().is_err());
                     let publication = check(radio.prepare_group(&gl, check(r.erase().group())?))?;
                     check(radio.arm_group(&gl, &publication))?;
-                    check(radio.return_queue(q, 6001 + i))?;
-                    let terminal = check(radio.complete(
-                        publication.erase(),
-                        Completion::Unmeasured,
-                        6100 + i,
-                    ))?;
-                    assert_eq!(terminal.ethernet(), Some((route, true)));
-                    assert!(terminal.status().is_none());
-                    assert!(
-                        radio
-                            .complete(publication, Completion::Unmeasured, 6100 + i)
-                            .is_err()
-                    );
+                    finish_shared(&mut radio, q, route, publication, i)?;
                 }
             }
-            assert_eq!(radio.pending_us(), 0);
         }
         assert!(station_seen && ap_seen && group_seen);
         check(radio.close_group(&mut group))?;
         check(radio.retire_group(&mut group))?;
         Ok(())
     }
+}
+
+type KeyTableIdentity = (
+    wireless_mac80211::rx_security::Scope,
+    *const wireless_mac80211::rx_security::Keys<[u8; 16]>,
+);
+
+fn check_original_key_tables(
+    tables: &wireless_mac80211::rx_security::KeyTables<'_, [u8; 16]>,
+    pair: KeyTableIdentity,
+    group: KeyTableIdentity,
+    lifetime: NonZeroU64,
+) -> Test {
+    assert_eq!(core::ptr::from_ref(check(tables.get(pair.0))?), pair.1);
+    assert_eq!(core::ptr::from_ref(check(tables.get(group.0))?), group.1);
+    assert!(
+        tables
+            .get(wireless_mac80211::rx_security::Scope::Group {
+                peer: lifetime,
+                link: nz(999)?
+            })
+            .is_err()
+    );
+    Ok(())
 }
 
 #[test]
@@ -1568,22 +1592,12 @@ fn station_boxed_pairwise_and_receive_group_keys_remain_distinct_through_termina
         pairwise: Some(&mut **peer.keys_mut()),
         group: Some(&mut *group),
     };
-    assert_eq!(
-        core::ptr::from_ref(check(tables.get(pair_scope))?),
-        pair_pointer
-    );
-    assert_eq!(
-        core::ptr::from_ref(check(tables.get(group_scope))?),
-        group_pointer
-    );
-    assert!(
-        tables
-            .get(Scope::Group {
-                peer: lifetime,
-                link: nz(999)?
-            })
-            .is_err()
-    );
+    check_original_key_tables(
+        &tables,
+        (pair_scope, pair_pointer),
+        (group_scope, group_pointer),
+        lifetime,
+    )?;
 
     check(peer.select_key(Some(1)))?;
     let Work::SetPort(ticket, true) = check(peer.port(&mut sta, true, 6001))?.work else {

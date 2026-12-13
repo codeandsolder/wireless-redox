@@ -6,6 +6,7 @@ use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     htc_ingress::Event,
     peer::{self, Single},
+    platform_lifecycle::DevicesDrained,
     transport::{BootIdentity, RadioReady},
 };
 use wireless_cfg80211::{
@@ -25,7 +26,9 @@ use crate::{
     host_skb::HostSkb,
     htc,
     netdev::TxStats,
+    regulatory_control::NativePolicy,
     wave7_datapath::{core_sink::Projection, status},
+    wave7_services::ActiveRf,
     wireless_core::{self, Arena},
 };
 
@@ -67,6 +70,10 @@ pub(super) struct Data {
     radio: wireless_core::Radio<HostSkb>,
     statuses: status::Queue,
     accounting: Accounting,
+    ps: wireless_core::ApPackets<HostSkb>,
+    retirement: status::SoftwareTerminal,
+    rf: Option<ActiveRf<NativePolicy>>,
+    closed: bool,
 }
 
 type Outcome<T> = core::result::Result<T, Failure>;
@@ -84,7 +91,7 @@ impl Data {
         stats: Arc<TxStats>,
         rts_threshold: u32,
     ) -> Outcome<()> {
-        if runtime.controller.boot() != self.boot || target.id().wiphy() != self.id {
+        if self.closed || runtime.controller.boot() != self.boot || target.id().wiphy() != self.id {
             return Err(Failure::Kernel(EINVAL));
         }
         if self
@@ -157,6 +164,9 @@ impl Data {
         id: InterfaceId,
         address: [u8; 6],
     ) -> Outcome<Single> {
+        if self.closed || runtime.controller.boot() != self.boot {
+            return Err(Failure::Kernel(ENODEV));
+        }
         let bss = self
             .accounting
             .bsses
@@ -300,6 +310,15 @@ impl Data {
                 id.incarnation(), Policy::UNMETERED, (peers, queues, PACKETS),
             )?,
             statuses: status::allocate(PACKETS, Cookies::default())?,
+            ps: wireless_core::ap_packets(
+                id.incarnation(),
+                wireless_mac80211::ap::buffer::Limits { normal: PACKETS, filtered: PACKETS },
+                peers,
+                PACKETS * 2,
+            )?,
+            retirement: status::SoftwareTerminal::new(),
+            rf: None,
+            closed: false,
             accounting: Accounting {
                 bsses: Arena::allocate(vdevs, || None)?,
                 peers: Arena::allocate(peers - 1, || None)?,
@@ -323,8 +342,131 @@ impl Data {
         }
     }
 
+    pub(super) fn begin_close(&mut self) {
+        self.closed = true;
+    }
+
+    /// Close all original logical packet admissions. The group first
+    /// closes its publication and joins accepted command work; no new
+    /// packet or peer may enter these retained slots.
+    pub(super) fn close(&mut self) -> Outcome<()> {
+        self.closed = true;
+        if let Some(rf) = self.rf.as_mut() {
+            rf.owner()
+                .map_err(Failure::Kernel)?
+                .1
+                .close(crate::monitor_control::now_ms())
+                .map_err(|_| Failure::Kernel(EIO))?;
+        }
+        for peer in self.accounting.peers.iter_mut().flatten() {
+            peer.close(&mut self.radio, &mut self.ps)?;
+        }
+        for bss in self.accounting.bsses.iter_mut().flatten() {
+            bss.close(&mut self.radio)?;
+        }
+        Ok(())
+    }
+
+    /// Return one original queued skb or status to the shared CPU terminal
+    /// path; the caller drops the skb outside Core. A failure retains the
+    /// exact packet/terminal in the same software scratch.
+    #[inline(never)]
+    pub(super) fn drain_software(
+        &mut self,
+    ) -> core::result::Result<Option<Option<HostSkb>>, crate::wave7_datapath::Failure> {
+        if !self.closed {
+            return Err(EBUSY.into());
+        }
+        if self.retirement.empty() {
+            let radio = &mut self.radio;
+            let has_packet = self.retirement.take(|| {
+                for peer in self
+                    .accounting
+                    .peers
+                    .iter()
+                    .flatten()
+                    .filter_map(|peer| peer.data.as_deref())
+                {
+                    if let Some(packet) = peer.drain(radio)? {
+                        return Ok(Some(packet));
+                    }
+                }
+                for group in self
+                    .accounting
+                    .bsses
+                    .iter()
+                    .flatten()
+                    .filter_map(|bss| bss.group.as_ref())
+                {
+                    if let Some(packet) = group.drain(radio)? {
+                        return Ok(Some(packet));
+                    }
+                }
+                Ok(None)
+            })?;
+            if !has_packet {
+                return Ok(None);
+            }
+        }
+        self.retirement
+            .finish(&mut self.statuses, &self.accounting)
+            .map(Some)
+    }
+
+    /// Full device fence is stronger than an individual HIF callback
+    /// witness; every old physical owner has transferred its receipts.
+    #[inline(never)]
+    pub(super) fn retire_fenced(&mut self, proof: &DevicesDrained<'_>) -> Outcome<()> {
+        if !self.closed
+            || !proof.quiesced().contains(self.boot)
+            || !self.statuses.empty()
+            || !self.retirement.empty()
+        {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        for slot in self.accounting.peers.iter_mut() {
+            if let Some(peer) = slot.as_deref_mut() {
+                let bss = self
+                    .accounting
+                    .bsses
+                    .iter_mut()
+                    .flatten()
+                    .find(|bss| bss.target() == peer.control.target())
+                    .ok_or(Failure::Kernel(ENODEV))?;
+                peer.retire_fenced(bss, proof, &mut self.radio, &self.statuses, &mut self.ps)?;
+                *slot = None;
+            }
+        }
+        let mut rf = self
+            .rf
+            .as_mut()
+            .map(|active| active.owner().map(|(_, owner)| owner))
+            .transpose()
+            .map_err(Failure::Kernel)?;
+        for slot in self.accounting.bsses.iter_mut() {
+            if let Some(bss) = slot.as_deref_mut() {
+                bss.retire_fenced(proof, &mut self.radio, rf.as_mut())?;
+                *slot = None;
+            }
+        }
+        if !self.radio.drained() || rf.as_ref().is_some_and(|owner| !owner.drained()) {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        self.accounting.credit = None;
+        Ok(())
+    }
+
+    /// Move the original closed RF owner outside Core only after complete
+    /// logical and physical retirement, for durable journal I/O.
+    pub(super) fn take_rf(&mut self) -> Option<ActiveRf<NativePolicy>> {
+        self.rf.take()
+    }
+
     pub(super) fn drained(&self) -> bool {
-        self.radio.drained()
+        self.closed
+            && self.rf.is_none()
+            && self.retirement.empty()
+            && self.radio.drained()
             && self.statuses.empty()
             && self.accounting.bsses.iter().all(Option::is_none)
             && self.accounting.peers.iter().all(Option::is_none)

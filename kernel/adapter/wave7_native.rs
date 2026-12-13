@@ -94,6 +94,45 @@ impl Device {
         Ok(())
     }
 
+    pub(super) fn close_data(&mut self) -> core::result::Result<(), super::ap_control::Failure> {
+        if !self.closed {
+            return Err(super::ap_control::Failure::Kernel(EBUSY));
+        }
+        if let Some(data) = self.data.as_deref_mut() {
+            data.close()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn drain_software(
+        &mut self,
+    ) -> core::result::Result<
+        Option<Option<super::host_skb::HostSkb>>,
+        super::wave7_datapath::Failure,
+    > {
+        if let Some(data) = self.data.as_deref_mut() {
+            return data.drain_software();
+        }
+        Ok(None)
+    }
+
+    pub(super) fn retire_data(
+        &mut self,
+        proof: &DevicesDrained<'_>,
+    ) -> core::result::Result<
+        Option<super::wave7_services::ActiveRf<super::regulatory_control::NativePolicy>>,
+        super::ap_control::Failure,
+    > {
+        if !self.closed {
+            return Err(super::ap_control::Failure::Kernel(EBUSY));
+        }
+        if let Some(data) = self.data.as_deref_mut() {
+            data.retire_fenced(proof)?;
+            return Ok(data.take_rf());
+        }
+        Ok(None)
+    }
+
     pub(super) fn data_drained(&self) -> bool {
         self.closed && self.data.as_ref().is_none_or(|data| data.drained())
     }
@@ -197,6 +236,9 @@ impl Frontend<Published, RequestBuffer> for Device {
     }
     fn close(&mut self, _: &mut Registry<'_, Published>, _: WiphyId) {
         self.closed = true;
+        if let Some(data) = self.data.as_deref_mut() {
+            data.begin_close();
+        }
     }
     fn drained(&self) -> bool {
         self.member.retired() && self.data_drained()
@@ -339,6 +381,39 @@ impl RuntimeUpper for Upper {
     }
 }
 
+/// Complete the original closed RF history outside Core, including a
+/// dirty journal caused by uncertain physical retirement. Failed storage
+/// or return preserves the entire checked-out original authority.
+#[inline(never)]
+pub(super) fn finish_rf(
+    mut active: super::wave7_services::ActiveRf<super::regulatory_control::NativePolicy>,
+) -> core::result::Result<
+    (),
+    (
+        Error,
+        super::wave7_services::ActiveRf<super::regulatory_control::NativePolicy>,
+    ),
+> {
+    let save = (|| -> Result {
+        let (journal, mut owner) = active.owner()?;
+        if !owner.drained() {
+            return Err(EBUSY);
+        }
+        if let Some(journal) = journal
+            && owner.dfs_checkpoint_needed()
+        {
+            let bytes = super::dfs_store::Journal::buffer(owner.dfs_checkpoint_capacity())?;
+            let snapshot = journal.begin(&mut owner, None, bytes)?;
+            snapshot.write().complete(&mut owner)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = save {
+        return Err((error, active));
+    }
+    active.finish().map(drop)
+}
+
 /// The concrete discovery group owns the original member callback routes.
 /// No separate worker, interface or RF grant is fabricated. A logical
 /// retirement marker follows the exact original DevicesDrained proof.
@@ -384,10 +459,11 @@ impl GroupUpper for Group {
         Ok(())
     }
     fn join_producers(&mut self) -> Result {
-        // There are no upper submissions. The original CE/NAPI and WLFW
-        // workers are joined by the physical group recovery cursor.
         if self.admission.is_open() {
             return Err(EBUSY);
+        }
+        for member in self.members.iter().flatten() {
+            member.join_software()?;
         }
         Ok(())
     }
@@ -402,7 +478,7 @@ impl GroupUpper for Group {
             return Err(EINVAL);
         }
         for member in self.members.iter().flatten() {
-            member.retire(proof.quiesced())?;
+            member.retire(proof)?;
         }
         Ok(())
     }

@@ -7,10 +7,13 @@ use core::{
     num::NonZeroU64,
     sync::atomic::{AtomicBool, Ordering},
 };
-use kernel::{prelude::*, sync::Arc};
+use kernel::{
+    prelude::*,
+    sync::{Arc, Mutex},
+};
 use wireless_ath12k::{
     cookie, dp_service, htc_ingress, monitor_output, monitor_status,
-    platform_lifecycle::Quiesced,
+    platform_lifecycle::{DevicesDrained, Quiesced},
     reo, rx_compact, rx_fragment, rx_link, rx_msdu, rx_poll,
     transport::{BootIdentity, VifTarget},
     wbm,
@@ -22,12 +25,13 @@ use super::{
     packets::RxPacket,
     production_core::Core,
     regdb::Global,
+    regulatory_control::NativePolicy,
     streaming::CpuPacket,
     tx_skb,
     wave7_datapath::{self as data, core_sink, terminal},
     wave7_module::Published,
     wave7_native::Device,
-    wave7_services::BootRadio,
+    wave7_services::{ActiveRf, BootRadio},
 };
 
 struct Signals {
@@ -52,12 +56,15 @@ type Packet = tx_skb::Owner<data::DataCharge>;
 
 /// One original boot's shared admission and final logical retirement.
 /// No boot-local reference is retained by a successor's persistent owner.
+#[pin_data]
 pub(crate) struct Member {
     physical: BootRadio,
     fault: Arc<dyn FaultSignal>,
     retired: AtomicBool,
     sink: Sink,
     terminal: Arc<Inbox>,
+    #[pin]
+    rf_retirement: Mutex<Option<ActiveRf<NativePolicy>>>,
 }
 
 impl Member {
@@ -71,14 +78,15 @@ impl Member {
             },
         )?;
         let terminal = Inbox::allocate(boot, sink.clone())?;
-        Ok(Arc::new(
-            Self {
+        Ok(Arc::pin_init(
+            pin_init!(Self {
                 physical,
                 fault,
                 retired: AtomicBool::new(false),
                 sink,
                 terminal,
-            },
+                rf_retirement <- kernel::new_mutex!(None, "wave7-rf-retirement"),
+            }),
             GFP_KERNEL,
         )?)
     }
@@ -121,17 +129,75 @@ impl Member {
         self.retired.load(Ordering::Acquire)
     }
 
-    pub(crate) fn retire(&self, proof: &Quiesced) -> Result {
-        if self.open() || !proof.contains(self.boot()) {
+    /// Shared command admission is closed before this group callback.
+    /// Drain CPU-only packets; the physical pools still own published TX.
+    pub(crate) fn join_software(&self) -> Result {
+        if self.open() {
+            return Err(EBUSY);
+        }
+        if let Some(result) = self
+            .sink
+            .with_retained_owner(Device::close_data)
+            .map_err(|error| Error::from_errno(error.linux()))?
+        {
+            result.map_err(|reason| {
+                pr_err!("Wave7 AP close failed: {:?}\n", reason);
+                EIO
+            })?;
+        }
+        loop {
+            let result = self
+                .sink
+                .with_retained_owner(Device::drain_software)
+                .map_err(|error| Error::from_errno(error.linux()))?;
+            let Some(result) = result else { break };
+            let Some(packet) = result.map_err(|reason| {
+                pr_err!("Wave7 software terminal failed: {:?}\n", reason);
+                EIO
+            })?
+            else {
+                break;
+            };
+            drop(packet);
+        }
+        Inbox::kick(&self.terminal);
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(crate) fn retire(&self, proof: &DevicesDrained<'_>) -> Result {
+        if self.open() || !proof.quiesced().contains(self.boot()) {
             return Err(EINVAL);
         }
         if self.retired() {
             return Ok(());
         }
-        self.physical.returned()?;
         // Device DMA owners have already transferred their exact terminal
         // receipts. Only here, outside HIF and Core, join the last worker.
         Inbox::seal_join(&self.terminal)?;
+        let retry = self.rf_retirement.lock().take();
+        let active = if let Some(active) = retry {
+            Some(active)
+        } else {
+            self.sink
+                .with_retained_owner(|device| device.retire_data(proof))
+                .map_err(|error| Error::from_errno(error.linux()))?
+                .transpose()
+                .map_err(|reason| {
+                    pr_err!("Wave7 fenced AP retirement failed: {:?}\n", reason);
+                    EIO
+                })?
+                .flatten()
+        };
+        if let Some(active) = active {
+            // The group cursor retains the checked-out history across failures,
+            // independently of the frontend route. Do not lock during journal I/O.
+            if let Err((error, active)) = super::wave7_native::finish_rf(active) {
+                *self.rf_retirement.lock() = Some(active);
+                return Err(error);
+            }
+        }
+        self.physical.returned()?;
         self.sink
             .detach()
             .map_err(|error| Error::from_errno(error.linux()))?;

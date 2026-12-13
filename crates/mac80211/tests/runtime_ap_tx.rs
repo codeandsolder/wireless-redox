@@ -414,7 +414,10 @@ fn ap_link_queue_index_preserves_classification_and_drains_exact_owners() -> Tes
     assert!(!queues.contains(data));
     assert!(queues.retire_ap(&mut radio, &peer).is_err());
     let drained = check(queues.drain_ap(&mut radio, &peer))?.ok_or("drained skb")?;
-    assert_eq!(drained.retire().0.as_ptr(), pointer);
+    let (returned, terminal) = drained.retire();
+    assert_eq!(returned.as_ptr(), pointer);
+    assert_eq!(terminal.ethernet(), Some((data.erase(), false)));
+    assert!(terminal.status().is_none());
     assert!(check(queues.drain_ap(&mut radio, &peer))?.is_none());
     check(queues.retire_ap(&mut radio, &peer))?;
     check(radio.close_ap(&mut peer))?;
@@ -717,7 +720,20 @@ fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
     );
     check(radio.arm_group(&rotated, &publication))?;
     check(radio.return_queue(q, 4))?;
+    let mut queued = packet(0x0800);
+    queued[..6].fill(0xff);
+    let queued_ptr = queued.as_ptr();
+    check(radio.enqueue_group(&rotated, queued, header, 4))?;
     check(radio.close_group(&mut group))?;
+    assert!(radio.retire_group(&mut group).is_err());
+    let (returned, terminal) = check(radio.drain_group(&group))?
+        .ok_or("queued group owner")?
+        .retire();
+    assert_eq!(returned.as_ptr(), queued_ptr);
+    assert_eq!(terminal.ethernet(), Some((route.erase(), false)));
+    assert!(terminal.status().is_none());
+    assert!(check(radio.drain_group(&group))?.is_none());
+    // CPU drainage cannot stand in for the already-published owner.
     assert!(radio.retire_group(&mut group).is_err());
     let terminal = check(radio.complete(publication.erase(), Completion::Unmeasured, 5))?;
     assert_eq!(terminal.ethernet(), Some((route.erase(), true)));

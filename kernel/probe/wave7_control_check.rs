@@ -76,13 +76,13 @@ static WAVE_NEW: fn(
 #[used]
 static WAVE_PAIR_FAIL: fn(
     &mut WavePeer,
-    &hif_start::Drained<'_, ProbeProtocol>,
+    &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
     &mut WaveKeys,
 ) -> WaveResult<WaveKeyResult> = WavePeer::fail_pairwise_key;
 #[used]
 static WAVE_GROUP_FAIL: fn(
     &mut WaveAp,
-    &hif_start::Drained<'_, ProbeProtocol>,
+    &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
     &mut super::data_peer::Owner,
 ) -> WaveResult<WaveKeyResult> = WaveAp::fail_group_key;
 type WaveManagement<'a> = super::wave7_control::management::Qualified<'a>;
