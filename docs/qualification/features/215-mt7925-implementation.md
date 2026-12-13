@@ -361,3 +361,7 @@ See `radio-request-owner-20261213-c8e2/deferred-findings.md` and separate
 Sources: [CNM event dispatch](https://app.notion.com/p/42af74be902081de8f71c5b07a70e414),
 [MCU timing correction](https://app.notion.com/p/42af74be9020815daaa7d94c453ab117),
 [diagnostic recovery](https://app.notion.com/p/42af74be902081748c50d8fba83a9896).
+
+## Airtime and derived throughput provenance
+
+Selector 2 prints raw TX/RX words shifted right ten; the InMs label is not independently calibrated. Selector 4 is an arithmetic estimate: unsigned ratio byte times raw RX PHY rate word, RV32 low 32 bits, unsigned divide by 100. Its signed-decimal output is not delivered goodput. The qualified fixed probe checks the relation while raw snapshot parsing preserves anomalies. The archive has all ratios 100, zero rate and airtime words. Evidence: `/home/jan/analysis/mt7925-ftm-20261207/cnm-followup/hmlo-airtime-provenance-20261213-9a31`, SHA256SUMS b374c99cd968d857a2bce04a1e1fe512d6e2f2f186b8b1fd0d76d2cf57c397e2 (6 files). No new physical measurement.
