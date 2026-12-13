@@ -96,3 +96,94 @@ fn signed_extremes_and_nonpositive_divisor() {
     assert_eq!(signed_magnitude(1 << 127, false), None);
     assert_eq!(signed_magnitude(u128::MAX, true), None);
 }
+
+#[test]
+fn interval_encloses_exact_discrete_sum_and_difference() -> TestResult {
+    use super::ClosedInterval;
+    for a in -4_i64..=4 {
+        for b in a..=4 {
+            let lhs = ClosedInterval::<i64>::new(a, b).ok_or("ordered lhs")?;
+            for c in -4_i64..=4 {
+                for d in c..=4 {
+                    let rhs = ClosedInterval::<i64>::new(c, d).ok_or("ordered rhs")?;
+                    for subtract in [false, true] {
+                        // Enumerate the actual attainable values, not the
+                        // implementation's endpoint arithmetic.
+                        let values = (a..=b).flat_map(|x| {
+                            (c..=d).map(move |y| if subtract { x - y } else { x + y })
+                        });
+                        let lo = values.clone().min().ok_or("nonempty")?;
+                        let hi = values.max().ok_or("nonempty")?;
+                        let narrow = if subtract { lhs.sub(rhs) } else { lhs.add(rhs) }
+                            .ok_or("small interval")?;
+                        let wide = if subtract {
+                            lhs.widen().sub(rhs.widen())
+                        } else {
+                            lhs.widen().add(rhs.widen())
+                        }
+                        .ok_or("small wide interval")?;
+                        assert_eq!((narrow.lower(), narrow.upper()), (lo, hi));
+                        assert_eq!(wide.narrow(), Some(narrow));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn interval_limits_and_explicit_narrowing() -> TestResult {
+    use super::ClosedInterval;
+    let full = ClosedInterval::<i128>::new(i128::MIN, i128::MAX).ok_or("full interval")?;
+    let pos = ClosedInterval::point(1_i128);
+    let neg = ClosedInterval::point(-1_i128);
+    assert_eq!(full.width(), u128::MAX);
+    assert!(full.contains(i128::MIN) && full.contains(i128::MAX));
+    assert_eq!(full.add(pos), None);
+    assert_eq!(full.add(neg), None);
+    assert_eq!(full.sub(pos), None);
+    assert_eq!(full.sub(neg), None);
+    assert_eq!(full.narrow(), None);
+    assert_eq!(ClosedInterval::<i128>::new(1, 0), None);
+    assert_eq!(ClosedInterval::<i64>::new(1, 0), None);
+    let min = ClosedInterval::point(i64::MIN);
+    let max = ClosedInterval::point(i64::MAX);
+    let narrow_full = ClosedInterval::<i64>::new(i64::MIN, i64::MAX).ok_or("full narrow")?;
+    assert_eq!(narrow_full.midpoint(), 0);
+    assert_eq!(narrow_full.widen().narrow(), Some(narrow_full));
+    assert_eq!(min.sub(ClosedInterval::point(1)), None);
+    assert_eq!(max.add(ClosedInterval::point(1)), None);
+    assert_eq!(min.add(ClosedInterval::point(-1)), None);
+    assert_eq!(max.sub(ClosedInterval::point(-1)), None);
+    // An intermediate wide value outside i64 must be retained until final
+    // narrowing; a following opposite correction can make it representable.
+    let outside = max
+        .widen()
+        .add(ClosedInterval::point(1_i128))
+        .ok_or("wide sum")?;
+    assert_eq!(outside.narrow(), None);
+    assert_eq!(
+        outside
+            .sub(ClosedInterval::point(1))
+            .and_then(ClosedInterval::narrow),
+        Some(max)
+    );
+    Ok(())
+}
+
+#[test]
+fn interval_uncertainty_expansion_preserves_extrema() -> TestResult {
+    use super::ClosedInterval;
+    let wide = ClosedInterval::around(i64::MIN, u64::MAX);
+    assert_eq!(wide.lower(), i128::from(i64::MIN) - i128::from(u64::MAX));
+    assert_eq!(wide.upper(), i128::from(i64::MIN) + i128::from(u64::MAX));
+    let point = ClosedInterval::point(i128::MIN);
+    assert_eq!(point.expanded_endpoints(1), None);
+    let point = ClosedInterval::point(i128::MAX);
+    assert_eq!(point.expanded_endpoints(1), None);
+    let mixed = ClosedInterval::<i128>::new(-3, 5).ok_or("mixed")?;
+    assert_eq!(mixed.expanded_endpoints(2), Some([-5, 7]));
+    assert_eq!(mixed.expanded_endpoints(-4), Some([1, 1]));
+    Ok(())
+}
