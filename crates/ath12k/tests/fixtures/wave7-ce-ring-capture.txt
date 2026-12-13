@@ -1,0 +1,54 @@
+# Wave7 stock physical receipt, boot a0a58c7e-3367-47f1-b2ce-6817babc4ff1
+# cycle.txt SHA256 544afa3fba113151a2b84740bdaf9ba306d0ac7722f94153426fa1f2d712a778
+member=c000000.wifi phase=before-off state=2
+ce=0 source=00000000 destination=00000000 source_misc=000000c2 destination_misc=000000c0 status_misc=000000c0 source_size=00004000 destination_size=00004000 status_size=00008000
+ce=1 source=00000000 destination=00000000 source_misc=000000c0 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00040000 status_size=00080000
+ce=2 source=00000000 destination=00000000 source_misc=000000c0 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00010000 status_size=00020000
+ce=3 source=00000000 destination=00000000 source_misc=000000c2 destination_misc=000000c0 status_misc=000000c0 source_size=00008000 destination_size=00004000 status_size=00008000
+ce=4 source=00000000 destination=00000000 source_misc=000000c2 destination_misc=000000c0 status_misc=000000c0 source_size=00200000 destination_size=00020000 status_size=00040000
+ce=5 source=00000000 destination=00000000 source_misc=000000c0 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00040000 status_size=00080000
+ce=6 source=00000000 destination=00000000 source_misc=000000c4 destination_misc=000000c4 status_misc=000000c4 source_size=00008000 destination_size=00004000 status_size=00008000
+ce=7 source=00000000 destination=00000000 source_misc=00000080 destination_misc=00000080 status_misc=00000080 source_size=00000000 destination_size=00000000 status_size=00000000
+ce=8 source=00000000 destination=00000000 source_misc=000000c4 destination_misc=000000c4 status_misc=000000c4 source_size=00008000 destination_size=00004000 status_size=00008000
+ce=9 source=00000000 destination=00000000 source_misc=000000c0 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00010000 status_size=00020000
+ce=10 source=00000000 destination=00000000 source_misc=00000080 destination_misc=00000080 status_misc=00000080 source_size=00000000 destination_size=00000000 status_size=00000000
+ce=11 source=00000000 destination=00000000 source_misc=00000080 destination_misc=00000080 status_misc=00000080 source_size=00000000 destination_size=00000000 status_size=00000000
+member=c000000.wifi phase=after-off state=2
+ce=0 source=00000000 destination=00000003 source_misc=000000c2 destination_misc=00000080 status_misc=00000080 source_size=00004000 destination_size=00004000 status_size=00008000
+ce=1 source=0000000c destination=00000000 source_misc=00000080 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00040000 status_size=00080000
+ce=2 source=0000000c destination=00000000 source_misc=00000080 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00010000 status_size=00020000
+ce=3 source=00000000 destination=00000003 source_misc=000000c2 destination_misc=00000080 status_misc=00000080 source_size=00008000 destination_size=00004000 status_size=00008000
+ce=4 source=00000000 destination=00000003 source_misc=000000c2 destination_misc=00000080 status_misc=00000080 source_size=00200000 destination_size=00020000 status_size=00040000
+ce=5 source=0000000c destination=00000000 source_misc=00000080 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00040000 status_size=00080000
+ce=6 source=0000000c destination=00000003 source_misc=00000084 destination_misc=00000084 status_misc=00000084 source_size=00008000 destination_size=00004000 status_size=00008000
+ce=7 source=00000000 destination=00000000 source_misc=00000080 destination_misc=00000080 status_misc=00000080 source_size=00000000 destination_size=00000000 status_size=00000000
+ce=8 source=0000000c destination=00000003 source_misc=00000084 destination_misc=00000084 status_misc=00000084 source_size=00008000 destination_size=00004000 status_size=00008000
+ce=9 source=0000000c destination=00000000 source_misc=00000080 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00010000 status_size=00020000
+ce=10 source=00000000 destination=00000000 source_misc=00000080 destination_misc=00000080 status_misc=00000080 source_size=00000000 destination_size=00000000 status_size=00000000
+ce=11 source=00000000 destination=00000000 source_misc=00000080 destination_misc=00000080 status_misc=00000080 source_size=00000000 destination_size=00000000 status_size=00000000
+member=soc@0:wifi phase=before-off state=2
+ce=0 source=00000000 destination=00000000 source_misc=000000c2 destination_misc=000000c0 status_misc=000000c0 source_size=00004000 destination_size=00004000 status_size=00008000
+ce=1 source=00000000 destination=00000000 source_misc=000000c0 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00040000 status_size=00080000
+ce=2 source=00000000 destination=00000000 source_misc=000000c0 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00010000 status_size=00020000
+ce=3 source=00000000 destination=00000000 source_misc=000000c2 destination_misc=000000c0 status_misc=000000c0 source_size=00008000 destination_size=00004000 status_size=00008000
+ce=4 source=00000000 destination=00000000 source_misc=000000c2 destination_misc=000000c0 status_misc=000000c0 source_size=00200000 destination_size=00020000 status_size=00040000
+ce=5 source=00000000 destination=00000000 source_misc=000000c0 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00040000 status_size=00080000
+ce=6 source=00000000 destination=00000000 source_misc=000000c4 destination_misc=00000044 status_misc=000000c4 source_size=00008000 destination_size=00004000 status_size=00008000
+ce=7 source=00000000 destination=00000000 source_misc=00000080 destination_misc=00000080 status_misc=00000080 source_size=00000000 destination_size=00000000 status_size=00000000
+ce=8 source=00000000 destination=00000000 source_misc=000000c4 destination_misc=000000c4 status_misc=000000c4 source_size=00008000 destination_size=00004000 status_size=00008000
+ce=9 source=00000000 destination=00000000 source_misc=000000c0 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00010000 status_size=00020000
+ce=10 source=00000000 destination=00000000 source_misc=00000080 destination_misc=00000080 status_misc=00000080 source_size=00000000 destination_size=00000000 status_size=00000000
+ce=11 source=00000000 destination=00000000 source_misc=00000080 destination_misc=00000080 status_misc=00000080 source_size=00000000 destination_size=00000000 status_size=00000000
+member=soc@0:wifi phase=after-off state=2
+ce=0 source=00000000 destination=00000003 source_misc=000000c2 destination_misc=00000080 status_misc=00000080 source_size=00004000 destination_size=00004000 status_size=00008000
+ce=1 source=0000000c destination=00000000 source_misc=00000080 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00040000 status_size=00080000
+ce=2 source=0000000c destination=00000000 source_misc=00000080 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00010000 status_size=00020000
+ce=3 source=00000000 destination=00000003 source_misc=000000c2 destination_misc=00000080 status_misc=00000080 source_size=00008000 destination_size=00004000 status_size=00008000
+ce=4 source=00000000 destination=00000003 source_misc=000000c2 destination_misc=00000080 status_misc=00000080 source_size=00200000 destination_size=00020000 status_size=00040000
+ce=5 source=0000000c destination=00000000 source_misc=00000080 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00040000 status_size=00080000
+ce=6 source=0000000c destination=00000003 source_misc=00000084 destination_misc=00000084 status_misc=00000084 source_size=00008000 destination_size=00004000 status_size=00008000
+ce=7 source=00000000 destination=00000000 source_misc=00000080 destination_misc=00000080 status_misc=00000080 source_size=00000000 destination_size=00000000 status_size=00000000
+ce=8 source=0000000c destination=00000003 source_misc=00000084 destination_misc=00000084 status_misc=00000084 source_size=00008000 destination_size=00004000 status_size=00008000
+ce=9 source=0000000c destination=00000000 source_misc=00000080 destination_misc=000000c2 status_misc=000000c0 source_size=00008000 destination_size=00010000 status_size=00020000
+ce=10 source=00000000 destination=00000000 source_misc=00000080 destination_misc=00000080 status_misc=00000080 source_size=00000000 destination_size=00000000 status_size=00000000
+ce=11 source=00000000 destination=00000000 source_misc=00000080 destination_misc=00000080 status_misc=00000080 source_size=00000000 destination_size=00000000 status_size=00000000
