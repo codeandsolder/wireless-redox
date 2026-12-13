@@ -438,6 +438,7 @@ impl RadioPolicy<Published, Snapshot> for Device {
 
 pub(crate) struct Upper {
     member: Arc<Member>,
+    group: super::wlfw_group::Group,
     target_seen: bool,
 }
 
@@ -532,6 +533,7 @@ impl RuntimeUpper for Upper {
             registration.id(),
             family.publisher,
             hif.clone(),
+            self.group.clone(),
         )
     }
 
@@ -669,6 +671,7 @@ pub(crate) fn prepare_boot(
     let family = persistent.shared.family.clone();
     let members = upper.members.clone();
     let inventory = upper.inventory;
+    let runtime_group = group.wlfw();
     // SAFETY: this exact group upper retains all member routes. There are
     // no independent frontend producers or RF owners in discovery mode.
     unsafe {
@@ -683,6 +686,7 @@ pub(crate) fn prepare_boot(
                     Protocol(member.clone()),
                     Upper {
                         member,
+                        group: runtime_group.clone(),
                         target_seen: false,
                     },
                 ))

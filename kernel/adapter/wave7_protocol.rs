@@ -137,6 +137,7 @@ impl Member {
         id: wireless_cfg80211::inventory::WiphyId,
         publisher: genl::Publisher,
         hif: hif_start::Owner<Protocol>,
+        group: super::wlfw_group::Group,
     ) -> wireless_cfg80211::dispatch::Result<()> {
         use wireless_cfg80211::dispatch;
         self.sink.bind(
@@ -153,6 +154,7 @@ impl Member {
             core.clone(),
             id,
             hif,
+            group,
             self.terminal.clone(),
             NonZeroUsize::MIN.saturating_add(31),
             &[0, 1, 2, 3],

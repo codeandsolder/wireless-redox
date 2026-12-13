@@ -413,6 +413,11 @@ impl ReadyGroup {
         self.resources.wlfw.admission().clone()
     }
 
+    /// Share the original paired runtime gate with process producers.
+    pub(crate) fn wlfw(&self) -> wlfw_group::Group {
+        self.resources.wlfw.clone()
+    }
+
     /// Share the exact already allocated peer authority, not a second
     /// registry populated from firmware IDs. The upper owners and every
     /// physical controller retain the same allocation through recovery.
