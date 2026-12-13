@@ -21,6 +21,7 @@ usage:
   wave7-smoke.sh verify-restored CAMPAIGN WORKER LEASE STOCK_RECEIPT NEW_RECEIPT
   wave7-smoke.sh self-test [SCRATCH]
   wave7-smoke.sh note-test KBUILD_ELF KBUILD_MODULE SCRATCH
+  wave7-smoke.sh artifact-notes KBUILD_ELF FLAT_IMAGE KBUILD_MODULE NEW_RECEIPT
   wave7-smoke.sh measurement-pins PINS_RECEIPT NATIVE_RECEIPT
 EOF
     exit 2
@@ -581,6 +582,13 @@ case "${1:-}" in
     note-test)
         [[ $# == 4 ]] || usage
         note_test "$2" "$3" "$4"
+        ;;
+    artifact-notes)
+        [[ $# == 5 ]] || usage
+        begin_receipt "$5"
+        kernel_note "$2" "$3" "$receipt"
+        module_note "$4" "$receipt"
+        printf '%s\n' notes-extracted >"$receipt/status"
         ;;
     *) usage ;;
 esac
