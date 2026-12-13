@@ -34,7 +34,8 @@ impl Layout {
         for offset in (0x30..0x40).step_by(4) {
             clean &= read(base + offset)? == 0;
         }
-        clean &= read(base + 0x40)? & 0xffff == 0;
+        let [first, second, ..] = read(base + 0x40)?.to_le_bytes();
+        clean &= first == 0 && second == 0;
         // The three callback handles and intrusive timer nodes are retired
         // via e0086572 and e0028e58. e0028ddc clears both link words, but
         // the timer state word can retain its cancellation marker.
