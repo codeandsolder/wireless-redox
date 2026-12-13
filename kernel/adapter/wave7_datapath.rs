@@ -898,7 +898,7 @@ where
         if link.metadata(publication.mac())? != plan.metadata {
             return Err(dispatch::Error::STALE.into());
         }
-        let result = controller.with_tx_route(packet.route(), || {
+        let result = controller.with_tx_route(packet.route(), |_| {
             for &ring in rings {
                 match self
                     .physical

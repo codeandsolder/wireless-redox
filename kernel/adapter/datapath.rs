@@ -771,7 +771,10 @@ impl<T> RadioOwners<T> {
     /// or NAPI callback could have run before successful Radio installation.
     pub(super) fn drain(&mut self, proof: &Quiesced) -> Result {
         for ring in self.tx_rings.iter_mut().flatten() {
-            ring.drain(proof, drop)?;
+            ring.drain(proof, |owner| match owner {
+                Ok(owner) => Err(owner),
+                Err(_) => Ok(()),
+            })?;
         }
         for ring in self.reo_rings.iter_mut().flatten() {
             ring.ring.drain(proof)?;
@@ -786,7 +789,7 @@ impl<T> RadioOwners<T> {
             command.drain(proof, drop)?;
         }
         if let Some(tx) = &mut self.tx {
-            tx.drain(proof, drop)?;
+            tx.drain(proof, Err)?;
         }
         if let Some(monitor) = &mut self.monitor {
             monitor.drain(proof)?;

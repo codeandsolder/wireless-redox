@@ -820,6 +820,19 @@ mod startup_codegen {
 
     type DataPeer = super::data_peer::Owner;
     #[used]
+    static DATA_PEER_RESTORE_REO: unsafe fn(
+        &mut DataPeer,
+        &Live<'_>,
+        &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result<bool> = DataPeer::restore_reo_for_recovery::<ProbeProtocol>;
+    #[used]
+    static DATA_PEER_ABORT_REO: fn(
+        &mut DataPeer,
+        &wireless_ath12k::htt::umac_recovery::StagePermit,
+        &wireless_ath12k::reo::RecoveryAbort<wireless_ath12k::reo::Ticket>,
+    ) -> Result = DataPeer::reo_recovery_abort;
+
+    #[used]
     static DATA_PEER_RESERVE: fn(
         &Live<'_>,
         &DataRegistry<'_>,
