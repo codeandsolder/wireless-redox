@@ -51,6 +51,7 @@ pub struct Layout {
     bss_base: u32,
     private_base: u32,
     register_dispatch: u32,
+    cnm_radio_roots: [u32; 2],
 }
 
 /// Observed retirement prerequisites, distinct from an event fence.
@@ -145,6 +146,7 @@ impl Layout {
             bss_base: 0x0223_1008,
             private_base: 0x0223_269c,
             register_dispatch: 0x0221_bf94,
+            cnm_radio_roots: [0x0225_e060, 0x0225_e338],
         })
     }
 

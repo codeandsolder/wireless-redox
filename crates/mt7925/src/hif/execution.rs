@@ -6,7 +6,6 @@
 
 use super::{GateObservation, Owner, PcieGateLayout, classify_identity};
 use crate::{
-    firmware,
     mcu::Sequence,
     session::Ticket,
     transport::{Link, MCU_TIMEOUT_MS, SessionTransport},
@@ -121,20 +120,14 @@ struct CausalFloor {
 type Observation<T, E> = Result<Result<T, TraceFailure>, E>;
 
 fn read_identity<E>(
+    layout: PcieGateLayout,
     read: &mut impl FnMut(u32) -> Result<u32, E>,
     reverse: bool,
 ) -> Observation<(), E> {
     let mut recovery = [0; 6];
-    let addresses = [
-        0x0221_bf74,
-        0x0221_bf78,
-        firmware::RECOVERY_REGISTERS[0],
-        firmware::RECOVERY_REGISTERS[1],
-        firmware::RECOVERY_REGISTERS[2],
-        firmware::RECOVERY_REGISTERS[3],
-    ];
+    let addresses = layout.0[..6].iter().copied();
     // Recovery identity is the outer bracket in both directions.
-    let entries = addresses.into_iter().zip(recovery.iter_mut());
+    let entries = addresses.clone().zip(recovery.iter_mut());
     if !reverse {
         for (address, slot) in entries {
             *slot = read(address)?;
@@ -155,7 +148,7 @@ fn read_identity<E>(
         }
     }
     if reverse {
-        for (address, slot) in addresses.into_iter().zip(recovery.iter_mut()).rev() {
+        for (address, slot) in addresses.zip(recovery.iter_mut()).rev() {
             *slot = read(address)?;
         }
         if let Some(fault) = classify_identity(recovery) {
@@ -428,6 +421,7 @@ fn dispatcher_return<E>(
 /// must have the same unique host ticket.
 #[derive(Debug)]
 pub struct ExecutionTrace {
+    layout: PcieGateLayout,
     ticket: Ticket,
     started_ms: u64,
     baseline: Clocks,
@@ -452,11 +446,11 @@ impl PcieGateLayout {
             return Ok(Err(TraceFailure::Admission));
         };
         let started_ms = transport.now_ms();
-        if let Err(fault) = read_identity(&mut read, false)? {
+        if let Err(fault) = read_identity(self, &mut read, false)? {
             return Ok(Err(fault));
         }
         let baseline = Clocks::read(&mut read)?;
-        if let Err(fault) = read_identity(&mut read, true)? {
+        if let Err(fault) = read_identity(self, &mut read, true)? {
             return Ok(Err(fault));
         }
         let last = Clocks::read(&mut read)?;
@@ -471,6 +465,7 @@ impl PcieGateLayout {
         }
         // The final sample is still strictly before publication.
         Ok(Ok(ExecutionTrace {
+            layout: self,
             ticket,
             started_ms,
             baseline: last,
@@ -539,7 +534,7 @@ impl ExecutionTrace {
         if elapsed > MAX_MS {
             return Ok(Err(TraceFailure::Expired));
         }
-        if let Err(fault) = read_identity(read, false)? {
+        if let Err(fault) = read_identity(self.layout, read, false)? {
             return Ok(Err(fault));
         }
         let floor = Clocks::read(read)?;
@@ -588,7 +583,7 @@ impl ExecutionTrace {
         } else {
             TraceProgress::Pending
         };
-        if let Err(fault) = read_identity(read, true)? {
+        if let Err(fault) = read_identity(self.layout, read, true)? {
             return Ok(Err(fault));
         }
         let last = Clocks::read(read)?;

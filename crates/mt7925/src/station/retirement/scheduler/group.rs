@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The independently indexed radio scheduling queues (not membership lists).
 
-use super::{BssObservation, RADIO_ROOTS, armed_timer, member_vector, valid_node};
+use super::{BssObservation, armed_timer, member_vector, valid_node};
 use crate::station::retirement::bss::{TimerLinks, timer_links};
 
 const BASE: u32 = 0x0225_e720;
@@ -191,8 +191,9 @@ pub(super) fn guards() -> impl Iterator<Item = (u32, u32)> {
 pub(super) fn observe<E>(
     read: &mut impl FnMut(u32) -> Result<u32, E>,
     bss: u8,
+    roots: [u32; 2],
 ) -> Result<BssObservation, E> {
-    for (radio, root) in (0..2).zip(RADIO_ROOTS) {
+    for (radio, root) in (0..2).zip(roots) {
         let observation = queue(read, bss, radio, root)?;
         if observation != BssObservation::Clean {
             return Ok(observation);

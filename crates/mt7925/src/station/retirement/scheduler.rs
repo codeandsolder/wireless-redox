@@ -9,7 +9,7 @@ use crate::{firmware, station::BSS_COUNT};
 
 mod group;
 
-const GUARDS: [(u32, u32); 10] = [
+const GUARDS: [(u32, u32); 8] = [
     (0x0221_bf44, 2),
     (0x0221_bf48, 0xe009_2f2e),
     (0x0221_9738, 0),
@@ -18,13 +18,10 @@ const GUARDS: [(u32, u32); 10] = [
     (0x0221_9744, 0xe009_1d5e),
     (0x0221_4390, 0xe002_6dc2),
     (0x0221_4398, 0xe002_6dd8),
-    (0x0223_0104, 0x0225_e060),
-    (0x0223_0108, 0x0225_e338),
 ];
-const RADIO_ROOTS: [u32; 2] = [0x0225_e060, 0x0225_e338];
 const RADIO_LIST: u32 = 0x2ac;
 const RADIO_NODES: [u32; 3] = [0x6c, 0x12c, 0x1ec];
-const REQUEST_LISTS: [u32; 4] = [0x0225_e020, 0x0225_e054, RADIO_ROOTS[0], RADIO_ROOTS[1]];
+const REQUEST_LISTS: [u32; 2] = [0x0225_e020, 0x0225_e054];
 // ROM queue 0 and the CNM state machine's secondary deferred list.
 // The ROM detaches a message before calling its handler, which may
 // insert it into the second list (e00441ee..e0044208).
@@ -53,9 +50,13 @@ const SRAM_END: u32 = 0x0227_0000;
 // observation budget is not evidence that the target is absent.
 const REQUEST_BUDGET: u32 = 16;
 
-fn guards<E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<BssObservation, E> {
+fn guards<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+    roots: [u32; 2],
+) -> Result<BssObservation, E> {
     for (address, expected) in GUARDS
         .into_iter()
+        .chain([0x0223_0104, 0x0223_0108].into_iter().zip(roots))
         .chain(DEFERRED_GUARDS)
         .chain(group::guards())
     {
@@ -289,7 +290,7 @@ impl Layout {
         if let Some(fault) = firmware::observe_recovery(&mut read)? {
             return Ok(recovery_fault(fault));
         }
-        let result = Self::observe_cnm_scheduler_inner(bss, &mut read)?;
+        let result = self.observe_cnm_scheduler_inner(bss, &mut read)?;
         if let Some(fault) = firmware::observe_recovery(&mut read)? {
             return Ok(recovery_fault(fault));
         }
@@ -297,11 +298,12 @@ impl Layout {
     }
 
     fn observe_cnm_scheduler_inner<E>(
+        self,
         bss: u8,
         read: &mut impl FnMut(u32) -> Result<u32, E>,
     ) -> Result<BssObservation, E> {
         for _ in 0..2 {
-            let observation = guards(read)?;
+            let observation = guards(read, self.cnm_radio_roots)?;
             if observation != BssObservation::Clean {
                 return Ok(observation);
             }
@@ -313,7 +315,7 @@ impl Layout {
             if deferred != BssObservation::Clean {
                 return Ok(deferred);
             }
-            for root in RADIO_ROOTS {
+            for root in self.cnm_radio_roots {
                 let observation = list(read, bss, root + RADIO_LIST, Some(root))?;
                 if observation != BssObservation::Clean {
                     return Ok(observation);
@@ -325,7 +327,7 @@ impl Layout {
                     }
                 }
             }
-            let observation = group::observe(read, bss)?;
+            let observation = group::observe(read, bss, self.cnm_radio_roots)?;
             if observation != BssObservation::Clean {
                 return Ok(observation);
             }
@@ -333,7 +335,7 @@ impl Layout {
             if observation != BssObservation::Clean {
                 return Ok(observation);
             }
-            for sentinel in REQUEST_LISTS {
+            for sentinel in REQUEST_LISTS.into_iter().chain(self.cnm_radio_roots) {
                 let observation = list(read, bss, sentinel, None)?;
                 if observation != BssObservation::Clean {
                     return Ok(observation);
@@ -348,6 +350,6 @@ impl Layout {
                 return Ok(timer);
             }
         }
-        guards(read)
+        guards(read, self.cnm_radio_roots)
     }
 }
