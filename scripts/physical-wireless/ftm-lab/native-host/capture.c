@@ -40,12 +40,23 @@ struct outcome {
 static_assert(sizeof(struct output) == 192);
 static_assert(sizeof(struct outcome) == 40);
 struct trace_entry { u32 address, value, operation, batch; };
+struct preload_receipt {
+    s32 status;
+    u32 batches, trace_count, reserved;
+    u64 start_ns, end_ns, max_batch_ns;
+};
+static_assert(sizeof(struct preload_receipt) == 40);
+enum trace_mode { NO_TRACE, PRELOAD_TRACE, REPORT_TRACE };
+static bool preinitialize;
+module_param(preinitialize, bool, 0400);
+static struct preload_receipt preload;
 struct context {
     void __iomem *bar;
     struct mt76_dev *mdev;
     struct mt792x_dev *dev;
     void *state, *slots;
-    bool active, tracing;
+    bool active, reserved;
+    enum trace_mode tracing;
     u32 l1, l2;
 };
 static struct context ctx;
@@ -61,6 +72,8 @@ extern size_t ftm_host_state_size(void);
 extern size_t ftm_host_slot_size(void);
 extern size_t ftm_host_slots(void);
 extern int ftm_host_init(void *, void *, void *, u64);
+extern int ftm_host_reserve(void *);
+extern int ftm_host_preload(void *);
 extern int ftm_host_begin(void *, struct output *);
 extern int ftm_host_step(void *, struct output *);
 extern int ftm_host_rx(void *, const u8 *, size_t, u64);
@@ -97,18 +110,36 @@ static bool estimator_address(u32 addr)
     default: return false;
     }
 }
+static bool mapped_selector(struct context *c, u32 offset)
+{
+    return (c->l1 & 0xffff0000) == L2_BASE &&
+        offset >= WINDOW && offset < WINDOW + 0x10000 &&
+        c->l2 + offset - WINDOW == 0x830a5e64;
+}
+
 static int record(struct context *c, u32 offset, u32 value, u32 op)
 {
-    u32 address;
-    if (!c->tracing || (c->l1 & 0xffff0000) != L2_BASE ||
+    u32 address, position, batch;
+    if (c->tracing == NO_TRACE || (c->l1 & 0xffff0000) != L2_BASE ||
         offset < WINDOW || offset >= WINDOW + 0x10000)
         return 0;
     address = c->l2 + offset - WINDOW;
-    if (!estimator_address(address)) return 0;
-    if (outcome.trace_count >= TRACE_CAP) return -ENOSPC;
-    trace[outcome.trace_count++] = (struct trace_entry) {
-        address, value, op, outcome.batches
-    };
+    if (c->tracing == PRELOAD_TRACE) {
+        if (address != 0x830a5e64 && address != 0x830a5e88)
+            return 0;
+        position = preload.trace_count;
+        batch = preload.batches;
+    } else {
+        if (!estimator_address(address)) return 0;
+        position = preload.trace_count + outcome.trace_count;
+        batch = outcome.batches;
+    }
+    if (position >= TRACE_CAP) return -ENOSPC;
+    trace[position] = (struct trace_entry) { address, value, op, batch };
+    if (c->tracing == PRELOAD_TRACE)
+        preload.trace_count++;
+    else
+        outcome.trace_count++;
     return 0;
 }
 int ftm_host_bar_read(void *opaque, u32 offset, u32 *value)
@@ -126,6 +157,10 @@ int ftm_host_bar_write(void *opaque, u32 offset, u32 value)
     struct context *c = opaque;
     int rc;
     if (offset > 0x1ffffc || (offset & 3) || !awake(c)) return -ESTALE;
+    /* Preload is an independent indexed-port-only control. No route,
+     * gate, receive-mode or ACK write is admitted in this phase. */
+    if (c->tracing == PRELOAD_TRACE && offset != L1 && offset != L2 &&
+        !mapped_selector(c, offset)) return -EPERM;
     rc = record(c, offset, value, 1);
     if (rc) return rc;
     if (offset == RMAC0 && (value & BIT(28))) {
@@ -174,6 +209,23 @@ unlock:
 }
 static struct kprobe kp = { .symbol_name = "mt7925_rx_check", .pre_handler = rx_probe };
 
+static int prepare(void *opaque)
+{
+    struct context *c = opaque;
+    u64 start = ktime_get_ns();
+    int rc;
+    preload.batches++;
+    c->tracing = PRELOAD_TRACE;
+    if (!c->reserved) {
+        rc = ftm_host_reserve(c->state);
+        if (!rc) c->reserved = true;
+    } else {
+        rc = ftm_host_preload(c->state);
+    }
+    c->tracing = NO_TRACE;
+    preload.max_batch_ns = max(preload.max_batch_ns, ktime_get_ns() - start);
+    return rc;
+}
 static int arm(void *opaque)
 {
     struct context *c = opaque;
@@ -187,9 +239,9 @@ static int step(void *opaque)
     u64 start = ktime_get_ns();
     int rc;
     outcome.batches++;
-    c->tracing = true;
+    c->tracing = REPORT_TRACE;
     rc = ftm_host_step(c->state, &out);
-    c->tracing = false;
+    c->tracing = NO_TRACE;
     outcome.max_batch_ns = max(outcome.max_batch_ns, ktime_get_ns() - start);
     if (rc) WRITE_ONCE(c->active, false);
     return rc;
@@ -212,6 +264,18 @@ static int run(void)
     if (rc) goto free;
     rc = register_kprobe(&kp);
     if (rc) goto drop;
+    if (preinitialize) {
+        preload.start_ns = ktime_get_ns();
+        deadline = preload.start_ns + 3000000000ULL;
+        do {
+            rc = stop_machine(prepare, &ctx, NULL);
+            cond_resched();
+        } while (!rc && ktime_get_ns() < deadline);
+        if (!rc) rc = -ETIMEDOUT;
+        preload.status = rc;
+        preload.end_ns = ktime_get_ns();
+        if (rc != 1) goto unregister;
+    }
     rc = stop_machine(arm, &ctx, NULL);
     if (rc) goto unregister;
     mutex_unlock(&ctx.mdev->mutex);
@@ -243,6 +307,8 @@ free:
 static struct debugfs_blob_wrapper result_blob = { .data = &out, .size = sizeof(out) };
 static struct debugfs_blob_wrapper outcome_blob = { .data = &outcome, .size = sizeof(outcome) };
 static struct debugfs_blob_wrapper trace_blob = { .data = trace };
+static struct debugfs_blob_wrapper preload_blob = { .data = &preload, .size = sizeof(preload) };
+static struct debugfs_blob_wrapper preload_trace_blob = { .data = trace };
 static struct debugfs_blob_wrapper rx_blob = { .data = rx_log };
 
 static int __init init(void)
@@ -285,12 +351,18 @@ unlock:
     if (rc) return rc;
     root = debugfs_create_dir("ftm_active_fast", NULL);
     if (IS_ERR(root)) return PTR_ERR(root);
+    trace_blob.data = trace + preload.trace_count;
     trace_blob.size = outcome.trace_count * sizeof(trace[0]);
+    preload_trace_blob.size = preload.trace_count * sizeof(trace[0]);
     rx_blob.size = rx_len;
     debugfs_create_blob("native-host", 0400, root, &result_blob);
     debugfs_create_blob("native-host-outcome", 0400, root, &outcome_blob);
     debugfs_create_blob("native-host-trace", 0400, root, &trace_blob);
     debugfs_create_blob("native-host-rxd", 0400, root, &rx_blob);
+    if (preinitialize) {
+        debugfs_create_blob("native-host-preload", 0400, root, &preload_blob);
+        debugfs_create_blob("native-host-preload-trace", 0400, root, &preload_trace_blob);
+    }
     return 0;
 }
 static void __exit exit_module(void) { debugfs_remove_recursive(root); }

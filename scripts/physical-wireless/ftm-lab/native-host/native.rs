@@ -179,6 +179,36 @@ unsafe extern "C" fn ftm_host_init(
     0
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn ftm_host_reserve(state: *mut State) -> i32 {
+    let s = unsafe { &mut *state };
+    match s.owner.reserve_preload(
+        &mut s.registers,
+        s.identity.epoch,
+        SERIAL,
+        0,
+        0,
+        NonZeroU32::new(30_000).unwrap(),
+    ) {
+        Ok(()) => 0,
+        Err(_) => -12,
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ftm_host_preload(state: *mut State) -> i32 {
+    let s = unsafe { &mut *state };
+    match s.owner.preload(
+        &mut s.registers,
+        SERIAL,
+        NonZeroU32::new(32).unwrap(),
+        |us| unsafe { ftm_host_delay(us) },
+    ) {
+        Ok(done) => i32::from(done),
+        Err(_) => -13,
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn ftm_host_begin(state: *mut State, out: *mut Output) -> i32 {
     let s = unsafe { &mut *state };
     if s.owner

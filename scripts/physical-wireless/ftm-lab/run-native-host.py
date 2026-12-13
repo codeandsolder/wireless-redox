@@ -18,6 +18,7 @@ def main():
     parser.add_argument("helper", type=Path)
     parser.add_argument("bpf", type=Path)
     parser.add_argument("name")
+    parser.add_argument("--preload", action="store_true")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.name):
         parser.error("Invalid evidence prefix")
@@ -42,7 +43,7 @@ def main():
         before = remote("sudo", "-n", "lspci", "-vv", "-s", "02:00.0")
         log = h/(args.name+".log")
         with log.open("x") as out:
-            result = sp.run(["bash", str(args.inventory.resolve()), "native-host-monitor", str(h),
+            result = sp.run(["bash", str(args.inventory.resolve()), "native-host-preload-monitor" if args.preload else "native-host-monitor", str(h),
                              str(args.module.resolve()), str(args.helper.resolve()), str(args.bpf.resolve())],
                             cwd=h, stdout=out, stderr=sp.STDOUT)
         match = re.search(r"^results: (.+)$", log.read_text(), re.M)

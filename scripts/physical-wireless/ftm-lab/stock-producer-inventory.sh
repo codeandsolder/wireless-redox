@@ -12,7 +12,7 @@ if [[ "$frames" == arm-idle || "$frames" == arm-idle-monitor ]]; then
     if [[ "$frames" == arm-idle-monitor ]]; then monitor=1; fi
     arm_idle=1; frames=1
     [[ $# == 3 ]]
-elif [[ "$frames" == native-host-monitor ]]; then
+elif [[ "$frames" == native-host-monitor || "$frames" == native-host-preload-monitor ]]; then
     mode=$frames; native_host=1; monitor=1; host_action=1; frames=8; delta=100
     [[ $# == 5 && -r "$4" && -r "$5" ]]
 elif [[ "$frames" == host || "$frames" == arm-host || "$frames" == arm-host-monitor ]]; then
@@ -173,6 +173,11 @@ if [[ $native_host == 1 ]]; then
     for name in native-host native-host-outcome native-host-trace native-host-rxd; do
         wyse "sudo -n cat /sys/kernel/debug/ftm_active_fast/$name" >"$out/$name.bin"
     done
+    if [[ "$mode" == native-host-preload-monitor ]]; then
+        for name in native-host-preload native-host-preload-trace; do
+            wyse "sudo -n cat /sys/kernel/debug/ftm_active_fast/$name" >"$out/$name.bin"
+        done
+    fi
 else
     wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/bytes' >"$out/snapshots.bin"
     wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/baseline' >"$out/baseline.bin"
