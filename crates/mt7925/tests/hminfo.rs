@@ -564,6 +564,14 @@ fn original_associated_snapshots_are_not_traffic_measurements() -> Result<(), Er
             ][index - 2];
             let record =
                 decode_physical(packets[index], seqs[index], hminfo::Probe::Station(band))?;
+            assert_eq!(
+                record.station_label()?,
+                identity.map(|[wlan, rf_band, long_range]| hminfo::StationLabel {
+                    wlan,
+                    rf_band,
+                    long_range
+                })
+            );
             match (identity, record.snapshot(Selector::Station)?) {
                 (Some(identity), Snapshot::Complete(lines)) => assert_eq!(
                     lines.collect::<Result<Vec<_>, _>>()?,

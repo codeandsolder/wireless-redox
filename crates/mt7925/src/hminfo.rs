@@ -190,6 +190,19 @@ pub enum ProbeBand {
 }
 
 impl ProbeBand {
+    /// Select the diagnostic probe from an acknowledged host channel band.
+    /// No center frequency, radio index or IEEE link number is substituted.
+    #[must_use = "retain the acknowledged operating band"]
+    pub const fn from_channel_band(band: wireless_ieee80211::channel::Band) -> Option<Self> {
+        use wireless_ieee80211::channel::Band;
+        match band {
+            Band::Ghz2 => Some(Self::Zero),
+            Band::Ghz5 => Some(Self::One),
+            Band::Ghz6 => Some(Self::Two),
+            _ => None,
+        }
+    }
+
     /// Classify the raw station RF value using the original Wyse firmware
     /// selector mapping (e0040dcc). These are exact firmware values, not
     /// channel frequencies or a general RF-frequency classification.
@@ -243,37 +256,32 @@ impl Probe {
     /// inconsistent throughput calculation, or unexpected transport-control response.
     pub fn decode_response(self, packet: &[u8], sequence: Sequence) -> Result<Record<'_>, Error> {
         let record = captured_response(packet, sequence)?;
-        if let Some(selector) = self.selector() {
+        if let Self::Station(requested) = self {
+            if let Some(label) = record.station_label()?
+                && ProbeBand::from_rf_band(label.rf_band) != Some(requested)
+            {
+                return Err(Error::Band);
+            }
+        } else if let Some(selector) = self.selector() {
             let snapshot = record.snapshot(selector)?;
-            match (self, snapshot) {
-                (Self::Station(requested), Snapshot::Complete(mut lines)) => {
-                    let Some(Ok(Line::Station([_, rf_band, _]))) = lines.next() else {
+            if let (Self::Throughput, Snapshot::Complete(lines)) = (self, snapshot) {
+                for line in lines {
+                    let Line::Throughput {
+                        values: [ratio, rx, estimate],
+                        ..
+                    } = line?
+                    else {
                         return Err(Error::Snapshot);
                     };
-                    if ProbeBand::from_rf_band(rf_band) != Some(requested) {
-                        return Err(Error::Band);
+                    // e0041152..e00411b2 loads an unsigned ratio byte and
+                    // raw rate word, multiplies in RV32, then divides
+                    // unsigned by 100. The format uses signed %d.
+                    let ratio = u32::from(u8::try_from(ratio).map_err(|_| Error::Derived)?);
+                    let computed = ratio.wrapping_mul(rx.cast_unsigned()) / 100;
+                    if estimate.cast_unsigned() != computed {
+                        return Err(Error::Derived);
                     }
                 }
-                (Self::Throughput, Snapshot::Complete(lines)) => {
-                    for line in lines {
-                        let Line::Throughput {
-                            values: [ratio, rx, estimate],
-                            ..
-                        } = line?
-                        else {
-                            return Err(Error::Snapshot);
-                        };
-                        // e0041152..e00411b2 loads an unsigned ratio byte and
-                        // raw rate word, multiplies in RV32, then divides
-                        // unsigned by 100. The format uses signed %d.
-                        let ratio = u32::from(u8::try_from(ratio).map_err(|_| Error::Derived)?);
-                        let computed = ratio.wrapping_mul(rx.cast_unsigned()) / 100;
-                        if estimate.cast_unsigned() != computed {
-                            return Err(Error::Derived);
-                        }
-                    }
-                }
-                _ => {}
             }
         } else if record.data != b"string\0" {
             return Err(Error::Snapshot);
@@ -326,6 +334,40 @@ pub fn captured_response(packet: &[u8], sequence: Sequence) -> Result<Record<'_>
         return Err(Error::Envelope);
     }
     Ok(record)
+}
+
+/// Selector-one formatter's first matching station label. The accompanying
+/// metric words may come from a different or already retired station.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StationLabel {
+    /// Raw firmware WLAN index.
+    pub wlan: i32,
+    /// Exact firmware RF discriminator, not a channel frequency.
+    pub rf_band: i32,
+    /// Shared raw long-range flag.
+    pub long_range: i32,
+}
+
+impl Record<'_> {
+    /// Interpret a complete selector-one response, including its valid empty case.
+    ///
+    /// # Errors
+    /// Malformed or incomplete station snapshot.
+    pub fn station_label(&self) -> Result<Option<StationLabel>, Error> {
+        match self.snapshot(Selector::Station)? {
+            Snapshot::EmptyStation => Ok(None),
+            Snapshot::Complete(mut lines) => {
+                let Some(Ok(Line::Station([wlan, rf_band, long_range]))) = lines.next() else {
+                    return Err(Error::Snapshot);
+                };
+                Ok(Some(StationLabel {
+                    wlan,
+                    rf_band,
+                    long_range,
+                }))
+            }
+        }
+    }
 }
 
 /// Complete parsed diagnostic lines. Fields retain the firmware's decimal
