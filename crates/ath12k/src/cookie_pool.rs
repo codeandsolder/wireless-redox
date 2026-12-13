@@ -199,6 +199,31 @@ impl<T, S: Storage<T>> Pool<T, S> {
         self.free
     }
 
+    /// Scan the original cookie namespace during joined recovery. A
+    /// prepared reservation indicates an incomplete producer join.
+    pub(crate) fn recovery_slot(&self, index: usize) -> Result<Option<(Identity, &T)>, Error> {
+        if self.retired {
+            return Err(Error::Inactive);
+        }
+        let slot = self.slots.as_ref().get(index).ok_or(Error::WrongPool)?;
+        match &slot.state {
+            State::Free { .. } => Ok(None),
+            State::Prepared { .. } => Err(Error::OccupiedStorage),
+            State::Published { serial, owner } => Ok(Some((
+                Identity {
+                    boot: self.boot,
+                    cookie: self.cookie(index)?,
+                    serial: *serial,
+                },
+                owner,
+            ))),
+        }
+    }
+
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.as_ref().len()
+    }
+
     fn index(&self, cookie: Cookie) -> Result<usize, Error> {
         let page = cookie
             .page()

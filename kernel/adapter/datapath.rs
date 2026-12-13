@@ -1268,7 +1268,10 @@ impl ProducerPause {
         for ring in &radio.reo_rings {
             // SAFETY: same paired packet reconciliation barrier.
             with(ring, |ring| {
-                unsafe { ring.ring.reconcile_for_recovery(permit) }.map_err(recovery_access_error)
+                unsafe { ring.ring.reconcile_for_recovery(permit) }
+                    .map_err(recovery_access_error)?;
+                ring.debt = Debt::default();
+                Ok(())
             })?;
         }
         with(&radio.common, |common| {
@@ -1286,11 +1289,24 @@ impl ProducerPause {
                     })
                 })
             }
-            .map_err(recovery_access_error)
-        })
+            .map_err(recovery_access_error)?;
+            common.rx_release.debt = Debt::default();
+            common.debt = Debt::default();
+            Ok(())
+        })?;
+        let device = radio
+            .pools
+            .devices
+            .iter()
+            .flatten()
+            .find(|device| device.boot == radio.boot)
+            .ok_or(EINVAL)?;
+        // SAFETY: both original upper reconciliations completed; the
+        // physical producer exclusion persists until paired readmission.
+        with(&device.refill, |rx| unsafe { rx.reconcile_refill(permit) })
     }
 
-    /// Reconstruct every original host-managed UMAC ring and idle list.
+    /// Reconstruct the original UMAC rings, idle list and common RXDMA refill.
     ///
     /// # Safety
     /// Both members' physical disable/idle and descriptor reconciliation
@@ -1313,6 +1329,12 @@ impl ProducerPause {
             .flatten()
             .find(|device| device.boot == radio.boot)
             .ok_or(EINVAL)?;
+        // Unlike UMAC, common RXDMA has no host-controlled enable register.
+        // SAFETY: this operation inherits the paired firmware and external
+        // producer exclusion and packet reconciliation contract.
+        with(&device.refill, |rx| unsafe {
+            rx.restore_for_recovery(permit, group_ready_ns, mapping)
+        })?;
         with(&device.links, |links| {
             recovery_restored(
                 links
@@ -1370,6 +1392,45 @@ impl ProducerPause {
                         .map_err(recovery_access_error)?,
                 )
             })
+        })
+    }
+
+    /// Repost the exact retained common refill owners, restore the vendor
+    /// minimum and rebase this origin's shared debt once.
+    ///
+    /// # Safety
+    /// Both members' physical ring restores and all old packet/reference
+    /// reconciliations are complete, with original producers excluded.
+    #[inline(never)]
+    pub(crate) unsafe fn repopulate_refill<T: Send + 'static, S: Sink<T>>(
+        &self,
+        radios: [&Radio<T, S>; 2],
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result {
+        let radio = self.recovering_radio(radios, permit)?;
+        let (index, device) = radio
+            .pools
+            .devices
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| {
+                entry
+                    .as_ref()
+                    .filter(|d| d.boot == radio.boot)
+                    .map(|d| (index, d))
+            })
+            .ok_or(EINVAL)?;
+        let id = u8::try_from(index).map_err(|_| EINVAL)?;
+        with(&device.refill, |rx| {
+            let capacity = rx.capacity()?;
+            // SAFETY: the pair holds both restore and reconciliation receipts.
+            let posted = unsafe { rx.repopulate_refill(permit) }?;
+            radio
+                .pools
+                .debt
+                .lock()
+                .rebase_recovery(id, capacity, posted)
+                .map_err(|_| EIO)
         })
     }
 

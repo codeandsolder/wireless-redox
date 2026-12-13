@@ -2574,7 +2574,7 @@ impl Drop for SharedPointerStorage {
 }
 
 /// Hardware-updated pointer table. CPU writes are restricted to initial
-/// setup of disjoint slots, before the corresponding workers are bound.
+/// setup of disjoint slots or reconstruction under paired producer exclusion.
 pub(crate) struct ReadPointers {
     table: SharedPointerStorage,
     umac_claimed: AtomicBool,
@@ -2785,8 +2785,6 @@ impl<const DESTINATION: bool> Pointer<DESTINATION> {
 impl<const DESTINATION: bool> wireless_ath12k::ring_io::Reset<DescriptorWords, Mapping>
     for Pointer<DESTINATION>
 {
-    type Error = Error;
-
     #[inline(never)]
     fn disable_for_recovery(
         &mut self,
@@ -2797,6 +2795,12 @@ impl<const DESTINATION: bool> wireless_ath12k::ring_io::Reset<DescriptorWords, M
         let (reset, mut io) = self.retained_io(memory, permit, mapping)?;
         reset.disable(permit, &mut io)
     }
+}
+
+impl<const DESTINATION: bool> wireless_ath12k::ring_io::Restore<DescriptorWords, Mapping>
+    for Pointer<DESTINATION>
+{
+    type Error = Error;
 
     #[inline(never)]
     fn restore_for_recovery(
@@ -3135,6 +3139,7 @@ pub(crate) struct LmacPointer<const DESTINATION: bool> {
     // rings retain both words in the same allocation via _write.
     _read: Option<Arc<ReadPointers>>,
     _write: Arc<SharedPointerStorage>,
+    refill_recovery: Option<KBox<dp_lmac::RefillReset>>,
 }
 
 // SAFETY: checked pointers refer to retained coherent allocations. Exactly
@@ -3170,6 +3175,127 @@ impl wireless_ath12k::srng::DestinationIo for LmacPointer<true> {
         // SAFETY: exclusive host tail slot. Helper performs dma_mb and WRITE_ONCE.
         unsafe { wireless_redox_dma_publish_tail(self.host.as_ptr(), words.to_le()) };
     }
+}
+
+/// Authority supplied only by the joined, reconciled group owner.
+struct RefillContext<'a>(&'a Mapping);
+
+struct RetainedRefillIo<'a> {
+    boot: BootIdentity,
+    ring: dp_lmac::Ring,
+    memory: &'a Armed,
+    read: &'a SharedPointerStorage,
+    write: &'a SharedPointerStorage,
+}
+
+impl dp_lmac::RefillRecoveryIo for RetainedRefillIo<'_> {
+    type Error = Error;
+
+    fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    fn now_ns(&mut self) -> Result<u64> {
+        use kernel::time::{ClockSource, Monotonic};
+        u64::try_from(Monotonic::ktime_get()).map_err(|_| EOVERFLOW)
+    }
+
+    fn zero_dma(&mut self, region: DmaRegion) -> Result {
+        if region == self.ring.memory {
+            self.memory.zero(region)
+        } else if region == self.ring.remote {
+            self.read.storage.zero(region)
+        } else if region == self.ring.host {
+            self.write.storage.zero(region)
+        } else {
+            Err(EINVAL)
+        }
+    }
+
+    fn publish_dma(&mut self) -> Result {
+        // SAFETY: architecture DMA barrier orders the original coherent writes.
+        unsafe { wireless_redox_dma_wmb() };
+        Ok(())
+    }
+
+    fn read_pointer(&mut self, region: DmaRegion) -> Result<u32> {
+        let table = if region == self.ring.remote {
+            self.read
+        } else if region == self.ring.host {
+            self.write
+        } else {
+            return Err(EINVAL);
+        };
+        let word = table.word(self.boot, region)?;
+        // SAFETY: the retained table validates this original single word.
+        unsafe { wireless_redox_dma_rmb() };
+        Ok(u32::from_le(unsafe {
+            wireless_redox_dma_read_once(word.as_ptr())
+        }))
+    }
+}
+
+impl wireless_ath12k::ring_io::Restore<DescriptorWords, RefillContext<'_>> for LmacPointer<false> {
+    type Error = Error;
+
+    #[inline(never)]
+    fn restore_for_recovery(
+        &mut self,
+        memory: &mut DescriptorWords,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        context: &RefillContext<'_>,
+    ) -> core::result::Result<srng_hw::restore::Progress, srng_hw::restore::Error<Error>> {
+        use srng_hw::restore::Error as Failure;
+        let boot = permit.setup().boot();
+        let mapping = context.0;
+        let reset = self
+            .refill_recovery
+            .as_deref_mut()
+            .ok_or(Failure::Authority)?;
+        let ring = reset.ring();
+        let read = &self._read.as_ref().ok_or(Failure::Authority)?.table;
+        let range = memory
+            .storage
+            .region
+            .word_range(ring.memory)
+            .map_err(|_| Failure::Authority)?;
+        if mapping.boot != boot
+            || mapping.verify_fixed_windows().map_err(Failure::Access)?
+                != permit.setup().route().chip()
+            || memory.storage.boot != boot
+            || memory.base != range.start
+            || memory.words != ring.memory.bytes() / 4
+            || read.word(boot, ring.remote).map_err(Failure::Access)? != self.remote
+            || self._write.word(boot, ring.host).map_err(Failure::Access)? != self.host
+        {
+            return Err(Failure::Authority);
+        }
+        let mut io = RetainedRefillIo {
+            boot,
+            ring,
+            memory: &memory.storage,
+            read,
+            write: &self._write,
+        };
+        // The private context is constructed only by restore_refill
+        // with the paired producer-exclusion and reconciliation contract.
+        reset.restore(permit, group_ready_ns, &mut io)
+    }
+}
+
+/// Reset the original common RXDMA allocation and its software cursor.
+///
+/// # Safety
+/// Both original firmware/external producers must be excluded, host workers
+/// joined and packet ownership reconciled for this exact paired stage.
+pub(crate) unsafe fn restore_refill(
+    ring: &mut wireless_ath12k::srng::Source<LmacSource>,
+    permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    group_ready_ns: u64,
+    mapping: &Mapping,
+) -> core::result::Result<srng_hw::restore::Progress, srng_hw::restore::Error<Error>> {
+    ring.restore_for_recovery(permit, group_ready_ns, &RefillContext(mapping))
 }
 
 pub(crate) type LmacSource = wireless_ath12k::ring_io::Source<DescriptorWords, LmacPointer<false>>;
@@ -3288,6 +3414,10 @@ impl LmacBindings {
             host: self.write.word(boot, ring.host)?,
             _read: Some(self.read.clone()),
             _write: self.write.clone(),
+            refill_recovery: match dp_lmac::RefillReset::new(boot, ring) {
+                Some(reset) => Some(KBox::new(reset, GFP_KERNEL)?),
+                None => None,
+            },
         };
         let memory = DescriptorWords::new_region(input, boot, ring.memory, geometry.words())?;
         if self.workers.claim(boot, kind, region).is_err() {

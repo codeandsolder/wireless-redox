@@ -276,3 +276,207 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
 
 #[path = "support/quiescence.rs"]
 mod quiescence;
+
+#[path = "support/umac_recovery.rs"]
+mod recovery_fixture;
+
+use wireless_ath12k::{
+    htt::umac_recovery::{Stage, StagePermit},
+    rx_owner::Repost,
+    srng_hw::restore::{Error as RecoveryError, Progress},
+};
+
+impl wireless_ath12k::srng::RestoreIo<BootIdentity> for Io {
+    type ResetError = u32;
+
+    fn restore_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        _: u64,
+        boot: &BootIdentity,
+    ) -> Result<Progress, RecoveryError<u32>> {
+        if permit.setup().boot() != *boot {
+            return Err(RecoveryError::Authority);
+        }
+        self.remote.set(0);
+        Ok(Progress::Restored)
+    }
+}
+
+type PopulatedRx<'a> = (
+    Pool<Page<'a>, Vec<OwnerSlot<Page<'a>>>>,
+    Source<Io>,
+    Vec<[u8; 8]>,
+);
+
+fn populated<'a>(
+    a: BootIdentity,
+    drops: &'a RefCell<Vec<u32>>,
+    io: &Io,
+) -> Result<PopulatedRx<'a>, String> {
+    let mut pool = check(Pool::new(
+        a,
+        20,
+        NonZeroU16::MIN,
+        WAVE7.rx(),
+        &mut Some((0..512).map(|_| OwnerSlot::vacant()).collect()),
+    ))?;
+    let mut ring = Source::new(check(Geometry::new(4, 8))?, io.clone());
+    let mut entries = (0..5)
+        .map(|number| {
+            Ok(Some(Buffer::new(
+                check(Window::new(0x0010_0000 + u64::from(number) * 4096))?,
+                Page {
+                    number,
+                    synced: false,
+                    drops,
+                },
+            )))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut descriptors = Vec::new();
+    let mut write = |io: &mut Io, slot, wire: &[u8; 8]| {
+        descriptors.push(*wire);
+        io.write(slot, *wire)
+    };
+    assert_eq!(
+        check(pool.refill(&mut ring, &mut entries[..3], &mut write))?.posted,
+        3
+    );
+    io.remote.set(4);
+    assert_eq!(
+        check(pool.refill(&mut ring, &mut entries[3..], &mut write))?.posted,
+        2
+    );
+    assert_eq!(pool.free(), 507);
+    Ok((pool, ring, descriptors))
+}
+
+fn reconcile<'a>(
+    pool: &mut Pool<Page<'a>, Vec<OwnerSlot<Page<'a>>>>,
+    permit: &StagePermit,
+) -> Result<(), String> {
+    let mut scratch = [const { None }; 3];
+    loop {
+        let complete = check(pool.reconcile_refill(permit, 3, 7, &mut scratch))?;
+        for entry in &mut scratch {
+            drop(entry.take());
+        }
+        if complete {
+            return Ok(());
+        }
+    }
+}
+
+#[test]
+fn paired_refill_reposts_same_cookie_address_and_host_serial() -> Result<(), String> {
+    let a = boot(1)?;
+    let b = boot(2)?;
+    let clock = Rc::new(Cell::new(0));
+    let drops = RefCell::new(Vec::new());
+    let io = Io::default();
+    let (mut pool, mut ring, original) = populated(a, &drops, &io)?;
+    let mut rebuilt = Vec::new();
+    recovery_fixture::run_recoveries([a, b], &clock, 2, |permit| {
+        if permit.stage() != Stage::PostResetStart || permit.setup().boot() != a {
+            return Ok(true);
+        }
+        reconcile(&mut pool, permit)?;
+        assert_eq!(*drops.borrow(), [3, 4]);
+        assert_eq!(pool.free(), 509);
+        check(ring.restore_for_recovery(permit, 0, &a))?;
+        io.events.borrow_mut().clear();
+        rebuilt.clear();
+        let mut write = |io: &mut Io, slot, wire: &[u8; 8]| {
+            rebuilt.push(*wire);
+            io.write(slot, *wire)
+        };
+        loop {
+            if let Repost::Complete(count) =
+                check(pool.repost_refill(permit, &mut ring, 2, &mut write))?
+            {
+                assert_eq!(count, 3);
+                break;
+            }
+        }
+        assert_eq!(rebuilt, original[..3]);
+        assert_eq!(ring.outstanding(), 3);
+        assert_eq!(
+            check(pool.repost_refill(permit, &mut ring, 2, |_, _, _| Err(99)))?,
+            Repost::Complete(3)
+        );
+        assert_eq!(ring.outstanding(), 3);
+        Ok(true)
+    })?;
+    let stride = NonZeroU32::new(64).ok_or("stride")?;
+    let pages_a = [check(ConversionPage::new(20, nz64(0x10000)?, stride))?];
+    let pages_b = [check(ConversionPage::new(21, nz64(0x20000)?, stride))?];
+    let mut links = [None; LINKS];
+    links[5] = Some(Link { device: 0, pdev: 0 });
+    let group = check(routing_fixture::group(
+        [
+            Device {
+                id: 0,
+                directory: check(Directory::new(a, pages_a.as_slice()))?,
+            },
+            Device {
+                id: 1,
+                directory: check(Directory::new(b, pages_b.as_slice()))?,
+            },
+        ],
+        links,
+    ))?;
+    for index in 0..3 {
+        let cookie = check(Cookie::new(20, index))?;
+        let va = check(pages_a[0].address(cookie))?;
+        let reaped = check(pool.claim(completion(
+            &group,
+            b,
+            cookie,
+            0x0010_0000 + u64::from(index) * 4096,
+            va,
+            5,
+        )?))?;
+        assert_eq!(reaped.identity().serial.get(), u64::from(index) + 1);
+        drop(reaped);
+    }
+    assert_eq!(pool.free(), 512);
+    assert_eq!(*drops.borrow(), [3, 4, 0, 1, 2]);
+    Ok(())
+}
+
+#[test]
+fn failed_refill_repost_retains_original_owners_and_never_replays() -> Result<(), String> {
+    let a = boot(1)?;
+    let b = boot(2)?;
+    let clock = Rc::new(Cell::new(0));
+    let drops = RefCell::new(Vec::new());
+    let io = Io::default();
+    let (mut pool, mut ring, _) = populated(a, &drops, &io)?;
+    recovery_fixture::run_recoveries([a, b], &clock, 1, |permit| {
+        if permit.stage() != Stage::PostResetStart || permit.setup().boot() != a {
+            return Ok(true);
+        }
+        reconcile(&mut pool, permit)?;
+        check(ring.restore_for_recovery(permit, 0, &a))?;
+        io.events.borrow_mut().clear();
+        io.fail.set(Some(1));
+        assert_eq!(
+            pool.repost_refill(permit, &mut ring, 3, |io, slot, wire| io.write(slot, *wire)),
+            Err(RecoveryError::Access(1))
+        );
+        assert_eq!(ring.outstanding(), 0);
+        assert_eq!(pool.free(), 509);
+        assert_eq!(*drops.borrow(), [3, 4]);
+        assert_eq!(
+            pool.repost_refill(permit, &mut ring, 3, |_, _, _| Ok::<_, u32>(())),
+            Err(RecoveryError::Faulted)
+        );
+        assert_eq!(io.events.borrow().len(), 2);
+        Ok(true)
+    })?;
+    let recovery = check(quiescence::fenced(a))?;
+    check(pool.drain_all(recovery.quiesced().ok_or("fence")?, drop))?;
+    assert_eq!(*drops.borrow(), [3, 4, 0, 1, 2]);
+    Ok(())
+}

@@ -420,23 +420,17 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
 
     /// Verify the original hardware producer exclusion and reconcile all
     /// packet, cookie and link owners for this member. All original
-    /// rings on both members are disabled and the common settle time
-    /// has elapsed. Neither member's rings are reconstructed until both
-    /// reconciliations finish.
+    /// host-managed UMAC rings on both members are disabled and the common
+    /// settle time has elapsed. The implementation must separately establish
+    /// firmware exclusion from the original common RXDMA ring and both
+    /// coherent pointer slots; host MMIO disable does not cover LMAC.
+    /// Neither member's rings are reconstructed until both reconciliations
+    /// finish.
     fn reconcile(
         &mut self,
         permit: &StagePermit,
         members: &Members<'_, P>,
         group_ready_ns: u64,
-    ) -> Result<HostProgress<()>>;
-
-    /// Re-establish the original RX refill service after both host-managed
-    /// ring inventories have been reconstructed. Verify the actual RXDMA
-    /// refill cursor/firmware ownership before any retained-cookie repost.
-    fn repopulate(
-        &mut self,
-        permit: &StagePermit,
-        members: &Members<'_, P>,
     ) -> Result<HostProgress<()>>;
 
     /// Reconcile one actual upper REO owner after both physical command
@@ -621,7 +615,18 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
     }
 
     fn repopulate(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
-        self.host.repopulate(permit, self.members)
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        let radios = pause.check(self.members, permit, Stage::PostResetStart)?;
+        self.members.powered(|| {
+            // SAFETY: both original packet/reference reconciliations and
+            // both physical restores completed in the paired sequence.
+            unsafe {
+                pause
+                    .pause
+                    .repopulate_refill([&radios[0], &radios[1]], permit)
+            }
+        })?;
+        Ok(HostProgress::Complete(()))
     }
 
     #[inline(never)]

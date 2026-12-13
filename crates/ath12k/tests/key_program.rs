@@ -679,8 +679,6 @@ impl dp_poll::Io for Io {
 }
 
 impl ResetIo<()> for Io {
-    type ResetError = core::convert::Infallible;
-
     fn disable_for_recovery(
         &mut self,
         _: &StagePermit,
@@ -688,6 +686,10 @@ impl ResetIo<()> for Io {
     ) -> Result<u64, ResetError<Self::ResetError>> {
         Ok(0)
     }
+}
+
+impl wireless_ath12k::srng::RestoreIo<()> for Io {
+    type ResetError = core::convert::Infallible;
 
     fn restore_for_recovery(
         &mut self,

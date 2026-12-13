@@ -490,7 +490,6 @@ impl wireless_ath12k::srng::DestinationIo for ModelPointer {
     }
 }
 impl wireless_ath12k::ring_io::Reset<Words, ()> for ModelPointer {
-    type Error = &'static str;
     fn disable_for_recovery(
         &mut self,
         memory: &mut Words,
@@ -509,6 +508,11 @@ impl wireless_ath12k::ring_io::Reset<Words, ()> for ModelPointer {
             },
         )
     }
+}
+
+impl wireless_ath12k::ring_io::Restore<Words, ()> for ModelPointer {
+    type Error = &'static str;
+
     fn restore_for_recovery(
         &mut self,
         memory: &mut Words,
@@ -1043,6 +1047,163 @@ fn drained_ba_statistics_is_not_a_successful_sample() -> Result<(), String> {
             }
             Stage::PostResetComplete => check(command.resume_after_recovery(permit))?,
         }
+        Ok(true)
+    })
+}
+
+struct CoherentRefill {
+    hw: Hardware,
+    ring: wireless_ath12k::dp_lmac::Ring,
+    descriptors: Vec<u32>,
+    remote: u32,
+    host: u32,
+}
+
+impl wireless_ath12k::dp_lmac::RefillRecoveryIo for CoherentRefill {
+    type Error = &'static str;
+
+    fn boot(&self) -> BootIdentity {
+        self.hw.boot
+    }
+
+    fn now_ns(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.hw.clock.get())
+    }
+
+    fn zero_dma(&mut self, region: DmaRegion) -> Result<(), Self::Error> {
+        srng_hw::Io::zero_dma(&mut self.hw, region)?;
+        if region == self.ring.memory {
+            self.descriptors.fill(0);
+        } else if region == self.ring.remote {
+            self.remote = 0;
+        } else if region == self.ring.host {
+            self.host = 0;
+        } else {
+            return Err("unowned extent");
+        }
+        Ok(())
+    }
+
+    fn publish_dma(&mut self) -> Result<(), Self::Error> {
+        srng_hw::Io::publish_dma(&mut self.hw)
+    }
+
+    fn read_pointer(&mut self, region: DmaRegion) -> Result<u32, Self::Error> {
+        if region == self.ring.remote {
+            Ok(self.remote)
+        } else if region == self.ring.host {
+            Ok(self.host)
+        } else {
+            Err("unowned pointer")
+        }
+    }
+}
+
+fn refill_model(
+    clock: &Rc<Cell<u64>>,
+) -> Result<(wireless_ath12k::dp_lmac::RefillReset, CoherentRefill), String> {
+    use wireless_ath12k::dp_lmac::{Kind, Memory, Plan, RefillReset};
+    let hardware = wmi_fixture::hardware(wmi_fixture::profile_plan(
+        A,
+        Endpoint::new(1).ok_or("endpoint")?,
+        Chip::Ipq5332,
+        wireless_ath12k::wmi_init::MemoryProfile::Low256,
+    )?)?;
+    let plan = check(Plan::new(
+        &hardware,
+        Memory {
+            rings: [
+                check(DmaRegion::new(0x1010_0000, 32768))?,
+                check(DmaRegion::new(0x1012_0000, 65536))?,
+                check(DmaRegion::new(0x1014_0000, 129_472))?,
+            ],
+            write_pointers: check(DmaRegion::new(0x1016_0000, 256))?,
+        },
+    ))?;
+    let ring = plan.rings()[0];
+    assert_eq!(ring.kind, Kind::Refill);
+    assert!(RefillReset::new(A, plan.rings()[1]).is_none());
+    assert!(RefillReset::new(A, plan.rings()[2]).is_none());
+    Ok((
+        RefillReset::new(A, ring).ok_or("refill")?,
+        CoherentRefill {
+            hw: Hardware::new(A, clock),
+            ring,
+            descriptors: vec![0xfeed_beef; (ring.memory.bytes() / 4) as usize],
+            remote: 4,
+            host: 8,
+        },
+    ))
+}
+
+#[test]
+fn firmware_refill_reconstruction_preserves_the_original_coherent_extents() -> Result<(), String> {
+    let clock = Rc::new(Cell::new(0));
+    let (mut reset, mut io) = refill_model(&clock)?;
+    run_recoveries(&clock, 2, |permit| {
+        if permit.setup().boot() != A || permit.stage() != Stage::PostResetStart {
+            return Ok(true);
+        }
+        let ready = clock.get() + restore::SETTLE_NS;
+        io.hw.events.clear();
+
+        assert_eq!(
+            check(reset.restore(permit, ready, &mut io))?,
+            Progress::WaitUntil(ready)
+        );
+        assert_eq!(io.hw.events, [] as [Event; 0]);
+        assert_ne!(io.host, 0);
+        clock.set(ready);
+
+        assert_eq!(
+            check(reset.restore(permit, ready, &mut io))?,
+            Progress::Restored
+        );
+        assert_eq!(
+            io.hw.events,
+            [
+                Event::Zero(io.ring.memory),
+                Event::Zero(io.ring.remote),
+                Event::Zero(io.ring.host),
+                Event::Barrier,
+            ]
+        );
+        assert!(io.descriptors.iter().all(|word| *word == 0));
+        assert_eq!((io.remote, io.host), (0, 0));
+        io.descriptors[0] = 1234;
+        io.host = 2;
+
+        assert_eq!(
+            check(reset.restore(permit, ready, &mut io))?,
+            Progress::AlreadyRestored
+        );
+        assert_eq!((io.descriptors[0], io.host), (1234, 2));
+        assert_eq!(io.hw.events.len(), 4);
+        Ok(true)
+    })
+}
+
+#[test]
+fn uncertain_coherent_refill_reset_is_not_replayed() -> Result<(), String> {
+    let clock = Rc::new(Cell::new(0));
+    let (mut reset, mut io) = refill_model(&clock)?;
+    run_recoveries(&clock, 1, |permit| {
+        if permit.setup().boot() != A || permit.stage() != Stage::PostResetStart {
+            return Ok(true);
+        }
+        let ready = clock.get() + restore::SETTLE_NS;
+        clock.set(ready);
+        io.hw.fail = Some(2);
+
+        assert_eq!(
+            reset.restore(permit, ready, &mut io),
+            Err(Failure::Access("injected I/O"))
+        );
+        assert_ne!(io.host, 0);
+        io.hw.fail = None;
+
+        assert_eq!(reset.restore(permit, ready, &mut io), Err(Failure::Faulted));
+        assert_eq!(io.hw.events.len(), 3);
         Ok(true)
     })
 }

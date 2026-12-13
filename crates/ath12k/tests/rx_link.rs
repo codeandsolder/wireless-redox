@@ -831,6 +831,7 @@ enum Scenario {
     StaleBeforePublish,
     CompetingBeforePublish,
     WrongLookup,
+    Recovery,
 }
 
 #[test]
@@ -848,6 +849,11 @@ fn reinjection_transaction_preserves_link_and_streaming_owner_until_doorbell() -
         exercise_reinjection(scenario)?;
     }
     Ok(())
+}
+
+#[test]
+fn retained_refill_recovery_never_reposts_reinjected_streaming_owner() -> Result<(), String> {
+    exercise_reinjection(Scenario::Recovery)
 }
 
 fn fragment_arrival(
@@ -985,6 +991,9 @@ fn run_scenario(
         return Ok(());
     }
     let wire = fixture.publish(&live, &mut publication)?;
+    if scenario == Scenario::Recovery {
+        return fixture.recover_reinjected(window);
+    }
     let mut packet = fixture.reap(&wire, window, &mut budget)?;
     change_replay(scenario, &mut keys, identity, traffic)?;
     verify_admission(
@@ -1379,6 +1388,42 @@ impl Fixture<'_, '_, '_> {
         Ok(wire)
     }
 
+    fn recover_reinjected(&mut self, window: rx_reinject::Window) -> Result<(), String> {
+        recovery_stage(|permit| {
+            let mut scratch = [None];
+            let mut retired = 0;
+            loop {
+                let complete =
+                    check(
+                        self.packet_pool
+                            .reconcile_refill(permit, 3, 64, &mut scratch),
+                    )?;
+                if let Some(owner) = scratch[0].take() {
+                    assert_eq!(owner.mapping(), Mapping::Reinjected(window));
+                    assert_eq!(owner.into_owner().bytes.len(), 4608);
+                    retired += 1;
+                }
+                if complete {
+                    break;
+                }
+            }
+            assert_eq!(retired, 1);
+            assert_eq!(self.packet_pool.free(), 512);
+            let mut refill = Source::new(check(Geometry::new(4, 8))?, Io::default());
+            loop {
+                if let wireless_ath12k::rx_owner::Repost::Complete(count) = check(
+                    self.packet_pool
+                        .repost_refill(permit, &mut refill, 64, |_, _, _| Err("unexpected refill")),
+                )? {
+                    assert_eq!(count, 0);
+                    break;
+                }
+            }
+            assert_eq!(refill.outstanding(), 0);
+            Ok(())
+        })
+    }
+
     fn reap(
         &mut self,
         wire: &Wire,
@@ -1655,7 +1700,10 @@ fn verify_admission(
             assert_eq!(proof.range().1.get(), 12);
         }
         Scenario::Stale | Scenario::Competing => assert!(matches!(result, Err(Error::Key(_)))),
-        Scenario::WrongLookup | Scenario::StaleBeforePublish | Scenario::CompetingBeforePublish => {
+        Scenario::WrongLookup
+        | Scenario::StaleBeforePublish
+        | Scenario::CompetingBeforePublish
+        | Scenario::Recovery => {
             return Err("unpublished scenario reached completion".to_owned());
         }
     }
@@ -1684,106 +1732,18 @@ fn verify_admission(
 #[path = "support/umac_recovery.rs"]
 mod recovery_fixture;
 
-struct RecoveryOps<F> {
-    firmware: recovery_fixture::Firmware,
-    action: F,
-}
-
-use wireless_ath12k::htt::umac_recovery::PairOps;
-
-impl<F> PairOps for RecoveryOps<F>
-where
-    F: FnMut(&wireless_ath12k::htt::umac_recovery::StagePermit) -> Result<(), String>,
-{
-    type Error = String;
-
-    fn now_ns(&mut self) -> Result<u64, Self::Error> {
-        check(self.firmware.now_ns())
-    }
-    fn observe(
-        &mut self,
-        setup: wireless_ath12k::htt::umac_recovery::Setup,
-    ) -> Result<Option<wireless_ath12k::htt::umac_recovery::Observation>, Self::Error> {
-        check(self.firmware.observe(setup))
-    }
-    fn consume_initiation(
-        &mut self,
-        observation: wireless_ath12k::htt::umac_recovery::Observation,
-    ) -> Result<(), Self::Error> {
-        check(self.firmware.consume_initiation(observation))
-    }
-    fn publish_start(
-        &mut self,
-        start: wireless_ath12k::htt::umac_recovery::Start,
-    ) -> Result<bool, Self::Error> {
-        check(self.firmware.publish_start(start))
-    }
-    fn host_stage(
-        &mut self,
-        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
-    ) -> Result<bool, Self::Error> {
-        use wireless_ath12k::htt::umac_recovery::Stage;
-        if permit.stage() == Stage::PostResetStart && permit.setup() == self.firmware.members[0] {
-            (self.action)(permit)?;
+fn recovery_stage(
+    mut action: impl FnMut(&wireless_ath12k::htt::umac_recovery::StagePermit) -> Result<(), String>,
+) -> Result<(), String> {
+    use wireless_ath12k::htt::umac_recovery::Stage;
+    let a = boot(1)?;
+    let b = boot(2)?;
+    recovery_fixture::run_recoveries([a, b], &Rc::new(Cell::new(0)), 1, |permit| {
+        if permit.stage() == Stage::PostResetStart && permit.setup().boot() == a {
+            action(permit)?;
         }
         Ok(true)
-    }
-    fn acknowledge(
-        &mut self,
-        ack: wireless_ath12k::htt::umac_recovery::Acknowledgement,
-    ) -> Result<(), Self::Error> {
-        check(self.firmware.acknowledge(ack))
-    }
-}
-
-fn recovery_stage(
-    action: impl FnMut(&wireless_ath12k::htt::umac_recovery::StagePermit) -> Result<(), String>,
-) -> Result<(), String> {
-    use wireless_ath12k::{
-        ce_hw::Chip,
-        htt::umac_recovery::{Pair, PairProgress, Setup, Stage},
-        srng_hw::DmaRegion,
-    };
-    let a = check(Setup::new(
-        boot(1)?,
-        check(DmaRegion::new(0x1234_8000, 12))?,
-        Chip::Ipq5332,
-    ))?;
-    let b = check(Setup::new(
-        boot(2)?,
-        check(DmaRegion::new(0x1234_9000, 12))?,
-        Chip::Qcn6432,
-    ))?;
-    let mut pair = check(Pair::new(a, b, nz64(100_000_000)?))?;
-    let mut ops = RecoveryOps {
-        firmware: recovery_fixture::Firmware::new([a, b]),
-        action,
-    };
-    ops.firmware.request(0, 8);
-    assert_eq!(check(pair.advance(&mut ops))?, PairProgress::Started);
-    for stage in [
-        Stage::PreReset,
-        Stage::PostResetStart,
-        Stage::PostResetComplete,
-    ] {
-        for index in 0..2 {
-            ops.firmware.words[index][8..12].fill(0);
-            ops.firmware.request(index, stage as u32);
-        }
-        assert_eq!(
-            check(pair.advance(&mut ops))?,
-            PairProgress::StageReady(stage)
-        );
-        assert_eq!(
-            check(pair.advance(&mut ops))?,
-            PairProgress::Acknowledged(stage)
-        );
-    }
-    for words in &mut ops.firmware.words {
-        words[8..12].fill(0);
-    }
-    assert_eq!(check(pair.advance(&mut ops))?, PairProgress::Recovered);
-    Ok(())
+    })
 }
 
 #[test]
