@@ -103,7 +103,7 @@ impl Default for Owner {
 
 impl Owner {
     /// Awake, original entry.
-    #[must_use]
+    #[must_use = "retain the initial power lifecycle owner"]
     pub const fn new() -> Self {
         Self {
             state: State::Awake,
@@ -111,7 +111,7 @@ impl Owner {
     }
 
     /// Last completed power boundary.
-    #[must_use]
+    #[must_use = "inspect the actual power lifecycle state"]
     pub const fn state(&self) -> State {
         self.state
     }

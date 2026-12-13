@@ -82,31 +82,31 @@ pub struct ExecutionReturn {
 
 impl ExecutionReturn {
     /// Exact host command transaction.
-    #[must_use]
+    #[must_use = "retain the original HIF transaction identity"]
     pub const fn ticket(self) -> Ticket {
         self.ticket
     }
 
     /// Command handler return tick in the inner trace clock.
-    #[must_use]
+    #[must_use = "inspect the original command completion"]
     pub const fn command_return(self) -> u32 {
         self.command_return
     }
 
     /// Physically sampled outer clock after the inner return.
-    #[must_use]
+    #[must_use = "retain the causal observation floor"]
     pub const fn outer_floor(self) -> u32 {
         self.outer_floor
     }
 
     /// Later enclosing dispatcher return tick in the outer clock.
-    #[must_use]
+    #[must_use = "inspect the original dispatcher result"]
     pub const fn dispatcher_return(self) -> u32 {
         self.dispatcher_return
     }
 
     /// Original outer message identity, argument, and enqueue tick.
-    #[must_use]
+    #[must_use = "retain the original firmware message identity"]
     pub const fn message(self) -> [u32; 3] {
         self.message
     }

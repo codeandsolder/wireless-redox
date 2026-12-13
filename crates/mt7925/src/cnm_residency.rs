@@ -466,7 +466,7 @@ impl<'a> StationDiagnostic<'a> {
     }
 
     /// Original acknowledged BSS station; this is not a CNM binding.
-    #[must_use]
+    #[must_use = "retain the original station interface identity"]
     pub const fn interface(self) -> Station {
         self.interface
     }
@@ -529,7 +529,7 @@ pub enum Ingest {
 impl Ingest {
     /// Return a newly admitted observation to the optional serialized
     /// telemetry consumer. Unbound and duplicate events are not delivered.
-    #[must_use]
+    #[must_use = "distinguish an original observation from an unobserved result"]
     pub const fn observed(self) -> Option<Receipt> {
         match self {
             Self::Observed(receipt) => Some(receipt),

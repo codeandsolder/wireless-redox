@@ -77,13 +77,13 @@ pub struct EventWindow<'a> {
 
 impl EventWindow<'_> {
     /// Ordinary publication is expected only in the runtime window.
-    #[must_use]
+    #[must_use = "check ordinary command admission"]
     pub const fn ordinary(self) -> bool {
         matches!(self.policy.state, State::Runtime)
     }
 
     /// The original accepted suspend result, if publication is closed by HIF.
-    #[must_use]
+    #[must_use = "retain the original held HIF completion"]
     pub const fn held(self) -> Option<hif::Completion> {
         if self.ordinary() {
             None
@@ -94,7 +94,7 @@ impl EventWindow<'_> {
 
     /// Check the original idle session and the independent publication gate.
     /// A faulted or in-flight command must not be retired by an idle consumer.
-    #[must_use]
+    #[must_use = "check the original session and event window"]
     pub fn admits(self, session: &Session, ordinary: bool) -> bool {
         self.policy.epoch == session.epoch() && session.is_idle() && self.ordinary() == ordinary
     }
@@ -179,7 +179,7 @@ impl Owner {
     /// Observe the original event-only receive window. A confirmed HIF
     /// hold retains the exact accepted result and does not reopen commands.
     /// Partial resume/rollback and recovery are not receive-drain windows.
-    #[must_use]
+    #[must_use = "retain the exact permitted event window"]
     pub fn event_window<'a>(
         &'a self,
         hif: &'a hif::Owner,
