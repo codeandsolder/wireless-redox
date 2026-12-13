@@ -12,8 +12,10 @@ use crate::{
 };
 
 /// Original administrative activation retained independently of Linux host
-/// registration and role-specific firmware resources. The registry owns
-/// visibility and radio capacity; host join and physical drain are distinct.
+/// registration and role-specific firmware resources.
+///
+/// The registry owns visibility and radio capacity; host join and physical
+/// drain are distinct.
 #[derive(Debug)]
 pub struct Admin {
     id: InterfaceId,

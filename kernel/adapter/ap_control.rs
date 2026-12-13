@@ -17,7 +17,7 @@ use wireless_cfg80211::{
     dispatch,
     inventory::{Physical, ProfileSource, Registry},
     regulatory::{self as rf, Grant, PolicyProvider},
-    runtime::ap::Binding,
+    runtime::ap::{Binding, StartBinding},
 };
 use wireless_mac80211::ap::{
     BeaconTemplate,
@@ -77,7 +77,7 @@ impl TemplateSource for TemplateBytes {
 
 /// The live authorities borrowed under the owning frontend serialization.
 pub(crate) struct Authority<'a, 'i, 'r, I, R> {
-    pub registry: &'a Registry<'i, I>,
+    pub registry: &'a mut Registry<'i, I>,
     pub rf: &'a mut rf::Owner<'r, R>,
     pub firmware: &'a regulatory_control::Owner,
 }
@@ -128,6 +128,7 @@ fn retry() -> Progress {
 #[must_use = "retain through the original AP transaction"]
 pub(crate) struct Owner {
     binding: Binding,
+    start: Option<StartBinding>,
     physical: Physical,
     provision: super::data_vdev::Binding,
     self_peer: super::data_peer::ApSelf,
@@ -145,8 +146,12 @@ impl Owner {
         self_peer: super::data_peer::ApSelf,
         link: &ApLink<C, T>,
         ticket: SharedTicket,
+        start: Option<StartBinding>,
     ) -> core::result::Result<KBox<Self>, Failure> {
-        if binding.native() != link.identity()
+        if (ticket.operation() == wireless_mac80211::ap::lifecycle::Operation::Start)
+            != start.is_some()
+            || start.is_some_and(|start| start.binding() != binding || start.ticket() != ticket)
+            || binding.native() != link.identity()
             || binding.inventory() != provision.link()
             || !self_peer.matches(provision)
             || provision.role() != wireless_cfg80211::inventory::capability::Role::Ap
@@ -158,6 +163,7 @@ impl Owner {
         KBox::new(
             Self {
                 binding,
+                start,
                 physical: provision.physical(),
                 provision,
                 self_peer,
@@ -210,10 +216,13 @@ impl Owner {
             .configured(runtime, authority.registry)
             .map_err(Failure::Kernel)?;
         self.self_peer.validate(runtime).map_err(Failure::Kernel)?;
-        let grant = self
-            .binding
-            .validate(authority.registry, authority.rf, link, now_ms())
-            .map_err(Failure::Dispatch)?;
+        let grant = match self.start {
+            Some(start) => start.validate(authority.registry, authority.rf, link, now_ms()),
+            None => self
+                .binding
+                .validate(authority.registry, authority.rf, link, now_ms()),
+        }
+        .map_err(Failure::Dispatch)?;
         if grant.context.id.radio() != self.physical {
             return Err(Failure::Kernel(EINVAL));
         }
@@ -430,15 +439,25 @@ impl Owner {
             return Err(Failure::State(ap_control::Error::Busy));
         }
         self.qualify(runtime, authority, link)?;
+        // The firmware START receipt, beacon publication and VDEV_UP have
+        // all joined. Commit discovery under the same Core transaction
+        // before opening the original shared AP data gate.
+        self.transaction.validate(link).map_err(Failure::State)?;
+        if let Some(start) = self.start {
+            start
+                .commit(authority.registry, authority.rf, link, now_ms())
+                .map_err(Failure::Dispatch)?;
+        }
         self.transaction.complete(link).map_err(Failure::State)
     }
 
     /// Cancel retained unpublished work. Stop teardown or published hardware
     /// work faults the shared operation and retains its owners;
     /// the frontend must schedule whole-group recovery.
-    pub(crate) fn abort<P: htc::Protocol, C, T>(
+    pub(crate) fn abort<P: htc::Protocol, I: ProfileSource, C, T>(
         &mut self,
         runtime: &Runtime<'_, P>,
+        registry: &mut Registry<'_, I>,
         link: &mut ApLink<C, T>,
     ) -> core::result::Result<Retained<C, T>, Failure> {
         self.check_boot(runtime)?;
@@ -454,6 +473,14 @@ impl Owner {
             self.transaction.cancelled(ticket).map_err(Failure::State)?;
             self.mapped = None;
         }
+        self.transaction.validate(link).map_err(Failure::State)?;
+        if let Some(start) = self.start
+            && link.pending_operation() == Some((start.ticket(), false))
+        {
+            start.rollback(registry, link).map_err(Failure::Dispatch)?;
+        }
+        // Published failures retain the staged inventory until group
+        // closure and real physical recovery.
         self.transaction.fail(link).map_err(Failure::State)
     }
 }

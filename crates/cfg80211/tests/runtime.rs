@@ -209,8 +209,8 @@ fn publish_role(
             number: inv::LinkNumber::Legacy,
             radio: NS,
             address: MAC,
-            channel: Some(station::channel_use(grant)),
-            beacon_interval: Some(100),
+            channel: (role != Role::Ap).then(|| station::channel_use(grant)),
+            beacon_interval: (role != Role::Ap).then_some(100),
         },
     ))?;
     check(reg.publish_link(link))?;

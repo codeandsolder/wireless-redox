@@ -131,7 +131,7 @@ fn spatial_reuse_control() -> Test<wireless_cfg80211::spatial_reuse::ControlConf
 }
 
 fn start(
-    reg: &inv::Registry<'_, inv::Profile<'static>>,
+    reg: &mut inv::Registry<'_, inv::Profile<'static>>,
     rf: &mut rf::Owner<'_, rf::Policy<'_>>,
     activation: inv::Activation,
     grant: &rf::Grant,
@@ -189,10 +189,26 @@ fn start(
     assert_eq!(*config.channel, *grant);
     assert_eq!(*config.template, head);
     request.spatial_reuse = None;
-    let ticket = check(binding.start(reg, rf, link, &request, config, 2))?;
+    let original = check(reg.live_link(binding.inventory()))?;
+    let pending = check(binding.start(reg, rf, link, &request, config, 2))?;
     assert!(!link.data_allowed());
-    check(binding.publish(reg, rf, link, ticket, 3))?;
-    check(link.complete(ticket, Outcome::Applied))?;
+    assert_eq!(check(reg.live_link(binding.inventory()))?, original);
+    assert_eq!(binding.validate(reg, rf, link, 2), Err(Error::BUSY));
+    assert_eq!(pending.commit(reg, rf, link, 2), Err(Error::BUSY));
+    assert_eq!(check(pending.validate(reg, rf, link, 2))?, grant);
+    check(pending.publish(reg, rf, link, 3))?;
+    assert_eq!(check(reg.live_link(binding.inventory()))?, original);
+    assert_eq!(pending.rollback(reg, link), Err(Error::BUSY));
+    check(pending.commit(reg, rf, link, 3))?;
+    check(link.complete(pending.ticket(), Outcome::Applied))?;
+    assert_eq!(
+        check(reg.live_link(binding.inventory()))?.channel,
+        Some(wireless_cfg80211::runtime::station::channel_use(grant))
+    );
+    assert_eq!(
+        check(reg.live_link(binding.inventory()))?.beacon_interval,
+        Some(100)
+    );
     assert!(link.data_allowed());
     let control = check(wireless_cfg80211::runtime::control_port::ap::Binding::new(
         reg,
@@ -266,7 +282,7 @@ fn actual_dtim_group_owner_survives_rf_revoke_and_stop() -> Test {
     let mut inventory = inventory()?;
     let mut reg = inventory.registry();
     let (activation, id) = publish_role(&mut reg, &grant, Role::Ap)?;
-    let (mut ap, native, binding, _) = start(&reg, &mut rf, activation, &grant, false)?;
+    let (mut ap, native, binding, _) = start(&mut reg, &mut rf, activation, &grant, false)?;
     let mut pool = pool()?;
     let (mut group, ticket, packet, beacon) = group(&reg, &mut rf, &mut ap, binding, &mut pool)?;
     let receipt = publish_group(
@@ -420,7 +436,7 @@ fn csa_waits_for_real_beacons_and_physical_context_retirement() -> Test {
     let mut inventory = inventory()?;
     let mut reg = inventory.registry();
     let (activation, id) = publish_role(&mut reg, &old, Role::Ap)?;
-    let (mut ap, native, binding, _) = start(&reg, &mut rf, activation, &old, false)?;
+    let (mut ap, native, binding, _) = start(&mut reg, &mut rf, activation, &old, false)?;
     let link = check(ap.link_mut(native))?;
     let (switch, change, new) = announce(&mut reg, &mut rf, link, binding, activation, &old)?;
     assert!(!link.data_allowed());
@@ -462,7 +478,7 @@ fn csa_cancel_and_irreversible_failure_preserve_original_owners() -> Test {
     let mut inventory = inventory()?;
     let mut reg = inventory.registry();
     let (activation, _) = publish_role(&mut reg, &old, Role::Ap)?;
-    let (mut ap, native, binding, _) = start(&reg, &mut rf, activation, &old, false)?;
+    let (mut ap, native, binding, _) = start(&mut reg, &mut rf, activation, &old, false)?;
     let link = check(ap.link_mut(native))?;
     let (switch, change, _) = announce(&mut reg, &mut rf, link, binding, activation, &old)?;
     let retained = check(switch.cancel(&reg, &mut rf, link, 5))?;
@@ -496,7 +512,7 @@ fn ap_expiry_extension_reuses_exact_template_and_clock_without_stale_snapshot() 
     let mut inventory = inventory()?;
     let mut reg = inventory.registry();
     let (activation, _) = publish_role(&mut reg, &original, Role::Ap)?;
-    let (mut ap, native, binding, _) = start(&reg, &mut rf, activation, &original, false)?;
+    let (mut ap, native, binding, _) = start(&mut reg, &mut rf, activation, &original, false)?;
     let link = check(ap.link_mut(native))?;
     let pointer = link.active().ok_or("template")?.template.as_ptr();
     let beacon = check(link.clock_mut().ok_or("clock")?.reserve(false))?;
@@ -800,7 +816,7 @@ mod control_port_test {
         let mut rf = rf.owner();
         let grant = initiate(&mut rf)?;
         let (activation, _) = publish_role(&mut reg, &grant, Role::Ap)?;
-        let (mut ap, native, _, control) = start(&reg, &mut rf, activation, &grant, true)?;
+        let (mut ap, native, _, control) = start(&mut reg, &mut rf, activation, &grant, true)?;
 
         let (mut radio, peer, ps, _pool) = peer(&mut ap)?;
         let port = check(wireless_mac80211::ap::port::Port::new(
@@ -833,7 +849,7 @@ mod control_port_test {
         let mut rf = rf.owner();
         let grant = initiate(&mut rf)?;
         let (activation, _) = publish_role(&mut reg, &grant, Role::Ap)?;
-        let (mut ap, native, _, control) = start(&reg, &mut rf, activation, &grant, true)?;
+        let (mut ap, native, _, control) = start(&mut reg, &mut rf, activation, &grant, true)?;
         let (mut radio, mut old, ps, mut pool) = peer(&mut ap)?;
         let association = old.association();
         let old_port = check(wireless_mac80211::ap::port::Port::new(
@@ -885,4 +901,63 @@ mod control_port_test {
         assert_ne!(captured, live);
         Ok(())
     }
+}
+
+#[test]
+fn prepared_ap_channel_survives_revocation_without_early_discovery_or_reuse() -> Test {
+    let mut authority = rf_authority()?;
+    let mut rf = authority.owner();
+    let grant = initiate(&mut rf)?;
+    let mut inventory = inventory()?;
+    let mut reg = inventory.registry();
+    let (active, id) = publish_role(&mut reg, &grant, Role::Ap)?;
+    let target = Target {
+        interface: check(reg.resolve(
+            NS,
+            inv::Selector {
+                wdev: Some(active.interface().wire().get()),
+                ..inv::Selector::default()
+            },
+        ))?,
+        activation: Some(active),
+    };
+    let mut ap = check(AccessPoint::new(
+        active.interface().wire(),
+        mac::lifecycle::Role::Ap,
+        [None; 1],
+        vec![None],
+    ))?;
+    let native = check(ap.add_link(LinkId::LEGACY))?;
+    let link = check(ap.link_mut(native))?;
+    let binding = check(Binding::new(&reg, SOCKET, target, LinkTarget::Legacy, link))?;
+    let mut head = [0; 38];
+    head[0] = 0x80;
+    head[32] = 100;
+    let request = start_request(target, &head, grant.request.channel);
+    let config = Configuration {
+        channel: Box::new(grant),
+        template: Box::new(head),
+        dtim_period: NonZeroU8::MIN,
+        beacon_owner: BeaconOwner::Host,
+        group_owner: GroupOwner::Host,
+    };
+    let pending = check(binding.start(&mut reg, &mut rf, link, &request, config, 2))?;
+    assert_eq!(check(reg.live_link(id))?.channel, None);
+    assert_eq!(
+        reg.begin_change(id.interface().wiphy()),
+        Err(inv::Error::Busy)
+    );
+    check(rf.revoke(grant.ticket, 3))?;
+    assert_eq!(pending.publish(&reg, &mut rf, link, 4), Err(Error::STALE));
+    assert!(!link.data_allowed());
+    check(pending.rollback(&mut reg, link))?;
+    let retired = check(link.cancel(pending.ticket()))?;
+    let retired = retired.active.ok_or("original config")?;
+    assert_eq!(*retired.channel, grant);
+    assert_eq!(*retired.template, head);
+    assert_eq!(check(reg.live_link(id))?.channel, None);
+    check(rf.release_after_drain(grant.ticket, None, 5))?;
+    let next = check(reg.begin_change(id.interface().wiphy()))?;
+    check(reg.rollback_change_restored(next))?;
+    Ok(())
 }

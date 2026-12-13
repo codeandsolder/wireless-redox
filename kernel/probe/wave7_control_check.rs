@@ -274,8 +274,11 @@ static WAVE_AP_STOP: fn(&mut WaveAp) -> WaveResult<()> = WaveAp::stop;
 static WAVE_AP_RECEIVE: fn(&mut WaveAp, wireless_ath12k::vdev::Receipt) -> WaveResult<bool> =
     WaveAp::receive;
 #[used]
-static WAVE_AP_ABORT: fn(&mut WaveAp, &Live<'_>) -> WaveResult<super::wave7_control::Retired> =
-    WaveAp::abort;
+static WAVE_AP_ABORT: fn(
+    &mut WaveAp,
+    &Live<'_>,
+    &mut wireless_cfg80211::inventory::Registry<'_, wireless_cfg80211::inventory::Profile<'static>>,
+) -> WaveResult<super::wave7_control::Retired> = WaveAp::abort;
 #[used]
 static WAVE_AP_DATA: for<'a> fn(&'a WaveAp) -> WaveResult<super::wave7_control::ApData<'a>> =
     WaveAp::data;

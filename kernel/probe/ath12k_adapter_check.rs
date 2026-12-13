@@ -991,6 +991,7 @@ mod startup_codegen {
         super::data_peer::ApSelf,
         &ApLink,
         wireless_mac80211::ap::lifecycle::Ticket,
+        Option<wireless_cfg80211::runtime::ap::StartBinding>,
     ) -> core::result::Result<KBox<Ap>, ApFailure> = Ap::new;
     #[used]
     static AP_ADVANCE: fn(
@@ -1020,6 +1021,10 @@ mod startup_codegen {
     static AP_ABORT: fn(
         &mut Ap,
         &Live<'_>,
+        &mut wireless_cfg80211::inventory::Registry<
+            '_,
+            wireless_cfg80211::inventory::Profile<'static>,
+        >,
         &mut ApLink,
     ) -> core::result::Result<ApRetained, ApFailure> = Ap::abort;
 

@@ -257,7 +257,7 @@ impl Ap {
         &mut self,
         ticket: Ticket,
         scratch: KVVec<u8>,
-        start: Option<StartProfile>,
+        start: Option<(StartProfile, wireless_cfg80211::runtime::ap::StartBinding)>,
     ) -> Outcome<()> {
         let owner = Owner::new(
             self.binding,
@@ -265,12 +265,13 @@ impl Ap {
             self.self_peer,
             self.shared.link(self.identity).map_err(invalid)?,
             ticket,
+            start.map(|(_, binding)| binding),
         )?;
         self.pending = Some(Pending {
             owner,
             operation: ticket.operation(),
             scratch,
-            start,
+            start: start.map(|(profile, _)| profile),
         });
         Ok(())
     }
@@ -381,7 +382,7 @@ impl Ap {
             beacon_owner: BeaconOwner::Firmware,
             group_owner: GroupOwner::Firmware,
         };
-        let ticket = match self.binding.start(
+        let start = match self.binding.start(
             authority.registry,
             authority.rf,
             link,
@@ -395,7 +396,14 @@ impl Ap {
                 return Err(Failure::Dispatch(error));
             }
         };
-        if let Err(error) = self.reserve(ticket, scratch, Some(profile)) {
+        let ticket = start.ticket();
+        if let Err(error) = self.reserve(ticket, scratch, Some((profile, start))) {
+            start
+                .rollback(
+                    authority.registry,
+                    self.shared.link(self.identity).map_err(invalid)?,
+                )
+                .map_err(Failure::Dispatch)?;
             *grant = self
                 .cancel_reserved(ticket)?
                 .active
@@ -590,13 +598,18 @@ impl Ap {
 
     /// Abort unpublished operations or fault published ones. Faulted owners
     /// remain resident and require recovery; do not retry an uncertain start.
-    pub(crate) fn abort<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Outcome<Retired> {
+    pub(crate) fn abort<P: htc::Protocol, I: ProfileSource>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        registry: &mut Registry<'_, I>,
+    ) -> Outcome<Retired> {
         let pending = self
             .pending
             .as_mut()
             .ok_or(Failure::State(ApError::Stale))?;
         let retired = pending.owner.abort(
             runtime,
+            registry,
             self.shared.link_mut(self.identity).map_err(invalid)?,
         )?;
         if self.phase()? == Phase::Stopped {

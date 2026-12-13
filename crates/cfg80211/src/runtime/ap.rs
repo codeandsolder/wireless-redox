@@ -5,7 +5,10 @@
 //! A copied grant never authorizes TX. Stop/retirement must remain possible
 //! after permission revocation; those paths do not authorize any emission.
 
+mod start;
 mod switch;
+
+pub use start::StartBinding;
 
 pub use switch::{Change, ProposedSwitch, SwitchBinding};
 
@@ -19,7 +22,10 @@ use wireless_mac80211::ap::{
 
 use crate::{
     dispatch::{self, Error, LinkTarget, Result, Socket, Target, owners},
-    inventory::{Activation, LinkId, LinkNumber, ProfileSource, Registry, capability},
+    inventory::{
+        Activation, ChangeTicket, ChannelConfig, LinkId, LinkNumber, ProfileSource, Registry,
+        capability,
+    },
     regulatory::{self as rf, Grant, PolicyProvider},
     runtime::station::channel_use,
 };
@@ -93,20 +99,24 @@ impl Binding {
         Ok(())
     }
 
-    fn check_grant<'a, P: ProfileSource, R: PolicyProvider>(
+    fn check_radio<P: ProfileSource>(
         self,
         registry: &Registry<'_, P>,
+        grant: &Grant,
+    ) -> Result<()> {
+        if registry.running(self.activation.interface())? != self.activation
+            || registry.live_link(self.inventory)?.radio != grant.context.id.radio()
+        {
+            return Err(Error::STALE);
+        }
+        Ok(())
+    }
+
+    fn check_rf<'a, R: PolicyProvider>(
         rf: &'a mut rf::Owner<'_, R>,
         grant: &Grant,
         now_ms: u64,
     ) -> Result<&'a Grant> {
-        if registry.running(self.activation.interface())? != self.activation {
-            return Err(Error::STALE);
-        }
-        let spec = registry.live_link(self.inventory)?;
-        if spec.radio != grant.context.id.radio() || spec.channel != Some(channel_use(grant)) {
-            return Err(Error::STALE);
-        }
         if !matches!(grant.request.operation, rf::Operation::Initiate(_)) {
             return Err(Error::PERMISSION);
         }
@@ -119,40 +129,87 @@ impl Binding {
         Ok(live)
     }
 
-    /// Reserve start only against a live initiating RF grant.
-    ///
-    /// The caller prepares the inventory channel configuration and original
-    /// immutable template owner first. No hardware state changes here.
+    fn check_grant<'a, P: ProfileSource, R: PolicyProvider>(
+        self,
+        registry: &Registry<'_, P>,
+        rf: &'a mut rf::Owner<'_, R>,
+        grant: &Grant,
+        now_ms: u64,
+    ) -> Result<&'a Grant> {
+        self.check_radio(registry, grant)?;
+        if registry.live_link(self.inventory)?.channel != Some(channel_use(grant)) {
+            return Err(Error::STALE);
+        }
+        Self::check_rf(rf, grant, now_ms)
+    }
+
+    /// Reserve start against a live initiating RF grant and prepare the
+    /// original inventory channel change. No new channel is visible yet.
     ///
     /// # Errors
     /// Wrong activation, link, channel, interval, DTIM or regulatory grant.
     /// Returns the original configuration intact on failure.
     pub fn start<P: ProfileSource, R: PolicyProvider, C: Borrow<Grant>, T>(
         self,
-        registry: &Registry<'_, P>,
+        registry: &mut Registry<'_, P>,
         rf: &mut rf::Owner<'_, R>,
         link: &mut ApLink<C, T>,
         request: &dispatch::ap::Start<'_>,
         config: Configuration<C, T>,
         now_ms: u64,
-    ) -> core::result::Result<Ticket, (Error, Configuration<C, T>)> {
+    ) -> core::result::Result<StartBinding, (Error, Configuration<C, T>)> {
         let checked = (|| {
             self.check_native(link)?;
             if request.target.activation != Some(self.activation)
                 || request.target.id() != self.activation.interface()
                 || request.link.number() != self.native.link().get()
                 || matches!(request.link, LinkTarget::Mld(id) if id != self.inventory)
-                || registry.live_link(self.inventory)?.beacon_interval != Some(request.interval)
             {
                 return Err(Error::STALE);
             }
-            self.check_grant(registry, rf, config.channel.borrow(), now_ms)
-                .map(|_| ())
+            self.check_radio(registry, config.channel.borrow())?;
+            Self::check_rf(rf, config.channel.borrow(), now_ms)?;
+            Ok(())
         })();
         if let Err(error) = checked {
             return Err((error, config));
         }
-        owners::start_ap(link, request, config)
+
+        let change = match registry.begin_change(self.activation.interface().wiphy()) {
+            Ok(change) => change,
+            Err(error) => return Err((error.into(), config)),
+        };
+        let staged = registry
+            .stage_change(
+                change,
+                self.inventory,
+                ChannelConfig {
+                    channel: Some(channel_use(config.channel.borrow())),
+                    beacon_interval: Some(request.interval),
+                },
+            )
+            .and_then(|()| registry.prepare_change(change));
+        if let Err(error) = staged {
+            let error = registry
+                .rollback_change_restored(change)
+                .err()
+                .unwrap_or(error);
+            return Err((error.into(), config));
+        }
+        match owners::start_ap(link, request, config) {
+            Ok(ticket) => Ok(StartBinding {
+                binding: self,
+                change,
+                ticket,
+            }),
+            Err((error, config)) => {
+                let error = registry
+                    .rollback_change_restored(change)
+                    .err()
+                    .map_or(error, Error::from);
+                Err((error, config))
+            }
+        }
     }
 
     /// Current qualified active RF grant, including DFS monitoring.
@@ -168,6 +225,9 @@ impl Binding {
         now_ms: u64,
     ) -> Result<&'a Grant> {
         self.check_native(link)?;
+        if link.phase() == wireless_mac80211::ap::lifecycle::Phase::Starting {
+            return Err(Error::BUSY);
+        }
         let grant = link.active().ok_or(Error::NO_LINK)?.channel.borrow();
         self.check_grant(registry, rf, grant, now_ms)
     }
@@ -194,10 +254,10 @@ impl Binding {
             .map_err(owners::regulatory_error)
     }
 
-    /// Arm start/update/stop immediately before physical producer visibility.
+    /// Arm update/stop immediately before physical producer visibility.
     ///
     /// A stop only closes or fences producers; it cannot emit any frame.
-    /// CSA requires the separate prepared inventory/target RF transaction.
+    /// Start and CSA require their respective prepared inventory transactions.
     ///
     /// # Errors
     /// Stale ticket, invalid lifecycle state, unqualified active grant or
@@ -215,11 +275,11 @@ impl Binding {
             return Err(Error::STALE);
         }
         match ticket.operation() {
-            Operation::Start | Operation::Update => {
+            Operation::Update => {
                 self.validate(registry, rf, link, now_ms)?;
             }
             Operation::Stop => {}
-            Operation::Switch => return Err(Error::UNSUPPORTED),
+            Operation::Start | Operation::Switch => return Err(Error::UNSUPPORTED),
         }
         link.publish(ticket).map_err(owners::ap_error)
     }
