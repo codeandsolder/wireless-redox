@@ -886,3 +886,142 @@ fn throughput_probe_checks_the_original_formatter_calculation() -> Result<(), Er
     }
     Ok(())
 }
+
+#[test]
+fn original_reassociation_label_and_retained_estimates_are_independent() -> Result<(), Error> {
+    use hminfo::{Probe, ProbeBand, Snapshot};
+
+    // Exact independent expected sequences recorded by the original stock
+    // response parser. A new matching station label does not prove that the
+    // shared band estimate belongs to this association.
+    macro_rules! phase {
+        ($name:literal, $global:literal, $station0:literal, $station2:literal, $airtime:literal, $throughput:literal, $present:literal, $pending:literal) => {{
+            (
+                include_bytes!(concat!(
+                    "fixtures/hminfo-stock-reassociated-20261213/",
+                    $name,
+                    "/global.bin"
+                )),
+                $global,
+                include_bytes!(concat!(
+                    "fixtures/hminfo-stock-reassociated-20261213/",
+                    $name,
+                    "/station-0.bin"
+                )),
+                $station0,
+                include_bytes!(concat!(
+                    "fixtures/hminfo-stock-reassociated-20261213/",
+                    $name,
+                    "/station-2.bin"
+                )),
+                $station2,
+                include_bytes!(concat!(
+                    "fixtures/hminfo-stock-reassociated-20261213/",
+                    $name,
+                    "/airtime.bin"
+                )),
+                $airtime,
+                include_bytes!(concat!(
+                    "fixtures/hminfo-stock-reassociated-20261213/",
+                    $name,
+                    "/throughput.bin"
+                )),
+                $throughput,
+                $present,
+                $pending,
+            )
+        }};
+    }
+    for (
+        global,
+        global_seq,
+        sta0,
+        seq0,
+        sta2,
+        seq2,
+        air,
+        air_seq,
+        rate,
+        rate_seq,
+        present,
+        pending,
+    ) in [
+        phase!("idle", 6, 7, 8, 9, 10, false, 1),
+        phase!("associated", 5, 6, 7, 8, 9, true, 0),
+        phase!("settled", 11, 12, 13, 14, 15, true, 0),
+        phase!("disconnected", 14, 15, 1, 2, 3, false, 1),
+    ] {
+        assert_eq!(
+            physical_lines(global, global_seq, Probe::Global)?,
+            [
+                Line::Global {
+                    timer: 0,
+                    algorithm: 2,
+                    supported: 5,
+                    state: 0
+                },
+                Line::Forced([0, 0, 0]),
+                Line::Plan([0, 0, 0, 0]),
+                Line::Current([2, 0, 0]),
+                Line::BeaconOffsets([7, 10, 3]),
+                Line::Timer(pending),
+            ]
+        );
+        let station = decode_physical(sta0, seq0, Probe::Station(ProbeBand::Zero))?;
+        if present {
+            assert_eq!(
+                station.station_label()?,
+                Some(hminfo::StationLabel {
+                    wlan: 1,
+                    rf_band: 2_407_000,
+                    long_range: 1
+                })
+            );
+            assert_eq!(
+                physical_lines(sta0, seq0, Probe::Station(ProbeBand::Zero))?,
+                [
+                    Line::Station([1, 2_407_000, 1]),
+                    Line::StationMetrics([-38, -127, 2868, 2868, 344, -38, -127, -127])
+                ]
+            );
+        } else {
+            assert!(matches!(
+                station.snapshot(Selector::Station)?,
+                Snapshot::EmptyStation
+            ));
+        }
+        let absent = decode_physical(sta2, seq2, Probe::Station(ProbeBand::Two))?;
+        assert_eq!(absent.station_label()?, None);
+        assert!(matches!(
+            absent.snapshot(Selector::Station)?,
+            Snapshot::EmptyStation
+        ));
+        assert_eq!(
+            physical_lines(air, air_seq, Probe::Airtime)?,
+            [
+                Line::AirtimeMode([0, 0, 250, 500]),
+                Line::Airtime([0, 9, 16]),
+                Line::Airtime([1, 0, 0]),
+                Line::Airtime([2, 0, 0])
+            ]
+        );
+        assert_eq!(
+            physical_lines(rate, rate_seq, Probe::Throughput)?,
+            [
+                Line::Throughput {
+                    band: 2,
+                    values: [100, 2868, 2868]
+                },
+                Line::Throughput {
+                    band: 5,
+                    values: [100, 0, 0]
+                },
+                Line::Throughput {
+                    band: 6,
+                    values: [100, 28824, 28824]
+                }
+            ]
+        );
+    }
+    Ok(())
+}
