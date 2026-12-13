@@ -2981,3 +2981,26 @@ Evidence: `/home/jan/analysis/mt7925-station-fence-20261210/`
 The stock firmware dispatch clears PSE interrupt bits before calling command/status pumps, and drains shared CNM work after command handling. Neither an empty queue nor successive ACKs proves the enclosing dispatcher returned. The original WM trace ring has 64 20-byte records: event 0xe02 precedes dispatch and 0xe03 follows a normal return, with matching message ID, argument and original enqueue tick. Its cursor advances before record stores. A separate 200-entry command trace logs event 0x5002 (CID/sequence) and 0x5003 (CID/length, not sequence), with a different tick clock and cursor publication order. Command-handler return precedes shared queue drain. Archival SRAM contains five matched outer pairs and an unmatched 0x64 entry, but no command entry/return pair in the retained command window. Live correlation, coherent record reads, bounded wrap, and recovery epoch validation are required before using this as an execution witness. Even a qualified return is not downstream DMA retirement or future producer exclusion.
 
 Evidence: `/home/jan/analysis/mt7925-station-fence-20261210/wm-execution-boundary-20261213-80d5548b` (manifest SHA256 `f563383528215330905d36a7884a7733bb719363d34088a17fa22a91cfa4dbcd`).
+
+#### Stock execution-trace capture
+
+Four complete stock HIF suspend/resume cycles succeeded, wire sequences
+5 through 12, 76 snapshots (49 stable, 27 moving cursor), maximum
+2.125 ms per sample. Actual command trace shows CID7/sequence entry
+and CID7/length 0x20 return. Overlapping stable outer windows contain
+matching 0xe02/0xe03 tuples for message 0x64. The empirical clocks
+advance at approximately 32.258 kHz and 1 MHz; ratio 31:1 is consistent
+with fourteen fresh type-2 command trace records that contain both
+clock readings. Within this capture, seven unique candidate correlations
+(four suspend, three resume) place enclosing return 3060–3412 us after
+handler return. The last resume's outer return remains the newest
+reserved slot; it lacks a subsequent publication witness. This is not
+evidence that suspension prevents dispatcher return. Stable cursors
+alone do not establish atomicity or exclude a complete wrap. The clock
+model is empirical and not yet a native invariant. No producer-exclusion
+or WCID reuse authority is derived from these observations.
+
+Raw run SHA256 b842cf21a0fb870afcc4cc1c1a2c741978219739819fac5d42d958acabec9b75.
+Evidence: `/home/jan/analysis/mt7925-station-fence-20261210/wm-trace-stock-20261213-80d5548b/`,
+manifest a75fc0965ccf1dc4b2104a42202d5832208d89ffea1942b34f5913b4009811f5.
+Stock radio and wired management restoration independently verified.
