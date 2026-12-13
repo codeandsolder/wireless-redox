@@ -194,6 +194,120 @@ check_kernel_payload_receipt() (
     printf 'All %s kernel module payload files match signed APKs\n' "$(wc -l < "$expected")"
 )
 
+# The kernel's complete linked module closure is necessary, but it can
+# accidentally succeed because an unrelated image package supplies an
+# undeclared modular dependency. Bind every actual module to its signed
+# APK owner and ask the original apk solver about each consumer alone.
+module_package_graph() (
+    local closure=$1 payload=$2
+    jq -e --rawfile payload "$payload" '
+        ($payload | split("\n") | map(select(length>0) | split("\t") |
+            select(.[0] | endswith(".ko")) |
+            {filename:(.[0]|split("/")|last), sha256:.[1], package:.[3]})) as $rows |
+        .modules as $modules |
+        if ($rows|length)!=($rows|map(.filename)|unique|length) or
+           ($rows|length)!=($modules|length) or
+           .module_count!=($modules|length)
+        then error("signed module inventory and linked closure differ")
+        else . end |
+        INDEX($rows[]; .filename) as $files |
+        if any($modules[]; $files[.filename].sha256!=.sha256 or
+            ($files[.filename].package|type)!="string") or
+           ($modules|map(.filename)|unique|length)!=($rows|length)
+        then error("linked module lacks exact signed package owner")
+        else . end |
+        {
+            modules: [$modules | to_entries[] | .key as $name |
+                $files[.value.filename] + {module:$name}] | sort_by(.package,.module),
+            edges: ([$modules | to_entries[] | .key as $name | .value as $module |
+                $module.depends[] as $dependency |
+                if ($modules|has($dependency)|not) then
+                    error("unresolved linked module dependency: "+$dependency)
+                else
+                    {module:$name, dependency:$dependency,
+                     consumer:$files[$module.filename].package,
+                     provider:$files[$modules[$dependency].filename].package}
+                end] | sort_by(.consumer,.provider,.module,.dependency))
+        }
+    ' "$closure" || fail 'cannot bind linked modules to signed APK owners'
+)
+
+# Use the actual apk dependency solver (including version constraints,
+# alternatives and virtual provides), not a parallel package grammar.
+# The index must contain exactly the authenticated installed archives,
+# not a second version or unrelated available provider.
+solve_module_package_dependencies() (
+    local apk=$1 index=$2 keys=$3 identities=$4 arch=$5 work=$6 graph=$7 report=$8
+    local owner version
+    mkdir "$work/empty-root" || return 1
+    local -a solver=("$apk" --allow-untrusted --network=no --logfile=no
+        --keys-dir "$keys" --root "$work/empty-root" --arch "$arch"
+        --repositories-file /dev/null --repository "file://$index")
+    # Initialize an empty database. Never install or execute any provider
+    # package; query --recursive solves a fresh world constraint in memory.
+    "${solver[@]}" add --initdb --usermode --no-scripts > "$work/empty-root.log" || return 1
+    jq -e --rawfile identities "$identities" '
+        ($identities | split("\n") | map(select(length>0)|split("\t")) |
+            map({key:.[0],value:.[1]}) | from_entries) as $versions |
+        all(.modules[]; $versions[.package]!=null)
+    ' "$graph" >/dev/null || fail 'module package owner absent from authenticated inventory'
+    jq -r '[.modules[].package] | unique[]' "$graph" > "$work/consumers" || return 1
+    : > "$work/solutions.jsonl"
+    while IFS= read -r owner; do
+        version=$(awk -F '\t' -v owner="$owner" '$1==owner {print $2; n++} END {exit n!=1}' "$identities") ||
+            fail "ambiguous installed consumer $owner"
+        "${solver[@]}" query --recursive --fields name,version --format json "$owner=$version" \
+            > "$work/solution.json" || fail "cannot solve module owner $owner"
+        jq -e --arg owner "$owner" --arg version "$version" --slurpfile graph "$graph" \
+            --rawfile identities "$identities" '
+            ($identities | split("\n") | map(select(length>0)|split("\t")) |
+                map({key:.[0],value:.[1]}) | from_entries) as $versions |
+            if type!="array" or any(.[]; $versions[.name]!=.version) or
+               (map(.name)|unique|length)!=length or
+               (any(.[]; .name==$owner and .version==$version)|not)
+            then error("unexpected package selected by solver for "+$owner)
+            else . end |
+            (map(.name)) as $solved |
+            ([$graph[0].edges[] | .consumer as $consumer |
+                select($solved|index($consumer)!=null)]) as $active |
+            ([$active[].provider] | unique) as $required |
+            ([$active[] | .provider as $provider |
+                select($solved|index($provider)==null) |
+                .consumer+" -> "+.provider] | unique) as $missing |
+            if ($missing|length)>0 then
+                error("module package dependency missing: "+($missing|join(", "))+
+                    " (standalone solve of "+$owner+")")
+            else {consumer:$owner, required_providers:$required, selected:(sort_by(.name))}
+            end
+        ' "$work/solution.json" >> "$work/solutions.jsonl" ||
+            fail "module owner dependency closure rejected: $owner"
+    done < "$work/consumers"
+    jq --slurpfile solutions "$work/solutions.jsonl" \
+        '. + {solutions:$solutions}' "$graph" > "$report" || return 1
+)
+
+check_module_package_dependencies() (
+    local apk=$1 repo=$2 keys=$3 scratch=$4 arch=$5 closure=$6 report=$7
+    local work="$scratch/module-package-solve" name version
+    local -a archives=()
+    mkdir "$work" || return 1
+    module_package_graph "$closure" "$scratch/kernel-payload.expected" > "$work/graph.json" || return 1
+    while IFS=$'\t' read -r name version _; do
+        archives+=("$repo/$name-$version.apk")
+    done < "$scratch/installed-identities"
+    (( ${#archives[@]} > 0 )) || fail 'no authenticated APKs for module solver'
+    sha256sum -c --quiet "$scratch/installed-archives.sha256" ||
+        fail 'authenticated APK inputs changed before module dependency solve'
+    "$apk" --keys-dir "$keys" --network=no --logfile=no mkndx \
+        --output "$work/packages.adb" "${archives[@]}" > "$work/index.log" || return 1
+    solve_module_package_dependencies "$apk" "$work/packages.adb" "$keys" \
+        "$scratch/installed-identities" "$arch" "$work" "$work/graph.json" "$report" || return 1
+    sha256sum -c --quiet "$scratch/installed-archives.sha256" ||
+        fail 'authenticated APK inputs changed during module dependency solve'
+    jq -r '"All "+(.edges|length|tostring)+" linked module dependencies covered; "+
+        (.solutions|length|tostring)+" independent APK owner solves"' "$report"
+)
+
 # OpenWrt installs from an APK index. apk-tools 3.0.5 stores the first
 # 20 bytes of the index's 32-byte package identity as C:Q1 (base64).
 # Direct APK installs use a different digest; they are not the image
@@ -938,6 +1052,8 @@ main() (
         --linked-image "$ram_debug" "$ram_kernel" \
         --nm llvm-nm --kernel "$release" --vermagic "$vermagic" \
         --require-module "$module.ko" > "$work/closure.json"
+    check_module_package_dependencies "$apk" "$tree/staging_dir/packages/qualcommbe" \
+        "$work/image-keys" "$work" "$arch" "$work/closure.json" "$evidence/module-package-dependencies.json"
     band=$("$tree/scripts/wave7/stage-firmware.sh" selected-band "$config")
     "$tree/scripts/wave7/stage-firmware.sh" verify-root "$root" "$band"
 

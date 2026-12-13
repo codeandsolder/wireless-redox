@@ -112,6 +112,34 @@ may lack selected userspace APKs; no substitute artifacts or mixed keys
 are admitted.
 No hardware activity is needed for these checks.
 
+## Linked module and APK dependency closure
+
+An image-wide ELF closure can hide undeclared package dependencies: a
+separately selected board package may happen to supply an imported module.
+After verifying signed installed APK identities, every `.ko` in the
+actual linked closure must have the exact signed payload digest and unique
+package owner. For each distinct owning package, the verifier uses the
+original apk-tools solver with an empty database, exact installed version
+and an index containing only the authenticated image APKs. Check every
+linked provider edge for every package selected by that standalone solve,
+including transitive package dependencies and versioned virtual providers.
+The resulting `module-package-dependencies.json` records actual module
+owners, every linked edge and complete concrete versioned solutions.
+Both retained diagnostic and production image admission run this gate.
+It complements, rather than replaces, explicit dynamic provider
+requirements (e.g. QRTR, PPE and the CMAC crypto alias).
+
+The retained fourth image has 61 linked modules in 36 owning APKs and
+65 module dependency edges. All independent solves pass. The real
+metadata regression `scripts/tests/wave7-production-package.sh
+--module-package-dependencies OPENWRT VERIFIED_COLD_BOOT_ADMISSION SCRATCH`
+uses an exact previously admitted image; removing the MHI dependency
+from a disposable index while leaving the MHI package available fails
+the standalone solve check. A valid versioned virtual dependency and
+actual transitive nftables dependencies pass. A wrong signed payload
+digest fails before solving. No original APK or ELF is modified and no
+package is installed into the target image.
+
 ## Retained kernel module development
 
 The development build consumes the complete `kernel-payload.expected`

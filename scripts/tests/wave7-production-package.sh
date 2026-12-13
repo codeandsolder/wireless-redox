@@ -4,6 +4,86 @@
 # the actual Wave7 boot parser. These are negative/contract tests, never a
 # substitute for a concrete built production APK or physical acceptance.
 set -euo pipefail
+if [[ ${1:-} == --module-package-dependencies && $# == 4 ]]; then
+    # Use a completed real image admission and its real signed APK set.
+    # Only the disposable index is changed for metadata fault injection;
+    # neither the original signed archives nor linked ELF are modified.
+    dep_tree=$(realpath -e "$2")
+    dep_admission=$(realpath -e "$3")
+    dep_scratch=$(realpath -e "$4")
+    test "$(cat "$dep_admission/status")" = verified-diagnostic-ram
+    # shellcheck source=scripts/wave7-production-package.sh
+    source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
+    work=$(mktemp -d "$dep_scratch/module-package-contract.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    apk="$dep_tree/staging_dir/host/bin/apk"
+    repo="$dep_tree/staging_dir/packages/qualcommbe"
+    arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$dep_tree/.config")
+    mkdir "$work/keys"
+    cp "$dep_tree/public-key.pem" "$work/keys/"
+    cp "$dep_admission/"{installed-identities,installed-archives.sha256,kernel-payload.expected} "$work/"
+    check_module_package_dependencies "$apk" "$repo" "$work/keys" "$work" "$arch" \
+        "$dep_admission/module-closure.json" "$work/report.json"
+    # The linked nf_flow_table_inet module requires nft_core through
+    # kmod-nf-flow; a direct-dependency-only implementation rejects it.
+    jq -e 'any(.solutions[]; .consumer=="kmod-nft-offload" and
+        (.required_providers|index("kmod-nft-core")!=null) and
+        any(.selected[]; .name=="kmod-nft-core"))' "$work/report.json" >/dev/null
+    index="$work/module-package-solve/packages.adb"
+    graph="$work/module-package-solve/graph.json"
+    "$apk" adbdump "$index" > "$work/index.txt"
+    # A complete image still has MHI, and the original linked closure is
+    # unchanged. Remove the genuine package dependency, leaving the
+    # provider available in the private index. The individual solve must
+    # now reject the otherwise perfectly loadable image module.
+    awk '
+        /^  - name:/ { selected=($3=="kmod-qrtr-mhi") }
+        selected && /^      - kmod-mhi-bus$/ { removed++; next }
+        { print }
+        END { exit removed!=1 }
+    ' "$work/index.txt" > "$work/missing.txt"
+    "$apk" adbgen "$work/missing.txt" > "$work/missing.adb"
+    mkdir "$work/missing"
+    if solve_module_package_dependencies "$apk" "$work/missing.adb" "$work/keys" \
+        "$work/installed-identities" "$arch" "$work/missing" "$graph" "$work/rejected.json" \
+        > "$work/rejected.log" 2>&1; then
+        echo 'A missing cross-package module dependency was accepted' >&2
+        exit 1
+    fi
+    rg -Fq 'module package dependency missing: kmod-qrtr-mhi -> kmod-mhi-bus' "$work/rejected.log"
+    # Exercise the original solver's versioned virtual provider selection;
+    # do not require a literal dependency on the concrete package name.
+    mhi_version=$(awk -F '\t' '$1=="kmod-mhi-bus" {print $2}' "$work/installed-identities")
+    awk -v version="$mhi_version" '
+        /^  - name:/ { owner=$3 }
+        owner=="kmod-mhi-bus" && /^      - kmod-mhi-bus-any$/ {
+            print "      - wave7-mhi-virtual=" version; changed++; next
+        }
+        owner=="kmod-qrtr-mhi" && /^      - kmod-mhi-bus$/ {
+            print "      - wave7-mhi-virtual=" version; changed++; next
+        }
+        { print }
+        END { exit changed!=2 }
+    ' "$work/index.txt" > "$work/virtual.txt"
+    "$apk" adbgen "$work/virtual.txt" > "$work/virtual.adb"
+    mkdir "$work/virtual"
+    solve_module_package_dependencies "$apk" "$work/virtual.adb" "$work/keys" \
+        "$work/installed-identities" "$arch" "$work/virtual" "$graph" "$work/virtual.json"
+    cmp "$work/report.json" "$work/virtual.json"
+    # The linked digest must be the exact payload digest, not only the
+    # name of an installed module. Alter the receipt, never the ELF.
+    sed -E '/qrtr-mhi\.ko/s/\t[0-9a-f]{64}\t/\t0000000000000000000000000000000000000000000000000000000000000000\t/' \
+        "$work/kernel-payload.expected" > "$work/wrong-payload"
+    if module_package_graph "$dep_admission/module-closure.json" "$work/wrong-payload" > "$work/rejected.log" 2>&1; then
+        echo 'A different linked module digest was accepted' >&2
+        exit 1
+    fi
+    rg -Fq 'linked module lacks exact signed package owner' "$work/rejected.log"
+    # The index generation uses only the exact admitted installed
+    # archives. Reproduce the original complete package dependency graph.
+    echo WAVE7_REAL_MODULE_PACKAGE_DEPENDENCY_CLOSURE_PASS
+    exit 0
+fi
 providers_only=0
 if [[ ${1:-} == --providers-only && $# == 4 ]]; then
     providers_only=1
@@ -21,6 +101,7 @@ elif (( $# == 7 )); then
 else
     echo "usage: $0 RESOLVED_DIAGNOSTIC_CONFIG RESOLVED_NATIVE_CONFIG BOOT_SCRIPT REAL_DIAGNOSTIC_APK_ADBDUMP KERNEL_CONFIG REAL_PROVIDER_IMAGE_ROOT SCRATCH" >&2
     echo "       $0 --providers-only KERNEL_CONFIG REAL_PROVIDER_IMAGE_ROOT SCRATCH" >&2
+    echo "       $0 --module-package-dependencies OPENWRT VERIFIED_COLD_BOOT_ADMISSION SCRATCH" >&2
     exit 2
 fi
 # shellcheck source=scripts/wave7-production-package.sh

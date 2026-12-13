@@ -149,6 +149,10 @@ uv run --offline --no-project python -B "$tree/scripts/wave7/host/wmi-transport-
     --candidate "$root/lib/modules" --kernel-symvers "$kernel/Module.symvers" \
     --linked-image "$base/vmlinux-initramfs.debug" "$base/vmlinux-initramfs" \
     --nm llvm-nm --kernel "$release" --vermagic "$vermagic" --require-module "$module.ko" > "$evidence/module-closure.json"
+arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$config")
+test -n "$arch"
+check_module_package_dependencies "$apk" "$package_repo" "$work/image-keys" "$work" "$arch" \
+    "$evidence/module-closure.json" "$evidence/module-package-dependencies.json"
 uv run --offline --no-project python -B "$here/wave7-userspace-closure.py" "$root" "$work/selected-packages" "$evidence/userspace-closure.json"
 printf '%s\n' "$owrt_revision" > "$evidence/openwrt-revision"
 printf '%s\n' "$revision" > "$evidence/wireless-revision"
