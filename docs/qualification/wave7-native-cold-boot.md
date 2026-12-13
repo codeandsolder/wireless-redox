@@ -733,6 +733,23 @@ exercise the actual remote program, wrong raw environment, wrong staged
 image, ambiguous/early/duplicate mutation markers, and the original
 historical second-trial interrupted arm receipt offline.
 
+A new independently witnessed stock return need not erase and rewrite
+the unchanged FIT. Under the same hold, use the sealed restoration
+receipt and original stage to arm the exact retained payload again:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh nand-arm \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$OUT/stage" "$OUT/rearm" "$OUT/restored"
+```
+
+This selects the restored stock boot, not the historical staging boot,
+and binds the restoration seal into the new arm receipt. The unchanged
+remote guard verifies the original raw boot environment, geometry,
+health and full staged partition hash before writing only bootcmd.
+The interrupted-arm readback accepts the same final restoration
+argument; it never repeats the write. A subsequent diagnostic boot
+requires a new independent cold-power witness after the new arm.
+
 Use the stage's stock snapshot for the existing observation and
 one-shot start transaction. If a separate diagnostic SSH key is
 needed, retain the original stock trust file, pin the observed

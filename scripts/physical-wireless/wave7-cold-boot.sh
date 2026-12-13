@@ -12,8 +12,8 @@ usage() {
     cat >&2 <<'HELP'
 wave7-cold-boot.sh stock CAMPAIGN WORKER LEASE NEW_RECEIPT
 wave7-cold-boot.sh nand-stage CAMPAIGN WORKER LEASE PINS_RECEIPT FIT FLASH_ERASE NEW_RECEIPT
-wave7-cold-boot.sh nand-arm CAMPAIGN WORKER LEASE STAGE_RECEIPT NEW_RECEIPT
-wave7-cold-boot.sh nand-arm-verify CAMPAIGN WORKER LEASE STAGE_RECEIPT INTERRUPTED_ARM_RECEIPT NEW_RECEIPT
+wave7-cold-boot.sh nand-arm CAMPAIGN WORKER LEASE STAGE_RECEIPT NEW_RECEIPT [RESTORATION_RECEIPT]
+wave7-cold-boot.sh nand-arm-verify CAMPAIGN WORKER LEASE STAGE_RECEIPT INTERRUPTED_ARM_RECEIPT NEW_RECEIPT [RESTORATION_RECEIPT]
 wave7-cold-boot.sh nand-cleanup CAMPAIGN WORKER LEASE STAGE_RECEIPT RESTORATION_RECEIPT NEW_RECEIPT
 wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
 wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT START_OR_none NEW_RECEIPT
@@ -1129,19 +1129,44 @@ nand_stage() (
     printf 'nand-staged\n' >"$out/status"
     printf 'WAVE7 EXACT NAND STAGE: %s (not armed)\n' "$out"
 )
+# Rearming an already staged FIT after an independently witnessed stock
+# return reuses the original stage. The remote arm guard checks the entire
+# staged partition and original raw environment before writing bootcmd.
+nand_restored_boot() {
+    local stock=$1 restored=$2 hold=$3
+    archived_receipt restore_seal "$restored" restoration.sha256 diagnostic-restored ||
+        die 'exact cold stock restoration required'
+    [[ $(cat "$restored/hold.json") == "$hold" &&
+       $(cat "$restored/original-stock.sha256") == "$(digest "$stock/stock.txt")" ]] ||
+        die 'restoration is not from original stage'
+    restore_result "$stock" "$(cat "$restored/diagnostic-boot.txt")" "$restored"
+    field "$restored/stock/stock.txt" boot_id
+}
+nand_arm_boot() {
+    local stage=$1 hold=$2 restored=${3:-}
+    if [[ -z $restored ]]; then
+        field "$stage/stock/stock.txt" boot_id
+    else
+        nand_restored_boot "$stage/stock" "$restored" "$hold"
+    fi
+}
+nand_arm_binding() {
+    if [[ -n ${1:-} ]]; then digest "$1/restoration.sha256"; else printf 'none\n'; fi
+}
 nand_arm() (
-    [[ $# == 5 ]] || usage
-    local campaign=$1 worker=$2 lease=$3 stage=$4 out=$5 hold boot staged
+    [[ $# == 5 || $# == 6 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stage=$4 out=$5 restored=${6:-} hold boot staged
     lease_check "$worker" "$lease"
     hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
     [[ $(cat "$stage/status") == nand-staged ]] || die 'complete staged NAND receipt required'
     nand_stage_inputs "$stage" "$hold"
-    boot=$(field "$stage/stock/stock.txt" boot_id)
+    boot=$(nand_arm_boot "$stage" "$hold" "$restored") || die 'invalid arm boot'
     staged=$(field "$stage/nand-plan/stage.txt" staged_partition_sha256)
     mkdir -- "$out"
     printf 'incomplete\n' >"$out/status"
     digest "$stage/admission.sha256" >"$out/admission.sha256"
     digest "$stage/operation.sha256" >"$out/stage-operation.sha256"
+    nand_arm_binding "$restored" >"$out/restoration.sha256"
     cp "$lease" "$out/lease.txt"
     printf '%s\n' "$hold" >"$out/hold.json"
     git -C "$here" rev-parse HEAD >"$out/harness-revision"
@@ -1153,7 +1178,7 @@ nand_arm() (
     "$here/wave7-bootenv.sh" verify trial "$out/armed-env/appsblenv.bin" "$out/armed-env/fw_printenv.txt" "$stage/nand-plan"
     [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
     date -u -Is >"$out/armed-at"
-    (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 lease.txt hold.json harness-revision operation.sha256 armed-env/capture.sha256 armed-at) >"$out/arm.sha256"
+    (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 restoration.sha256 lease.txt hold.json harness-revision operation.sha256 armed-env/capture.sha256 armed-at) >"$out/arm.sha256"
     printf 'nand-armed\n' >"$out/status"
     printf 'WAVE7 EXACT NAND ARM: %s (operator cold cycle required)\n' "$out"
 )
@@ -1162,15 +1187,16 @@ nand_arm() (
 # evidence. An arm that never reached its mutation marker cannot claim
 # a successful trial merely because an unrelated environment is present.
 nand_arm_interrupted_inputs() {
-    local stage=$1 arm=$2 hold=$3 boot staged
+    local stage=$1 arm=$2 hold=$3 restored=${4:-} boot staged
     [[ $(cat "$stage/status") == nand-staged &&
        $(cat "$arm/status") == incomplete ]] || die 'interrupted arm required'
     nand_stage_inputs "$stage" "$hold"
-    boot=$(field "$stage/stock/stock.txt" boot_id)
+    boot=$(nand_arm_boot "$stage" "$hold" "$restored") || die 'invalid arm boot'
     staged=$(field "$stage/nand-plan/stage.txt" staged_partition_sha256)
     [[ $(cat "$arm/admission.sha256") == "$(digest "$stage/admission.sha256")" &&
        $(cat "$arm/stage-operation.sha256") == "$(digest "$stage/operation.sha256")" &&
        $(cat "$arm/hold.json") == "$hold" &&
+       $(cat "$arm/restoration.sha256") == "$(nand_arm_binding "$restored")" &&
        -f "$arm/operation.stdout" && ! -L "$arm/operation.stdout" &&
        -f "$arm/operation.stderr" && ! -L "$arm/operation.stderr" &&
        $(field "$arm/operation.stdout" operation) == arm &&
@@ -1199,12 +1225,12 @@ nand_arm_readback_result() {
         die 'read-only verification unexpectedly attempted mutation'
 }
 nand_arm_verify() (
-    [[ $# == 6 ]] || usage
-    local campaign=$1 worker=$2 lease=$3 stage=$4 arm=$5 out=$6 hold boot metadata env_hash rc=0
+    [[ $# == 6 || $# == 7 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stage=$4 arm=$5 out=$6 restored=${7:-} hold boot metadata env_hash rc=0
     lease_check "$worker" "$lease"
     hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
-    nand_arm_interrupted_inputs "$stage" "$arm" "$hold"
-    boot=$(field "$stage/stock/stock.txt" boot_id)
+    nand_arm_interrupted_inputs "$stage" "$arm" "$hold" "$restored"
+    boot=$(nand_arm_boot "$stage" "$hold" "$restored") || die 'invalid arm boot'
     metadata="$stage/nand-plan/stage.txt"
     mkdir -- "$out"
     printf 'incomplete\n' >"$out/status"
@@ -1212,6 +1238,7 @@ nand_arm_verify() (
     digest "$stage/operation.sha256" >"$out/stage-operation.sha256"
     digest "$arm/operation.stdout" >"$out/interrupted-stdout.sha256"
     digest "$arm/operation.stderr" >"$out/interrupted-stderr.sha256"
+    nand_arm_binding "$restored" >"$out/restoration.sha256"
     cp "$lease" "$out/lease.txt"
     printf '%s\n' "$hold" >"$out/hold.json"
     git -C "$here" rev-parse HEAD >"$out/harness-revision"
@@ -1231,7 +1258,7 @@ nand_arm_verify() (
     nand_arm_readback_result "$out" "$boot" "$env_hash" "$(field "$metadata" staged_partition_sha256)"
     [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
     date -u -Is >"$out/armed-at"
-    (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 interrupted-stdout.sha256 interrupted-stderr.sha256 lease.txt hold.json harness-revision armed-env/capture.sha256 operation.sha256 armed-at) >"$out/arm-verification.sha256"
+    (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 restoration.sha256 interrupted-stdout.sha256 interrupted-stderr.sha256 lease.txt hold.json harness-revision armed-env/capture.sha256 operation.sha256 armed-at) >"$out/arm-verification.sha256"
     printf 'nand-arm-verified\n' >"$out/status"
     printf 'WAVE7 EXACT INTERRUPTED NAND ARM READBACK: %s (operator cold cycle required)\n' "$out"
 )
@@ -1241,15 +1268,7 @@ nand_cleanup() (
     lease_check "$worker" "$lease"
     hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
     nand_recovery_inputs "$stage" "$hold"
-    [[ $(cat "$restored/status") == diagnostic-restored ]] ||
-        die 'exact cold stock restoration required'
-    receipt_sealed restore_seal "$restored" restoration.sha256 ||
-        die 'exact cold stock restoration required'
-    [[ $(cat "$restored/hold.json") == "$hold" &&
-       $(cat "$restored/original-stock.sha256") == "$(digest "$stage/stock/stock.txt")" ]] ||
-        die 'restoration is not from original stage'
-    restore_result "$stage/stock" "$(cat "$restored/diagnostic-boot.txt")" "$restored"
-    boot=$(field "$restored/stock/stock.txt" boot_id)
+    boot=$(nand_restored_boot "$stage/stock" "$restored" "$hold") || die 'invalid restoration boot'
     # Exact target flash_erase binary used in physical qualification.
     # No substitute or whole-partition mtd erase is accepted.
     [[ -s $erase && -f $erase && ! -L $erase &&
@@ -1403,6 +1422,15 @@ MOCK
         die 'armed diagnostic target erased'
     fi
     [[ $(digest "$root/dev/mtd26") == "$before" ]] || die 'rejected cleanup changed NAND'
+    printf 'bootipq\n' >"$root/bootcmd"
+    printf 'original environment\n' >"$root/dev/mtd13"
+    local old_boot=$boot
+    boot=22222222-3333-4444-5555-666666666666
+    printf '%s\n' "$boot" >"$root/proc/sys/kernel/random/boot_id"
+    rejected arm "$old_boot" "$env_hash" "$erased" "$staged" "$arm_hash" 2048 1 "$tail_hash"
+    invoke arm "$boot" "$env_hash" "$erased" "$staged" "$arm_hash" 2048 1 "$tail_hash" <"$tmp/nand-env-script" >"$tmp/nand-arm-result/operation.stdout"
+    nand_operation_result "$tmp/nand-arm-result" arm "$boot" "$staged" "$staged"
+    [[ $(digest "$root/dev/mtd26") == "$staged" ]] || die 'rearm rewrote NAND'
     printf 'bootipq\n' >"$root/bootcmd"
     printf 'original environment\n' >"$root/dev/mtd13"
     printf '1\n' >"$root/sys/class/mtd/mtd26/corrected_bits"
@@ -1878,10 +1906,17 @@ FIXTURE
     for x in original-stock.sha256 diagnostic.sha256 diagnostic-boot.txt lease.txt hold.json harness-revision stock/stock.stderr; do
         printf 'fixture\n' >"$recovery/$x"
     done
+    printf 'diagnostic-restored\n' >"$recovery/status"
+    digest "$tmp/stock/stock.txt" >"$recovery/original-stock.sha256"
+    printf '%s\n' "$fixture_boot" >"$recovery/diagnostic-boot.txt"
+    printf '%s\n' "$fixture_hold" >"$recovery/hold.json"
     restore_seal "$recovery" >"$recovery/restoration.sha256"
     receipt_sealed restore_seal "$recovery" restoration.sha256 || die 'restoration seal rejected'
+    [[ $(nand_restored_boot "$tmp/stock" "$recovery" "$fixture_hold") == 33333333-4444-5555-6666-777777777777 ]] || die 'valid restored boot rejected'
+    reject nand_restored_boot "$tmp/stock" "$recovery" changed-hold
     printf 'changed\n' >>"$recovery/power-evidence"
     reject receipt_sealed restore_seal "$recovery" restoration.sha256
+    reject nand_restored_boot "$tmp/stock" "$recovery" "$fixture_hold"
     cp "$tmp/running/observation.txt" "$tmp/observation.good"
     for x in sysfs_policy dt_policy linux_reboot_policy; do
         sed "/^$x=/d" "$tmp/observation.good" >"$tmp/running/observation.txt"
