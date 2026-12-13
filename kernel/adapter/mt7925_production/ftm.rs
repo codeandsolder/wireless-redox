@@ -97,8 +97,8 @@ impl Session {
         permit: Permit,
         scope: ingress::Session,
     ) -> Result<Self> {
-        let mut session = Self::allocate(live, permit, scope)?;
-        session.activate_route(live)?;
+        let mut session = Self::allocate::<P>(live, permit, scope)?;
+        session.activate_route::<P>(live)?;
         Ok(session)
     }
 
@@ -113,7 +113,7 @@ impl Session {
         scope: ingress::Session,
         polls: NonZeroU32,
     ) -> Result<Self> {
-        let mut session = Self::allocate(live, permit, scope)?;
+        let mut session = Self::allocate::<P>(live, permit, scope)?;
         operation::<P, _>(live, |owner, registers| {
             owner.reserve_preload(registers, session.epoch, session.serial, 0, 0, polls)
         })?
@@ -191,7 +191,7 @@ impl Session {
         if self.phase != Phase::Prepared {
             return Err(EBUSY);
         }
-        self.activate_route(live)
+        self.activate_route::<P>(live)
     }
 
     fn activate_route<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result {
