@@ -50,6 +50,9 @@ use crate::{
     wireless_core::{self, Arena},
 };
 
+#[path = "data/recovery.rs"]
+mod recovery;
+
 /// Wake the original process producer and retained host FIFO, without
 /// reentering Core. Its concrete binding is installed before host admission.
 pub(crate) trait Producer: Send + Sync + 'static {
@@ -321,6 +324,7 @@ pub(super) struct Data {
     accounting: Accounting,
     ps: wireless_core::ApPackets<HostSkb>,
     retirement: status::SoftwareTerminal,
+    reo_restore: Option<recovery::Cursor>,
     rf: Option<KBox<ActiveRf<NativePolicy>>>,
     closed: bool,
 }
@@ -478,25 +482,10 @@ impl Data {
         &mut self,
         completion: &reo::Completion<reo::Ticket>,
     ) -> Outcome<()> {
-        let allocation = completion.owner.allocation();
-        if allocation.boot != self.boot {
-            return Err(Failure::Kernel(EINVAL));
-        }
-        let owner = Iterator::chain(
-            self.accounting
-                .bsses
-                .iter_mut()
-                .flatten()
-                .filter_map(|bss| bss.local_mut()),
-            self.accounting
-                .peers
-                .iter_mut()
-                .flatten()
-                .map(|peer| peer.control.owners().0),
-        )
-        .find(|owner| owner.owns_reo(allocation))
-        .ok_or(Failure::Kernel(ENODEV))?;
-        owner.reo_complete(completion).map_err(Failure::Kernel)
+        self.reo_owner(completion.owner.allocation())
+            .map_err(Failure::Kernel)?
+            .reo_complete(completion)
+            .map_err(Failure::Kernel)
     }
 
     /// The ordered CE consumer has already validated and consumed the
@@ -516,20 +505,12 @@ impl Data {
                 if receipt.ticket().radio().boot != self.boot {
                     return Err(Failure::Kernel(EINVAL));
                 }
-                let owner = Iterator::chain(
-                    self.accounting
-                        .bsses
-                        .iter_mut()
-                        .flatten()
-                        .filter_map(|bss| bss.local_mut()),
-                    self.accounting
-                        .peers
-                        .iter_mut()
-                        .flatten()
-                        .map(|peer| peer.control.owners().0),
-                )
-                .find(|owner| owner.expects_key(receipt))
-                .ok_or(Failure::Kernel(ENODEV))?;
+                let owner = self
+                    .accounting
+                    .physical_owners_from(0)
+                    .flatten()
+                    .find(|owner| owner.expects_key(receipt))
+                    .ok_or(Failure::Kernel(ENODEV))?;
                 owner.key_complete(receipt).map_err(Failure::Kernel)
             }
             Event::Peer { receipt, .. } => {
@@ -593,6 +574,7 @@ impl Data {
                 PACKETS * 2,
             )?,
             retirement: status::SoftwareTerminal::new(),
+            reo_restore: None,
             rf: None,
             closed: false,
             accounting: Accounting {

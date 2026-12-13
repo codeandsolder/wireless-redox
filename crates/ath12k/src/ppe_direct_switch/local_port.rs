@@ -231,6 +231,7 @@ pub fn restore<I: Io>(slots: &mut [Slot], io: &mut I, port: Port) -> Result<(), 
 
 /// Reconstruct all retained original VP fields and clear stale AST
 /// overrides after the paired physical exclusion and shared-owner join.
+///
 /// Never capture a new undo baseline or allocate another port. The caller
 /// retains all external VP identities and keeps ingress closed.
 ///

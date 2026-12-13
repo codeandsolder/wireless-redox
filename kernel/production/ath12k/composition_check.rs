@@ -477,3 +477,16 @@ static PPE_RECOVERY_READMIT: fn(
     &mut PpeRuntime,
     wireless_ath12k::htt::umac_recovery::Completed,
 ) -> Result = PpeRuntime::readmit_recovery;
+
+type NativeMember = super::wave7_protocol::Member;
+
+#[used]
+static RECOVERY_NATIVE_REO_ABORT: fn(&NativeMember, &RecoveryPermit, &ReoAbort) -> Result =
+    NativeMember::reo_recovery_abort;
+
+#[used]
+static RECOVERY_NATIVE_REO_RESTORE: unsafe fn(
+    &NativeMember,
+    &hif_start::Owner<Protocol>,
+    &RecoveryPermit,
+) -> Result<bool> = NativeMember::restore_reo_for_recovery;

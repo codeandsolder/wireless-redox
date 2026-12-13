@@ -57,7 +57,7 @@ pub(super) struct RecoveryEpoch {
 }
 
 impl RecoveryEpoch {
-    fn new(permit: &StagePermit) -> Self {
+    const fn new(permit: &StagePermit) -> Self {
         Self {
             local: permit.setup(),
             peer: permit.peer(),
