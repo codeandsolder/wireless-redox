@@ -279,6 +279,18 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         self.cnm.lock().close(binding).map_err(|_| EINVAL)
     }
 
+    /// Permanently retire all original CNM link lifetimes in the closed
+    /// association before any fallible firmware teardown. Serialize with
+    /// station diagnostics, not the physical RX producer fence.
+    pub(super) fn retire_cnm_peers(&self, peers: impl IntoIterator<Item = Station>) {
+        let _operation = self.operation.lock();
+        let _registry = self.registry.lock();
+        let mut cnm = self.cnm.lock();
+        for peer in peers {
+            cnm.retire_peer(peer);
+        }
+    }
+
     /// Latest qualified observation for the original still-active lifetime.
     pub(crate) fn cnm_latest(
         &self,

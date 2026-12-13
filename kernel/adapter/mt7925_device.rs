@@ -991,6 +991,9 @@ where
         use wireless_mt7925::station::{Error as StationError, Phase};
 
         let inventory = self.retirement_inventory(origin, peer)?;
+        // The shared association is already closed. Retire attribution
+        // for every original member even if allocations or cleanup fail.
+        self.stations.retire_cnm_peers(inventory.iter().map(|link| link.binding.station));
         let mut bindings = KVVec::with_capacity(inventory.len(), GFP_KERNEL)
             .map_err(|error| Failure::Kernel(error.into()))?;
         let mut removed = KVVec::with_capacity(inventory.len(), GFP_KERNEL)

@@ -697,6 +697,19 @@ impl Owner {
         Ok(())
     }
 
+    /// Permanently close attribution for an exact retiring peer incarnation.
+    ///
+    /// An unbound peer is normal; a repeated retirement is idempotent.
+    /// This does not release the retained slot or qualify a physical fence.
+    /// The association owner must retire every member of a closing MLD.
+    pub fn retire_peer(&mut self, peer: Station) {
+        for slot in self.slots.iter_mut().flatten() {
+            if slot.binding.peer() == peer {
+                slot.active = false;
+            }
+        }
+    }
+
     fn active_slot(&self, registry: &Registry, binding: Binding) -> Option<&Slot> {
         if registry.epoch() != self.epoch || !binding.current(registry) {
             return None;

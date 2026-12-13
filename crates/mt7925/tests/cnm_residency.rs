@@ -1464,3 +1464,74 @@ fn preflight_rejects_receipt_admitted_before_the_original_request() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn association_retirement_closes_exact_peers_without_affecting_unrelated_lifetimes()
+-> Result<(), String> {
+    let mut registry = Registry::new(EPOCH);
+    let primary = interface(&mut registry)?;
+    let first = associate(&mut registry, primary, Some(3), 100, None)?;
+    let secondary = interface(&mut registry)?;
+    let second = associate(
+        &mut registry,
+        secondary,
+        Some(11),
+        101,
+        Some((primary, first, number(100)?)),
+    )?;
+    let unrelated = activate(&mut registry, 7, 102)?;
+    let mut owner = Owner::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
+    let first_binding = bind(&mut owner, &registry, first, 3, 100, &ingress)?;
+    let second_binding = bind(&mut owner, &registry, second, 11, 101, &ingress)?;
+    let unrelated_binding = bind(&mut owner, &registry, unrelated, 7, 102, &ingress)?;
+    let mut receipts = Vec::new();
+    for binding in [first_binding, second_binding, unrelated_binding] {
+        let mut payload = ABSENT;
+        payload[0] = binding.bss;
+        let origin = check(ingress.stamp(RingKind::RxMcu, 1))?;
+        let Ingest::Observed(receipt) =
+            check(ingest(&mut owner, &registry, event(&payload), origin))?
+        else {
+            return Err("missing original receipt".into());
+        };
+        receipts.push(receipt);
+    }
+    // A previous WCID incarnation cannot close the current peer.
+    owner.retire_peer(Station {
+        incarnation: number(9999)?,
+        ..first
+    });
+    assert_eq!(owner.latest(&registry, first_binding), Some(receipts[0]));
+    // Permanent upper association retirement precedes hardware teardown.
+    for peer in [first, second, first] {
+        owner.retire_peer(peer);
+    }
+    for (binding, receipt) in [(first_binding, receipts[0]), (second_binding, receipts[1])] {
+        assert_eq!(owner.latest(&registry, binding), None);
+        assert_eq!(owner.observe(&registry, receipt), Err(Error::Target));
+        assert_eq!(
+            owner.bind_after_fence(&registry, binding.peer(), binding.link, ingress.boundary()),
+            Err(Error::Target)
+        );
+        let mut payload = PRESENT;
+        payload[0] = binding.bss;
+        let origin = check(ingress.stamp(RingKind::RxMcu, 2))?;
+        assert_eq!(
+            check(ingest(&mut owner, &registry, event(&payload), origin))?,
+            Ingest::Unbound
+        );
+        assert_eq!(
+            owner
+                .latest_raw(binding.bss)
+                .ok_or("missing retained raw observation")?
+                .received(),
+            origin
+        );
+    }
+    assert_eq!(
+        owner.latest(&registry, unrelated_binding),
+        Some(receipts[2])
+    );
+    Ok(())
+}
