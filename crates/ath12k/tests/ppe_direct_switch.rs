@@ -1922,12 +1922,21 @@ fn group_release(
     release: impl FnMut(&wireless_ath12k::platform_lifecycle::GroupDrained<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     use wireless_ath12k::platform_lifecycle::{
-        DevicesDrained, GroupDrained, Ops, Quiesced, Recovery, Shutdown,
+        DevicesDrained, GroupDrained, GroupShutdown, Inventory, Ops, Quiesced, Recovery, Shutdown,
     };
     struct Ack<F>(F);
     impl<F: FnMut(&GroupDrained<'_>) -> Result<(), Error>> Ops for Ack<F> {
         type Error = Error;
         fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), Error> {
+            Ok(())
+        }
+        fn join_producers(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn join_group_callbacks(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn shutdown_group(&mut self, _: &Inventory, _: GroupShutdown) -> Result<(), Error> {
             Ok(())
         }
         fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), Error> {

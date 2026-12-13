@@ -432,6 +432,23 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
         })
     }
 
+    fn report_cache_context(&self, phase: &str) {
+        let [first, second] = self.firmware();
+        let result = first.with_powered_group(second, || {
+            for owner in self.resources() {
+                owner.with(|armed| armed.fixed_mapping()?.report_reo_cache_context(phase))?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            pr_warn!(
+                "Wave7 REO cache context unavailable: phase={} reason={:?}\n",
+                phase,
+                error
+            );
+        }
+    }
+
     fn cache_blocks(&self) -> Result<[ReoCacheBlock; 2]> {
         fence::observe_group_reo_cache_block(self.resources(), self.firmware())
     }
@@ -730,6 +747,7 @@ impl Owner {
                 }
                 ProbeProgress::Failed => {
                     report_cache_results(probe);
+                    pair.report_cache_context("failed");
                     return Err(EIO);
                 }
                 // Normal NAPI and callbacks are joined. Only the original
@@ -762,6 +780,7 @@ impl Owner {
         let original = pair.cache_blocks()?;
         let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
         pair.prepare_cache_queues()?;
+        pair.report_cache_context("before");
         self.cache_probe = Some(KBox::new(
             CacheProbe::new(original, now.saturating_add(BUDGET), BUDGET).ok_or_else(|| {
                 for (member, sample) in original.iter().enumerate() {
