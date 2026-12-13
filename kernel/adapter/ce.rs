@@ -3278,9 +3278,9 @@ impl wireless_ath12k::ring_io::Restore<DescriptorWords, RefillContext<'_>> for L
             read,
             write: &self._write,
         };
-        // SAFETY: the private context is constructed only by restore_refill
+        // The private context is constructed only by restore_refill
         // with the paired producer-exclusion and reconciliation contract.
-        unsafe { reset.restore(permit, group_ready_ns, &mut io) }
+        reset.restore(permit, group_ready_ns, &mut io)
     }
 }
 

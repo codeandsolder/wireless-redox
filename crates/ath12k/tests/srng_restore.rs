@@ -1146,17 +1146,17 @@ fn firmware_refill_reconstruction_preserves_the_original_coherent_extents() -> R
         }
         let ready = clock.get() + restore::SETTLE_NS;
         io.hw.events.clear();
-        // SAFETY: the test model has no concurrent DMA producers.
+
         assert_eq!(
-            check(unsafe { reset.restore(permit, ready, &mut io) })?,
+            check(reset.restore(permit, ready, &mut io))?,
             Progress::WaitUntil(ready)
         );
         assert!(io.hw.events.is_empty());
         assert_ne!(io.host, 0);
         clock.set(ready);
-        // SAFETY: the test model has no concurrent DMA producers.
+
         assert_eq!(
-            check(unsafe { reset.restore(permit, ready, &mut io) })?,
+            check(reset.restore(permit, ready, &mut io))?,
             Progress::Restored
         );
         assert_eq!(
@@ -1172,9 +1172,9 @@ fn firmware_refill_reconstruction_preserves_the_original_coherent_extents() -> R
         assert_eq!((io.remote, io.host), (0, 0));
         io.descriptors[0] = 1234;
         io.host = 2;
-        // SAFETY: the test model has no concurrent DMA producers.
+
         assert_eq!(
-            check(unsafe { reset.restore(permit, ready, &mut io) })?,
+            check(reset.restore(permit, ready, &mut io))?,
             Progress::AlreadyRestored
         );
         assert_eq!((io.descriptors[0], io.host), (1234, 2));
@@ -1194,18 +1194,15 @@ fn uncertain_coherent_refill_reset_is_not_replayed() -> Result<(), String> {
         let ready = clock.get() + restore::SETTLE_NS;
         clock.set(ready);
         io.hw.fail = Some(2);
-        // SAFETY: the test model has no concurrent DMA producers.
+
         assert_eq!(
-            unsafe { reset.restore(permit, ready, &mut io) },
+            reset.restore(permit, ready, &mut io),
             Err(Failure::Access("injected I/O"))
         );
         assert_ne!(io.host, 0);
         io.hw.fail = None;
-        // SAFETY: the test model has no concurrent DMA producers.
-        assert_eq!(
-            unsafe { reset.restore(permit, ready, &mut io) },
-            Err(Failure::Faulted)
-        );
+
+        assert_eq!(reset.restore(permit, ready, &mut io), Err(Failure::Faulted));
         assert_eq!(io.hw.events.len(), 3);
         Ok(true)
     })

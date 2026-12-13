@@ -202,15 +202,14 @@ impl RefillReset {
     /// barrier. QCA5332/QCN6432 HAL skips hardware disable for LMAC;
     /// only the original coherent descriptor extent and RDP/WRP are reset.
     ///
-    /// # Safety
-    /// Both members' firmware and external DMA producers must be excluded,
+    /// Backend contract: both members' firmware and external DMA producers must be excluded,
     /// host workers joined and the original packet inventory reconciled.
     /// A stage permit alone is not evidence of firmware exclusion. No
     /// producer may access these extents until paired readmission.
     ///
     /// # Errors
     /// Wrong epoch/stage, expired deadline or uncertain physical access.
-    pub unsafe fn restore<I: RefillRecoveryIo>(
+    pub fn restore<I: RefillRecoveryIo>(
         &mut self,
         permit: &crate::htt::umac_recovery::StagePermit,
         group_ready_ns: u64,
