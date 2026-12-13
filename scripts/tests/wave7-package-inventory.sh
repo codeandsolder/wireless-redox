@@ -226,6 +226,16 @@ check_installed_kernel_payload "$apk" "$work/root" "$work/repo" "$work" "$releas
 # only the installed target runtime, not a same-name host library.
 closure="$(dirname "$(realpath "$0")")/../wave7-userspace-closure.py"
 uv run --offline --no-project python -B "$closure" "$work/root" "$work/selected-packages" "$work/elf-closure.json"
+jq -e '.wireless_scripts | length == 0' "$work/elf-closure.json" >/dev/null
+# This genuine subset intentionally has no AP script provider. Claiming
+# the wifi-scripts package in its expected selection must instead fail.
+cat "$work/selected-packages" > "$work/expected-with-wifi-scripts"
+printf '%s\n' wifi-scripts >> "$work/expected-with-wifi-scripts"
+if uv run --offline --no-project python -B "$closure" "$work/root" "$work/expected-with-wifi-scripts" "$work/missing-wireless-scripts.json" > "$work/rejected" 2>&1; then
+    echo 'Selected wireless script provider with no scripts accepted' >&2
+    exit 1
+fi
+jq -e '.failures | any(.file == "lib/netifd/wireless/mac80211.sh" and .reason == "missing or escaping wireless script")' "$work/missing-wireless-scripts.json" >/dev/null
 library="$work/root/usr/lib/libnl-tiny.so.1"
 test -f "$library" && test ! -L "$library"
 mv "$library" "$work/saved-library"

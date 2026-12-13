@@ -119,7 +119,7 @@ wave7_preflight() (
             sh "$scripts/wave7-production-package.sh" "$config" "$kernel/.config"
         "$tree/scripts/wave7/host/check-native-regdb-kernel.sh" "$kernel"
     fi
-    if [ "$phase" = userspace ] || [ "$phase" = production ]; then
+    if [ "$phase" != diagnostic ]; then
         # The production image gate also compares this key to its installed
         # trust anchor. Standalone preflight authenticates the build inputs.
         test -z "$(git -C "$tree" status --porcelain=v1 --untracked-files=all)"
@@ -128,6 +128,9 @@ wave7_preflight() (
         cp "$tree/public-key.pem" "$work/keys/"
         sha256sum "$tree/public-key.pem" >> "$work/inputs.sha256"
         "$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "$wpad" "$common"
+        if [ "$phase" = complete ]; then
+            "$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "$wireless_apk"
+        fi
     fi
     if [ "$phase" != diagnostic ]; then
         sha256sum "$wpad" "$common" "$tree/tmp/.packageinfo" >> "$work/inputs.sha256"
@@ -278,52 +281,48 @@ wave7_preflight() (
     # The native smoke harness uses the ordinary target iw as well as wpad.
     # Require the selected concrete package/version, not a virtual provider.
     set -- "$wpad" "$common"
-    if [ "$phase" = userspace ] || [ "$phase" = production ]; then
-        # Select the actual wireless userspace stack and every configured
-        # ucode runtime extension at its resolved version. Dependencies alone
-        # can omit optional extensions or select stale repository versions.
-        runtime_packages=$(bash -c 'source "$1"; selected_package_names "$2" "$3"' \
-            sh "$scripts/wave7-production-package.sh" "$config" "$tree/tmp/.packageinfo")
-        runtime_packages=$(printf '%s\n' "$runtime_packages" | rg '^(iw|wifi-scripts|ucode|ucode-mod-[a-zA-Z0-9_-]+)$')
-        for required in iw wifi-scripts ucode ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus; do
-            printf '%s\n' "$runtime_packages" | rg -Fxq "$required"
-        done
-        printf '%s\n' "$runtime_packages" > "$work/runtime-package-names"
-        : > "$work/runtime-packages"
-        for package in $runtime_packages; do
-            expected=$(bash -c 'source "$1"; inventory_field "$2" Version "$3"' \
-                sh "$scripts/wave7-production-package.sh" "$package" "$tree/tmp/.packageinfo")
-            test -n "$expected"
-            printf '%s=%s\n' "$package" "$expected" >> "$work/runtime-packages"
-            set -- "$@" "$package=$expected"
-        done
-        iw_version=$(sed -n 's/^iw=//p' "$work/runtime-packages")
-    fi
+    # Select the actual wireless userspace stack and every configured
+    # ucode runtime extension at its resolved version. Dependencies alone
+    # can omit optional extensions or select stale repository versions.
+    runtime_packages=$(bash -c 'source "$1"; selected_package_names "$2" "$3"' \
+        sh "$scripts/wave7-production-package.sh" "$config" "$tree/tmp/.packageinfo")
+    runtime_packages=$(printf '%s\n' "$runtime_packages" | rg '^(iw|wifi-scripts|ucode|ucode-mod-[a-zA-Z0-9_-]+)$')
+    for required in iw wifi-scripts ucode ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus; do
+        printf '%s\n' "$runtime_packages" | rg -Fxq "$required"
+    done
+    printf '%s\n' "$runtime_packages" wpad-basic-mbedtls hostapd-common > "$work/runtime-package-names"
+    : > "$work/runtime-packages"
+    for package in $runtime_packages; do
+        expected=$(bash -c 'source "$1"; inventory_field "$2" Version "$3"' \
+            sh "$scripts/wave7-production-package.sh" "$package" "$tree/tmp/.packageinfo")
+        test -n "$expected"
+        printf '%s=%s\n' "$package" "$expected" >> "$work/runtime-packages"
+        set -- "$@" "$package=$expected"
+    done
+    iw_version=$(sed -n 's/^iw=//p' "$work/runtime-packages")
     "$apk" --allow-untrusted --network=no --root "$work/root" --arch "$arch" \
         --repositories-file /dev/null --repository "file://$work/repo/packages.adb" \
         add --usermode --initdb --no-scripts "$@"
-    if [ "$phase" = userspace ] || [ "$phase" = production ]; then
-        # The local index is deliberately unsigned, but every package in the
-        # solver's actual installed closure must authenticate with this key.
-        "$apk" --root "$work/root" --arch "$arch" --no-cache --network=no --logfile=no \
-            --repositories-file /dev/null info -v > "$work/installed-packages"
-        test -s "$work/installed-packages"
-        while IFS= read -r installed; do
-            test -f "$work/repo/$installed.apk"
-            "$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "$work/repo/$installed.apk"
-        done < "$work/installed-packages"
-        while IFS= read -r selected; do
-            "$apk" --root "$work/root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
-                info -e "$selected" >/dev/null
-        done < "$work/runtime-packages"
-        uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
-            "$work/root" "$work/runtime-package-names" "$work/solved-userspace-closure.json"
-        test -f "$work/root/usr/sbin/iw" && test -x "$work/root/usr/sbin/iw" && test ! -L "$work/root/usr/sbin/iw"
-        if [ "$phase" = production ]; then
-            "$apk" --root "$image_root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
-                info -e "iw=$iw_version" >/dev/null
-            cmp -s "$image_root/usr/sbin/iw" "$work/root/usr/sbin/iw"
-        fi
+    # The local index is deliberately unsigned, but every package in the
+    # solver's actual installed closure must authenticate with this key.
+    "$apk" --root "$work/root" --arch "$arch" --no-cache --network=no --logfile=no \
+        --repositories-file /dev/null info -v > "$work/installed-packages"
+    test -s "$work/installed-packages"
+    while IFS= read -r installed; do
+        test -f "$work/repo/$installed.apk"
+        "$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "$work/repo/$installed.apk"
+    done < "$work/installed-packages"
+    while IFS= read -r selected; do
+        "$apk" --root "$work/root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
+            info -e "$selected" >/dev/null
+    done < "$work/runtime-packages"
+    uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
+        "$work/root" "$work/runtime-package-names" "$work/solved-userspace-closure.json"
+    test -f "$work/root/usr/sbin/iw" && test -x "$work/root/usr/sbin/iw" && test ! -L "$work/root/usr/sbin/iw"
+    if [ "$phase" = production ]; then
+        "$apk" --root "$image_root" --no-cache --network=no --logfile=no --repositories-file /dev/null \
+            info -e "iw=$iw_version" >/dev/null
+        cmp -s "$image_root/usr/sbin/iw" "$work/root/usr/sbin/iw"
     fi
     cmp -s "$binary" "$work/root/usr/sbin/wpad"
     for applet in hostapd wpa_supplicant; do
@@ -388,12 +387,10 @@ wave7_preflight() (
             printf '%s compiled feature %s PASS\n' "$applet" "$feature"
         done
     done
-    if [ "$phase" = userspace ] || [ "$phase" = production ]; then
-        target_applet iw --version > "$work/iw.version"
-        rg -q '^iw version [0-9]' "$work/iw.version"
-        cat "$work/iw.version"
-        test -z "$(git -C "$tree" status --porcelain=v1 --untracked-files=all)"
-    fi
+    target_applet iw --version > "$work/iw.version"
+    rg -q '^iw version [0-9]' "$work/iw.version"
+    cat "$work/iw.version"
+    test -z "$(git -C "$tree" status --porcelain=v1 --untracked-files=all)"
     cat "$work/wpad.metadata" "$work/common.metadata" "$work/wpad.elf"
     sha256sum "$wpad" "$common" "$binary"
     cat "$work/repository.sha256"
@@ -434,7 +431,7 @@ wave7_preflight() (
     elif [ "$phase" = userspace ]; then
         printf '%s\n' 'WAVE7 PRODUCTION USERSPACE PACKAGE PREFLIGHT PASS (no driver or image qualification)'
     else
-        printf '%s\n' 'WAVE7 PACKAGE ARTIFACT PREFLIGHT PASS (diagnostic and userspace artifacts; no physical RF test)'
+        printf '%s\n' 'WAVE7 PACKAGE ARTIFACT PREFLIGHT PASS (diagnostic APK and authenticated wireless userspace; no physical RF test)'
     fi
 )
 

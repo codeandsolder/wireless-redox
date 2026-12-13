@@ -100,6 +100,16 @@ is executed. Both the actual 27-APK standalone solve and the retained
 fourth root compile 15 wireless scripts/modules successfully. The new
 negative regressions use the real compiler to reject a missing library,
 a mismatched named export, and a successful but foreign absolute import.
+The legacy combined qualification-APK preflight uses exactly the same
+resolved runtime package solve and signature verification, rather than a
+weaker two-APK dependency solve. The independent small package-inventory
+regression intentionally omits the AP script providers: the shared
+verifier requires script entrypoints when their owning packages are
+selected or installed, without requiring an AP stack in an iw-only root.
+The original management-only qualification APK is still independently
+verified by its original #313 target-kernel verifier. Its earlier build
+may lack selected userspace APKs; no substitute artifacts or mixed keys
+are admitted.
 No hardware activity is needed for these checks.
 
 ## Retained kernel module development

@@ -17,13 +17,15 @@ LOADER_PATH = Path(INTERPRETER.lstrip("/"))
 UCODE_DIRECTORY = Path("usr/lib/ucode")
 PPPD_DIRECTORY = Path("usr/lib/pppd")
 REQUIRED_UCODE_MODULES = {"nl80211", "rtnl", "ubus"}
-WIRELESS_SCRIPT_ENTRYPOINTS = {
+WIFI_SCRIPT_ENTRYPOINTS = {
     Path("lib/netifd/wireless/mac80211.sh"),
     Path("lib/wifi/mac80211.uc"),
-    Path("usr/share/hostap/hostapd.uc"),
-    Path("usr/share/hostap/wpa_supplicant.uc"),
     Path("usr/share/hostap/wdev.uc"),
     Path("usr/share/hostap/wifi-detect.uc"),
+}
+WPAD_SCRIPT_ENTRYPOINTS = {
+    Path("usr/share/hostap/hostapd.uc"),
+    Path("usr/share/hostap/wpa_supplicant.uc"),
 }
 WIRELESS_SCRIPT_LIBRARIES = Path("usr/share/ucode/wifi")
 HOSTAP_SCRIPTS = Path("usr/share/hostap")
@@ -179,7 +181,7 @@ def runtime_plugins(root: Path, required: set[str]) -> tuple[list[dict], list[di
 
 
 def wireless_script_closure(
-    root: Path, scratch: Path
+    root: Path, scratch: Path, selected: Iterable[str] = ()
 ) -> tuple[list[dict], list[dict]]:
     """Compile the real wireless ucode graph without running any radio service.
 
@@ -191,16 +193,35 @@ def wireless_script_closure(
     ucode = Path("usr/bin/ucode")
     if not contained_file(root, ucode):
         return [], [{"file": str(ucode), "reason": "missing target compiler"}]
-    entries = set(WIRELESS_SCRIPT_ENTRYPOINTS)
+    # The same ELF audit also qualifies smaller signed package subsets.
+    # Require the entrypoints of the actual selected script providers, not
+    # a full AP service in a root that intentionally contains only iw/ucode.
+    database = Path("lib/apk/db/installed")
+    if not contained_file(root, database):
+        return [], [{"file": str(database), "reason": "missing admitted package inventory"}]
+    packages = set(selected)
+    packages.update(line[2:] for line in (root / database).read_text().splitlines()
+                    if line.startswith("P:"))
+    entries = set()
+    if "wifi-scripts" in packages:
+        entries.update(WIFI_SCRIPT_ENTRYPOINTS)
+    if "wpad-basic-mbedtls" in packages:
+        entries.update(WPAD_SCRIPT_ENTRYPOINTS)
     # Include additional installed executable wireless scripts, rather than
     # limiting admission to one hard-coded netifd driver or one BSS mode.
     for directory in (Path("lib/netifd/wireless"), Path("lib/wifi")):
         for path in sorted((root / directory).rglob("*")):
-            if path.is_file() and contained_file(root, path.relative_to(root)):
+            relative = path.relative_to(root)
+            if path.is_symlink() and not path.resolve().is_relative_to(root):
+                # Do not inspect a host file to decide if it is ucode.
+                entries.add(relative)
+            elif path.is_file() and contained_file(root, relative):
                 with path.open("rb") as stream:
                     first = stream.readline(4096)
-                if first.startswith(b"#!") and re.search(rb"\bucode(?:\s|$)", first):
-                    entries.add(path.relative_to(root))
+                if relative.suffix == ".uc" or (
+                    first.startswith(b"#!") and re.search(rb"\bucode(?:\s|$)", first)
+                ):
+                    entries.add(relative)
     libraries = {
         path.relative_to(root)
         for directory in (WIRELESS_SCRIPT_LIBRARIES, HOSTAP_SCRIPTS)
@@ -210,6 +231,8 @@ def wireless_script_closure(
     # and the wifi.* imports are modules. Compile any unreferenced installed
     # library too, using the target compiler's module mode.
     libraries -= entries
+    if not entries and not libraries:
+        return [], []
     modules = []
     for path in sorted((root / UCODE_DIRECTORY).rglob("*.so")):
         parts = path.relative_to(root / UCODE_DIRECTORY).with_suffix("").parts
@@ -283,7 +306,7 @@ def wireless_script_closure(
     return records, failures
 
 
-def audit(root: Path, required: set[str], scratch: Path) -> dict:
+def audit(root: Path, required: set[str], scratch: Path, selected: Iterable[str]) -> dict:
     target_command(root)
     report = {
         "linux_elf_objects": 0, "firmware_elf_objects": 0,
@@ -336,7 +359,7 @@ def audit(root: Path, required: set[str], scratch: Path) -> dict:
     plugins, failures = runtime_plugins(root, required)
     report["runtime_plugins"] = plugins
     report["failures"].extend(failures)
-    scripts, failures = wireless_script_closure(root, scratch)
+    scripts, failures = wireless_script_closure(root, scratch, selected)
     report["wireless_scripts"] = scripts
     report["failures"].extend(failures)
     exercised = {
@@ -356,8 +379,10 @@ def main() -> int:
     parser.add_argument("selected_packages", type=Path)
     parser.add_argument("report", type=Path)
     args = parser.parse_args()
-    required = required_ucode_modules(args.selected_packages.read_text().splitlines())
-    report = audit(args.root.resolve(strict=True), required, args.report.parent.resolve(strict=True))
+    selected = args.selected_packages.read_text().splitlines()
+    required = required_ucode_modules(selected)
+    report = audit(args.root.resolve(strict=True), required,
+                   args.report.parent.resolve(strict=True), selected)
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(
         f"{report['linux_elf_objects']} Linux ELF objects, "
