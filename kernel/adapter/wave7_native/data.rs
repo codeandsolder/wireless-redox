@@ -1076,6 +1076,21 @@ impl Data {
         Ok(())
     }
 
+    /// Discovery borrows the same retained RF authority used by data and
+    /// control, never a separate cached copy of the country or scan list.
+    pub(super) fn rf_authority(
+        &self,
+    ) -> dispatch::Result<Option<&wireless_core::Rf<NativePolicy>>> {
+        self.rf
+            .as_deref()
+            .map(|active| {
+                active
+                    .authority()
+                    .map_err(|error| dispatch::Error::platform(error.to_errno()))
+            })
+            .transpose()
+    }
+
     /// Move the original closed RF owner outside Core only after complete
     /// logical and physical retirement, for durable journal I/O.
     pub(super) fn take_rf(&mut self) -> Option<KBox<ActiveRf<NativePolicy>>> {
