@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Original AP start channel transaction, retained across firmware responses.
 
-use super::{Binding, Borrow, Error, Grant, ProfileSource, Registry, Result, Ticket, owners, rf};
+use super::{
+    Binding, Borrow, Error, Grant, Outcome, ProfileSource, Registry, Result, Retained, Ticket,
+    owners, rf,
+};
 use crate::{inventory::ChangeTicket, regulatory::PolicyProvider, runtime::station::channel_use};
 use wireless_mac80211::ap::lifecycle::{ApLink, Phase};
 
@@ -72,24 +75,27 @@ impl StartBinding {
         link.publish(self.ticket).map_err(owners::ap_error)
     }
 
-    /// Commit inventory only after the actual physical startup sequence
-    /// acknowledges all steps. The caller completes the original shared
-    /// ticket immediately afterwards under the same serialization.
+    /// Join the actual acknowledged physical startup and atomically publish
+    /// the prepared inventory channel with the original AP data gate.
+    /// A rejected MAC completion leaves the inventory staged.
     ///
     /// # Errors
     /// Unpublished, revoked, stale or invalidated prepared change.
-    pub fn commit<P: ProfileSource, R: PolicyProvider, C: Borrow<Grant>, T>(
+    pub fn complete<P: ProfileSource, R: PolicyProvider, C: Borrow<Grant>, T>(
         self,
         registry: &mut Registry<'_, P>,
         rf: &mut rf::Owner<'_, R>,
-        link: &ApLink<C, T>,
+        link: &mut ApLink<C, T>,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<Retained<C, T>> {
         if !self.check(link)? {
             return Err(Error::BUSY);
         }
         self.validate(registry, rf, link, now)?;
-        registry.commit_change(self.change).map_err(Into::into)
+        registry.commit_change_with(self.change, || {
+            link.complete(self.ticket, Outcome::Applied)
+                .map_err(owners::ap_error)
+        })
     }
 
     /// Roll back an unpublished start after the physical reservation has
