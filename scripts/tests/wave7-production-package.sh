@@ -109,26 +109,36 @@ if [[ ${1:-} == --userspace-package-dependencies && $# == 7 ]]; then
         .provider=="ucode-mod-rtnl" and .kind=="ucode-import" and
         .file=="usr/share/hostap/common.uc" and .dependency=="usr/lib/ucode/rtnl.so")' \
         "$work/qualified.json" >/dev/null
+    jq -e 'any(.edges[]; .consumer=="wpad-basic-mbedtls" and
+        .provider=="ucode-mod-ubus" and .kind=="ucode-require" and
+        .file=="usr/share/hostap/hostapd.uc" and .dependency=="usr/lib/ucode/ubus.so")' \
+        "$work/qualified.json" >/dev/null
     "$test_apk" adbdump "$work/userspace-package-solve/packages.adb" > "$work/index.txt"
-    awk '
-        /^  - name:/ { selected=($3=="hostapd-common") }
-        selected && /^      - ucode-mod-rtnl$/ { removed++; next }
-        { print }
-        END { exit removed!=1 }
-    ' "$work/index.txt" > "$work/missing.txt"
-    "$test_apk" adbgen "$work/missing.txt" > "$work/missing.adb"
-    mkdir "$work/missing"
-    if solve_package_dependencies "$test_apk" "$work/missing.adb" "$test_keys" \
-        "$work/installed-identities" "$test_arch" "$work/missing" \
-        "$work/userspace-package-solve/graph.json" "$work/rejected.json" \
-        > "$work/rejected.log" 2>&1; then
-        echo 'A missing imported native module dependency was accepted' >&2
-        exit 1
-    fi
-    rg -Fq 'package dependency missing: hostapd-common -> ucode-mod-rtnl' "$work/rejected.log"
+    # Remove one declared dependency from each real package independently.
+    # Both providers remain installed in the original root and repository.
+    for pair in hostapd-common:ucode-mod-rtnl wpad-basic-mbedtls:ucode-mod-ubus; do
+        consumer=${pair%:*}
+        provider=${pair#*:}
+        awk -v consumer="$consumer" -v provider="$provider" '
+            /^  - name:/ { selected=($3==consumer) }
+            selected && $0=="      - " provider { removed++; next }
+            { print }
+            END { exit removed!=1 }
+        ' "$work/index.txt" > "$work/missing.txt"
+        "$test_apk" adbgen "$work/missing.txt" > "$work/missing.adb"
+        mkdir "$work/$consumer"
+        if solve_package_dependencies "$test_apk" "$work/missing.adb" "$test_keys" \
+            "$work/installed-identities" "$test_arch" "$work/$consumer" \
+            "$work/userspace-package-solve/graph.json" "$work/rejected.json" \
+            > "$work/rejected.log" 2>&1; then
+            echo "A missing dependency $consumer -> $provider was accepted" >&2
+            exit 1
+        fi
+        rg -Fq "package dependency missing: $consumer -> $provider" "$work/rejected.log"
+        cat "$work/rejected.log"
+    done
     # The root never changed. Its compiler/loader audit still passes;
-    # the failure must come from the independent dependency solve.
-    cat "$work/rejected.log"
+    # the failures must come from the independent dependency solves.
     echo WAVE7_REAL_UCODE_PACKAGE_DEPENDENCY_CLOSURE_PASS
     exit 0
 fi

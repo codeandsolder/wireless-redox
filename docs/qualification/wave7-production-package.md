@@ -150,7 +150,12 @@ entries are checked against the target loader's resolution, including
 libraries loaded by runtime extensions and symlink targets. Wireless
 script dependencies are derived from the actual compiler input paths
 and resolved native-module imports, including imports in nested source
-modules. Both imported paths and resolved symlink targets contribute
+modules. The stripped target compiler bytecode also supplies direct
+literal global require() calls (ucode bytecode v2/v3). The verifier
+walks function and instruction boundaries, including closure captures,
+spread arguments, and import operands; it does not search arbitrary
+strings for module names. Direct unresolved require references fail
+admission. Native providers must exist inside the admitted root. Both imported paths and resolved symlink targets contribute
 concrete package ownership edges.
 Each owner is solved in a new empty APK database against only the exact
 authenticated installed APK versions. For userspace, the actual musl
@@ -162,20 +167,27 @@ The original 129-package retained set is rejected for the genuine
 wpad to wifi-scripts dependency. Replaying the actual OpenWrt package
 rules with merged #82, replacing only the three corrected APKs in a
 private signed test repository, and installing that exact 129-package
-set yields 125 observed owned paths, 426 edges (316 ELF, 42 script,
-16 symlink, 52 native ucode imports) and 69 independent owner solves,
+set yields 125 observed owned paths, 430 edges (316 ELF, 42 script,
+16 symlink, 52 native ucode imports, 4 runtime require calls) and 69 independent owner solves,
 all passing. The real target compiler identifies all 52 native imports
-across the 15 wireless scripts/modules. The real metadata regression
+across the 15 wireless scripts/modules. Runtime calls add ubus for
+hostapd.uc, wpa_supplicant.uc and wdev.uc, plus nl80211 for wifi-detect.uc.
+The real metadata regression
 `scripts/tests/wave7-production-package.sh --userspace-package-dependencies
 APK ROOT REPOSITORY KEYS ARCH SCRATCH` removes the hostapd-common to
-ucode-mod-rtnl dependency from a private index, retaining both packages
-and the original successfully compiled script. The standalone owner solve
-rejects the missing native import provider. The original
+ucode-mod-rtnl dependency and, independently, wpad-basic-mbedtls to
+ucode-mod-ubus from private indexes, retaining the packages and original
+successfully compiled scripts. Both standalone owner solves reject the
+missing provider. The actual ARM64 compiler regression verifies escaped
+literals, nested calls, unrelated object properties, missing runtime
+providers and unresolved computed/aliased require references. Evidence:
+admissions/wave7-ucode-runtime-20261213-55152fa1/. The original
 65-edge/36-owner kernel regression still passes, including missing
 dependency and versioned virtual-provider tests. This is coverage of
 the observed loader and compiler scopes, not a proof of arbitrary
-runtime dlopen or computed require() behavior; libss remains explicitly
-unexercised. The
+runtime dlopen, arbitrary dynamic aliasing, eval, or mutation of the
+module search path; nonliteral direct requires are rejected, and libss
+remains explicitly unexercised. The
 separate standalone hostap package tests continue to exercise actual
 target loader and compiler behavior. Historical coldboot image
 admission remains unchanged.

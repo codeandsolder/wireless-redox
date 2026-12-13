@@ -181,6 +181,144 @@ def runtime_plugins(root: Path, required: set[str]) -> tuple[list[dict], list[di
     return records, failures
 
 
+# Serialized ucode v2/v3 instruction layout (program.c, vallist.c, vm.c,
+# include/ucode/internal/{vm,lib}.h). Opcodes and standard library slots
+# are append-only in these versions. Inspect the actual target compiler's
+# stripped program, never execute a wireless service to discover imports.
+UCODE_OPCODES = (
+    "NOOP LOAD LOAD8 LOAD16 LOAD32 LTHIS LREXP LNULL LTRUE LFALSE LLOC LUPV "
+    "LVAR LVAL PVAL CLFN ARFN SLOC SUPV SVAR SVAL ULOC UUPV UVAR UVAL "
+    "NARR PARR MARR NOBJ SOBJ MOBJ BOR BXOR BAND EQS NES EQ NE LT LE GT GE "
+    "IN LSHIFT RSHIFT ADD SUB MUL DIV MOD EXP NOT COMPL PLUS MINUS JMP JMPZ "
+    "JMPNT COPY POP CUPV RETURN CALL PRINT NEXTK NEXTKV DELETE IMPORT "
+    "EXPORT DYNLOAD STCALL"
+).split()
+UCODE_OPERANDS = dict.fromkeys(
+    "LOAD LOAD32 LREXP LLOC LVAR LUPV CLFN ARFN SLOC SUPV SVAR ULOC UUPV "
+    "UVAR NARR PARR NOBJ SOBJ JMP JMPZ JMPNT CALL IMPORT EXPORT DYNLOAD STCALL".split(), 4
+)
+UCODE_OPERANDS.update(LOAD8=1, LOAD16=2, UVAL=1, COPY=1)
+
+
+class BytecodeReader:
+    def __init__(self, data: bytes):
+        self.data = memoryview(data)
+        self.offset = 0
+
+    def take(self, size: int) -> memoryview:
+        if size < 0 or self.offset + size > len(self.data):
+            raise ValueError("truncated ucode bytecode")
+        start = self.offset
+        self.offset += size
+        return self.data[start:self.offset]
+
+    def integer(self, size: int = 4) -> int:
+        return int.from_bytes(self.take(size), "big")
+
+    def vector(self, size: int | None = None) -> bytes:
+        if size is None:
+            size = self.integer()
+        data = bytes(self.take(size))
+        self.take((-size) % 4)
+        return data
+
+
+def runtime_requirements(program: bytes) -> set[str]:
+    """Resolve direct literal calls to global require; reject unresolved references.
+
+    This is not a general dynamic-language dependency analysis. Aliasing through
+    arbitrary object properties, mutation of module search paths, and eval are
+    outside the observed wireless scripts' contract.
+    """
+    reader = BytecodeReader(program)
+    if reader.integer() != 0x1B756362:
+        raise ValueError("not serialized ucode bytecode")
+    flags = reader.integer()
+    version = flags >> 24
+    if version not in (2, 3) or flags & 0x00FFFFF7:
+        raise ValueError("unsupported or unstripped ucode bytecode")
+    indexes = reader.take(reader.integer() * 8)
+    data = reader.take(reader.integer())
+    constants = []
+    for (tagged,) in struct.iter_unpack(">Q", indexes):
+        tag = tagged & 7
+        if tag == 4:
+            length = (tagged >> 3) & 31
+            if length > 7:
+                raise ValueError("invalid short ucode string")
+            value = (tagged >> 8).to_bytes(7, "little")[:length]
+        elif tag == 5:
+            start = tagged >> 3
+            if start + 4 > len(data):
+                raise ValueError("invalid ucode constant offset")
+            length = int.from_bytes(data[start:start + 4], "big")
+            if start + 4 + length > len(data):
+                raise ValueError("invalid ucode constant length")
+            value = bytes(data[start + 4:start + 4 + length])
+        else:
+            value = None
+        constants.append(value)
+    if flags & 8:  # exported names
+        for _ in range(reader.integer()):
+            length = reader.integer()
+            if length != 0xFFFFFFFF:
+                reader.vector(length)
+    functions = []
+    for _ in range(reader.integer()):
+        function_flags = reader.integer()
+        if function_flags & ~0x8F:
+            raise ValueError("unsupported ucode function flags")
+        reader.integer(2)  # nargs
+        upvalues = reader.integer(2)
+        reader.take(8)  # source index and position
+        code = reader.vector()
+        if function_flags & 8:
+            reader.take(reader.integer() * 16)
+        functions.append((0 if function_flags & 128 else upvalues, code))
+    if reader.offset != len(reader.data):
+        raise ValueError("trailing ucode bytecode")
+    requirements = set()
+    for _, code in functions:
+        stream = BytecodeReader(code)
+        instructions = []
+        while stream.offset < len(stream.data):
+            opcode = stream.integer(1)
+            if opcode >= len(UCODE_OPCODES) or (version == 2 and opcode == len(UCODE_OPCODES) - 1):
+                raise ValueError("unsupported ucode opcode")
+            name = UCODE_OPCODES[opcode]
+            size = UCODE_OPERANDS.get(name, 0)
+            operand = stream.integer(size)
+            if name in ("CLFN", "ARFN"):
+                if not 1 <= operand <= len(functions):
+                    raise ValueError("invalid ucode closure index")
+                stream.take(functions[operand - 1][0] * 4)
+            elif name == "CALL":
+                stream.take(((operand >> 16) & 0x7FFF) * 2)
+            elif name == "IMPORT" and operand >> 16 == 0xFFFF:
+                stream.take(2 + (operand & 0xFFFF) * 4)
+            elif name == "DYNLOAD":
+                stream.take((operand & 0xFFFF) * 4)
+            instructions.append((name, operand))
+        for i, (name, operand) in enumerate(instructions):
+            argument = None
+            if name == "LVAR" and constants[operand] == b"require":
+                if i + 2 < len(instructions) and instructions[i + 1][0] == "LOAD" and instructions[i + 2] == ("CALL", 1):
+                    argument = constants[instructions[i + 1][1]]
+                if argument is None:
+                    raise ValueError("unresolved global ucode require reference")
+            elif name == "STCALL" and operand >> 16 == 40:  # UC_FN_REQUIRE
+                if operand & 0xFFFF == 1 and i and instructions[i - 1][0] == "LOAD":
+                    argument = constants[instructions[i - 1][1]]
+                if argument is None:
+                    raise ValueError("unresolved ucode require argument")
+            else:
+                continue
+            if not re.fullmatch(rb"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*", argument):
+                raise ValueError("unsupported ucode module name")
+            requirements.add(argument.decode("ascii"))
+    return requirements
+
+
 def wireless_script_closure(
     root: Path, scratch: Path, selected: Iterable[str] = ()
 ) -> tuple[list[dict], list[dict]]:
@@ -244,7 +382,7 @@ def wireless_script_closure(
         work = Path(name).resolve(strict=True)
         for relative in sorted(entries | libraries):
             record = {"file": str(relative), "kind": "module" if relative in libraries else "script",
-                      "sources": [], "dynamic_modules": []}
+                      "sources": [], "dynamic_modules": [], "runtime_modules": []}
             records.append(record)
             if not contained_file(root, relative):
                 failures.append({"file": str(relative), "reason": "missing or escaping wireless script"})
@@ -261,7 +399,7 @@ def wireless_script_closure(
                 ["strace", "-qq", "-y", "-s", "4096", "-e",
                  "trace=open,openat,openat2,readlink,readlinkat",
                  "-o", str(trace), *options, "-c," + ",".join(flags),
-                 "-o", str(output), str(root / relative)],
+                 "-s", "-o", str(output), str(root / relative)],
                 cwd=work, capture_output=True, text=True, timeout=30,
             )
             if result.returncode or result.stderr or not output.is_file() or not output.stat().st_size:
@@ -324,6 +462,19 @@ def wireless_script_closure(
                     entry_seen = True
                 if entry_seen:
                     sources.add(str(actual.relative_to(root)))
+            try:
+                for module in sorted(runtime_requirements(output.read_bytes())):
+                    # Default runtime resolution prefers native extensions.
+                    # Require an admitted native provider; do not execute an
+                    # arbitrary .uc module or resolve relative to the host.
+                    provider = UCODE_DIRECTORY / (module.replace(".", "/") + ".so")
+                    if not contained_file(root, provider):
+                        raise ValueError(f"unadmitted runtime ucode module: {module}")
+                    record["runtime_modules"].append(str(provider))
+            except (ValueError, IndexError) as error:
+                failures.append({"file": str(relative),
+                                 "reason": "unqualified runtime ucode require",
+                                 "detail": str(error)})
             record["sources"] = sorted(sources)
             record["dynamic_modules"] = sorted(dynamic_modules)
             if escaped or not entry_seen:
@@ -482,6 +633,9 @@ def package_graph(root: Path, report: dict, apk: Path, repo: Path,
             add(script["file"], source, "script")
         for module in script["dynamic_modules"]:
             add(script["file"], module, "ucode-import")
+            resolve(module)
+        for module in script["runtime_modules"]:
+            add(script["file"], module, "ucode-require")
             resolve(module)
 
     # OpenWrt's libgcc is a constituent of the essential C runtime; its

@@ -259,6 +259,47 @@ assert "usr/share/hostap/common.uc" in next(
 hostap = next(s for s in scripts if s["file"] == "usr/share/hostap/hostapd.uc")
 assert {"usr/lib/ucode/fs.so", "usr/lib/ucode/nl80211.so",
         "usr/lib/ucode/rtnl.so"} <= set(hostap["dynamic_modules"]), hostap
+assert "usr/lib/ucode/ubus.so" in hostap["runtime_modules"], hostap
+# Compile real target bytecode for direct, escaped and nested requires.
+# A string/comment or unrelated object property must not create an edge.
+source = scratch / "requires.uc"
+compiled = scratch / "requires.ucb"
+
+
+def compile_requirements(text):
+    source.write_text(text)
+    subprocess.run([*audit["target_command"](root), str(root / "usr/bin/ucode"),
+                    "-s", "-c,no-interp", "-o", str(compiled), str(source)],
+                   check=True)
+    return audit["runtime_requirements"](compiled.read_bytes())
+
+
+assert compile_requirements(r'''// require("absent")
+let text = 'require("absent")';
+let object = { require: function(name) { return name; } };
+object.require("absent");
+function nested() { return require("nl80211"); }
+function capture() { return () => nested(); }
+require("\x75bus");
+''') == {"nl80211", "ubus"}
+for text in ('let name = "ubus"; require(name);', 'let load = require; load("ubus");'):
+    try:
+        compile_requirements(text)
+    except ValueError as error:
+        assert "unresolved" in str(error), error
+    else:
+        raise AssertionError("unresolved runtime require accepted")
+# The original hostap script compiles without ubus because require is
+# runtime-only. The target compiler still accepts it after removal;
+# the bytecode-derived dependency check must reject it.
+ubus = candidate / "usr/lib/ucode/ubus.so"
+ubus_bytes = ubus.read_bytes()
+ubus.unlink()
+_, errors = audit["wireless_script_closure"](candidate, scratch)
+assert any(e.get("file") == hostap["file"] and
+           e.get("reason") == "unqualified runtime ucode require" and
+           "ubus" in e.get("detail", "") for e in errors), errors
+ubus.write_bytes(ubus_bytes)
 # A complete native extension closure is not enough when an installed
 # ucode module is missing, mismatches its caller exports or imports a
 # source file outside the admitted image. Exercise the real compiler.
