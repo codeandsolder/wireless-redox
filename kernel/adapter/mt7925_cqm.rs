@@ -41,6 +41,13 @@ impl From<cqm::Error> for Failure {
 /// Recheck the original incarnation before any deferred upper-layer delivery.
 pub(crate) trait Observer: mt7925_offchannel::Observer {
     fn cqm(&mut self, notice: Notice) -> Result;
+
+    /// Optional original CNM residency notification on the existing
+    /// serialized MCU consumer, after dropping registry and CNM locks.
+    /// No synchronous command, blocking work, or RF admission decision.
+    /// The collector may project the receipt into its existing recorder.
+    fn cnm_observation(&mut self, _receipt: cnm_residency::Receipt) {}
+
 }
 
 pub(crate) struct Router<E, T: Send + 'static, C: Delivery<T>> {
@@ -66,8 +73,15 @@ impl<E: Observer, T: Send + 'static, C: Delivery<T>> Events for Router<E, T, C> 
             // CNM is optional diagnostics, not a command completion or RF
             // grant. Retain the original receipt under the real registry.
             // Malformed diagnostic data must not fault the baseline.
-            if let Err(error) = self.stations.observe_cnm(observation) {
-                pr_debug!("MT7925 CNM observation rejected: {:?}\n", error);
+            match self.stations.observe_cnm(observation) {
+                Ok(ingress) => {
+                    if let Some(receipt) = ingress.observed() {
+                        self.other.cnm_observation(receipt);
+                    }
+                }
+                Err(error) => {
+                    pr_debug!("MT7925 CNM observation rejected: {:?}\n", error);
+                }
             }
             return self.other.event(observation);
         }

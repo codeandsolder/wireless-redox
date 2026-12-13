@@ -615,11 +615,18 @@ fn close_reopen_reuse_and_reset_never_rebind_old_receipts() -> Result<(), String
 
 #[test]
 fn shared_telemetry_inverts_absence_without_inventing_rf_availability() -> Result<(), String> {
-    use wireless_mac80211::telemetry::{Activity, Event as Telemetry};
+    use wireless_mac80211::telemetry::{Activity, Event as Telemetry, Scope};
     let mut registry = Registry::new(EPOCH);
     let station = activate(&mut registry, 13, 30)?;
     let mut owner = Owner::new(EPOCH, CLOCK);
     let mut ingress = Sequencer::new(EPOCH, CLOCK);
+    let scope = Scope {
+        device: EPOCH.device,
+        radio: number(101)?,
+        interface: Some(number(102)?),
+        link: Some(number(30)?),
+        peer: None,
+    };
     let _binding = bind(&mut owner, &registry, station, 13, 30, &ingress)?;
     for (serial, flag, quota, expected) in [
         (1, 0, 0, Some(1)),
@@ -630,16 +637,12 @@ fn shared_telemetry_inverts_absence_without_inventing_rf_availability() -> Resul
         let mut bytes = PRESENT;
         bytes[8] = flag;
         bytes[9] = quota;
-        let receipt = check(capture(
-            &owner,
-            &registry,
-            event(&bytes),
-            check(ingress.stamp(RingKind::RxMcu, serial))?,
-        ))?
-        .ok_or("receipt")?;
-        assert_eq!(owner.observe(&registry, receipt), Ok(Update::Observed));
+        let origin = check(ingress.stamp(RingKind::RxMcu, serial))?;
+        let receipt = check(ingest(&mut owner, &registry, event(&bytes), origin))?
+            .observed()
+            .ok_or("missing receipt")?;
         assert_eq!(
-            receipt.telemetry_event(),
+            check(receipt.telemetry(scope))?.map(|sample| sample.event),
             expected.map(|state| Telemetry::State {
                 activity: Activity::Residency,
                 id: 0,
@@ -661,7 +664,7 @@ fn recorder_samples_use_original_ingress_and_never_repeat_unbound_or_duplicate_e
     let mut owner = Owner::new(EPOCH, CLOCK);
     let mut ingress = Sequencer::new(EPOCH, CLOCK);
     let scope = Scope {
-        device: number(100)?,
+        device: EPOCH.device,
         radio: number(101)?,
         interface: Some(number(102)?),
         link: Some(number(30)?),
@@ -669,38 +672,44 @@ fn recorder_samples_use_original_ingress_and_never_repeat_unbound_or_duplicate_e
     };
     let unbound = check(ingress.stamp(RingKind::RxMcu, 1))?;
     assert_eq!(
-        check(check(ingest(&mut owner, &registry, event(&ABSENT), unbound))?.telemetry(scope))?,
+        check(ingest(&mut owner, &registry, event(&ABSENT), unbound))?.observed(),
         None
     );
     let binding = bind(&mut owner, &registry, station, 13, 30, &ingress)?;
     let original = check(ingress.stamp(RingKind::RxData, 2))?;
-    let admitted = check(ingest(&mut owner, &registry, event(&ABSENT), original))?;
-    let Ingest::Observed(receipt) = admitted else {
-        return Err("missing observation".into());
-    };
+    let receipt = check(ingest(&mut owner, &registry, event(&ABSENT), original))?
+        .observed()
+        .ok_or("missing observation")?;
     assert_eq!(owner.latest(&registry, binding), Some(receipt));
     assert_eq!(
-        admitted.telemetry(Scope {
+        receipt.telemetry(Scope {
+            device: number(100)?,
+            ..scope
+        }),
+        Err(Error::Target)
+    );
+    assert_eq!(
+        receipt.telemetry(Scope {
             link: Some(number(31)?),
             ..scope
         }),
         Err(Error::Link)
     );
     assert_eq!(
-        admitted.telemetry(Scope {
+        receipt.telemetry(Scope {
             peer: Some(number(30)?),
             ..scope
         }),
         Err(Error::Link)
     );
     assert_eq!(
-        admitted.telemetry(Scope {
+        receipt.telemetry(Scope {
             interface: None,
             ..scope
         }),
         Err(Error::Link)
     );
-    let sample = check(admitted.telemetry(scope))?.ok_or("missing sample")?;
+    let sample = check(receipt.telemetry(scope))?.ok_or("missing sample")?;
     assert_eq!(sample.at, original.stamp());
     assert_eq!(sample.scope, scope);
     assert_eq!(
@@ -717,16 +726,17 @@ fn recorder_samples_use_original_ingress_and_never_repeat_unbound_or_duplicate_e
         Recorder::new(number(103)?, &mut slots[..]).map_err(|(error, _)| format!("{error:?}"))?;
     check(recorder.record(sample))?;
     assert_eq!(
-        check(check(ingest(&mut owner, &registry, event(&ABSENT), original))?.telemetry(scope))?,
+        check(ingest(&mut owner, &registry, event(&ABSENT), original))?.observed(),
         None
     );
     let mut unknown = PRESENT;
     unknown[8] = 2;
     let next = check(ingress.stamp(RingKind::RxMcu, 3))?;
-    assert_eq!(
-        check(check(ingest(&mut owner, &registry, event(&unknown), next))?.telemetry(scope))?,
-        None
-    );
+    let raw = check(ingest(&mut owner, &registry, event(&unknown), next))?
+        .observed()
+        .ok_or("unknown flag must remain an observation")?;
+    assert_eq!(raw.report().flag, 2);
+    assert_eq!(check(raw.telemetry(scope))?, None);
     assert_eq!(recorder.pop().ok_or("missing record")?.sample, sample);
     assert!(recorder.pop().is_none());
     Ok(())

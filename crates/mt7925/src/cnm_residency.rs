@@ -527,29 +527,14 @@ pub enum Ingest {
 }
 
 impl Ingest {
-    /// Optional flight-recorder sample from this newly admitted original
-    /// receipt. Unbound, unknown and duplicate observations never generate
-    /// a residency sample. No additional clock read or registry lookup.
-    ///
-    /// The caller supplies its original device/radio/interface incarnation
-    /// scope, not firmware indices. Residency is per link, not per peer.
-    /// # Errors
-    /// The scope does not name this original link or is peer-specific.
-    pub fn telemetry(self, scope: telemetry::Scope) -> Result<Option<telemetry::Sample>, Error> {
-        let Self::Observed(receipt) = self else {
-            return Ok(None);
-        };
-        if scope.interface.is_none()
-            || scope.link != Some(receipt.binding.link.incarnation)
-            || scope.peer.is_some()
-        {
-            return Err(Error::Link);
+    /// Return a newly admitted observation to the optional serialized
+    /// telemetry consumer. Unbound and duplicate events are not delivered.
+    #[must_use]
+    pub const fn observed(self) -> Option<Receipt> {
+        match self {
+            Self::Observed(receipt) => Some(receipt),
+            _ => None,
         }
-        Ok(receipt.telemetry_event().map(|event| telemetry::Sample {
-            at: receipt.received.stamp(),
-            scope,
-            event,
-        }))
     }
 }
 
@@ -581,24 +566,41 @@ impl Receipt {
         self.report
     }
 
-    /// Optional shared flight-recorder event for this observed boolean flag.
+    /// Optional shared flight-recorder sample from the original receipt.
     ///
-    /// The caller supplies its actual device/radio/interface/link scope and
-    /// the original receipt stamp, and emits only newly accepted receipts.
-    /// Unknown flags remain in the raw report, never a false residency state.
-    #[must_use = "record only qualified residency observations"]
-    pub const fn telemetry_event(self) -> Option<telemetry::Event> {
+    /// The caller resolves the actual radio and logical interface
+    /// incarnations for this receipt; a firmware BSS index is not either
+    /// identity. Emit only newly admitted receipts (from Ingest::observed).
+    /// Unknown flags remain raw, and no new clock read is required.
+    ///
+    /// # Errors
+    /// The scope names a different device, lacks the original logical link
+    /// or interface, or is peer-specific.
+    pub fn telemetry(self, scope: telemetry::Scope) -> Result<Option<telemetry::Sample>, Error> {
+        if scope.device != self.received.epoch().device {
+            return Err(Error::Target);
+        }
+        if scope.interface.is_none()
+            || scope.link != Some(self.binding.link.incarnation)
+            || scope.peer.is_some()
+        {
+            return Err(Error::Link);
+        }
         let state = match self.report.absence() {
             Absence::Present => 1,
             Absence::Absent => 0,
-            Absence::Unknown(_) => return None,
+            Absence::Unknown(_) => return Ok(None),
         };
-        Some(telemetry::Event::State {
-            activity: telemetry::Activity::Residency,
-            id: self.report.bss as u64,
-            state,
-            detail: self.report.quota as u32,
-        })
+        Ok(Some(telemetry::Sample {
+            at: self.received.stamp(),
+            scope,
+            event: telemetry::Event::State {
+                activity: telemetry::Activity::Residency,
+                id: self.report.bss as u64,
+                state,
+                detail: self.report.quota as u32,
+            },
+        }))
     }
 
     /// Raw extended ID, sequence, options, and source/destination selector.
