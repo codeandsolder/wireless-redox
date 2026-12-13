@@ -538,26 +538,45 @@ impl<C: Control> State<C> {
     // Called only after both queued work items and socket callbacks joined.
     // The closed group gate excludes normal dispatch. Retirement owns the
     // original service and its deadlines, without another lookup or socket.
-    fn stop(&mut self) -> Outcome<StopOutcome> {
+    fn stop_step(&mut self) -> Outcome<StopProgress> {
         if !self.joined || !self.engine.group.admission().drained() {
             return Err(EBUSY.into());
         }
         let Some(lane) = &mut self.engine.lane else {
-            return Ok(StopOutcome::Unstarted);
+            return Ok(StopProgress::Complete(StopOutcome::Unstarted));
         };
         let socket = self.socket.as_mut().ok_or(ENODEV)?;
+        lane.stop(
+            elapsed_ms(self.engine.epoch),
+            &mut self.engine.output,
+            |origin, bytes| socket.send_command(origin, bytes),
+        )
+        .map_err(Failure::Publish)
+    }
+
+    // Publish, but do not receive or wait. Both original firmware lanes
+    // must reach this point before either OFF response is consumed.
+    fn begin_stop(&mut self, origin: Identity) -> Outcome<()> {
+        if self.diagnostic_origin()? != origin {
+            return Err(EINVAL.into());
+        }
+        match self.stop_step()? {
+            StopProgress::Waiting => Ok(()),
+            StopProgress::Complete(_) => Err(EINVAL.into()),
+        }
+    }
+
+    fn stop(&mut self) -> Outcome<StopOutcome> {
         loop {
-            let progress = lane
-                .stop(
-                    elapsed_ms(self.engine.epoch),
-                    &mut self.engine.output,
-                    |origin, bytes| socket.send_command(origin, bytes),
-                )
-                .map_err(Failure::Publish)?;
-            if let StopProgress::Complete(outcome) = progress {
+            if let StopProgress::Complete(outcome) = self.stop_step()? {
                 return Ok(outcome);
             }
-            Self::receive_retiring(lane, socket, &mut self.receive, self.engine.epoch)?;
+            Self::receive_retiring(
+                self.engine.lane.as_mut().ok_or(ENODEV)?,
+                self.socket.as_mut().ok_or(ENODEV)?,
+                &mut self.receive,
+                self.engine.epoch,
+            )?;
         }
     }
 
@@ -769,6 +788,7 @@ pub(crate) trait Retirement: Send + Sync {
         origin: Identity,
         command: diagnostic::Command,
     ) -> Result<diagnostic::Reply>;
+    fn begin_stop(&self, origin: Identity) -> Result;
     fn stop(&self) -> Result<StopOutcome>;
     fn finish(&self) -> Result;
 }
@@ -984,6 +1004,17 @@ impl<C: Control> Retirement for Registration<C> {
                     command,
                     reason
                 );
+                EIO
+            })
+    }
+
+    fn begin_stop(&self, origin: Identity) -> Result {
+        self.worker
+            .state
+            .lock()
+            .begin_stop(origin)
+            .map_err(|reason| {
+                pr_warn!("ath12k paired WLAN OFF publication failed: {:?}\n", reason);
                 EIO
             })
     }

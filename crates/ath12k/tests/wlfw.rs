@@ -75,9 +75,10 @@ fn send(
     out: &[u8],
     now: u64,
 ) -> Result<Ticket, String> {
+    let expected = lane.boot().identity();
     check(
         lane.publish(command.0, &out[..command.1], now, |origin, bytes| {
-            assert_eq!(origin, ORIGIN);
+            assert_eq!(origin, expected);
             assert_eq!(
                 Datagram::parse(bytes).map(|d| d.header),
                 Ok(command.0.header())
@@ -155,21 +156,22 @@ fn uncertain_send_and_wrong_correlated_message_are_terminal() -> Result<(), Stri
 }
 
 fn host_pending(lane: &mut TestLane, out: &mut [u8]) -> Result<Ticket, String> {
+    let origin = lane.boot().identity();
     let command = check(lane.boot_mut().prepare_phy(out))?;
     let ticket = send(lane, command, out, 0)?;
-    check(lane.receive(ORIGIN, response(ticket, PHY), 1))?;
+    check(lane.receive(origin, response(ticket, PHY), 1))?;
     let command = check(lane.boot_mut().prepare_registration(out))?;
     let ticket = send(lane, command, out, 2)?;
-    check(lane.receive(ORIGIN, response(ticket, SUCCESS), 3))?;
+    check(lane.receive(origin, response(ticket, SUCCESS), 3))?;
     assert_eq!(lane.startup_wait(), Some(Waiting::PeerCapabilities));
     let mut slots = [None; MAX_DEVICES];
-    slots[0] = Some(ORIGIN.boot);
+    slots[0] = Some(origin.boot);
     let physical = check(Inventory::new(&slots))?;
     let mut group = check(Group::new(
         0,
         &physical,
         &[Member {
-            boot: ORIGIN.boot,
+            boot: origin.boot,
             chip_id: 0,
             wsi_index: 0,
             default_radios: NonZeroU8::MIN,
@@ -178,7 +180,7 @@ fn host_pending(lane: &mut TestLane, out: &mut [u8]) -> Result<Ticket, String> {
         }],
         false,
     ))?;
-    check(group.connect(ORIGIN))?;
+    check(group.connect(origin))?;
     check(lane.boot().observe_group(&mut group))?;
     check(group.seal())?;
     let command = check(lane.boot_mut().prepare_host(&group, HOST, out))?;
@@ -321,15 +323,19 @@ fn backlog_does_not_replace_duplicate_or_changed_payload() -> Result<(), String>
 }
 
 fn configured_lane(out: &mut [u8]) -> Result<TestLane, String> {
+    configured_lane_for(ORIGIN, out)
+}
+
+fn configured_lane_for(origin: Identity, out: &mut [u8]) -> Result<TestLane, String> {
     use wireless_ath12k::{
         qmi_download::{BoardKind, File},
         qmi_target::Image,
     };
-    let mut lane = TestLane::new(ORIGIN, POLICY);
+    let mut lane = TestLane::new(origin, POLICY);
     let host = host_pending(&mut lane, out)?;
-    check(lane.receive(ORIGIN, response(host, SUCCESS), 5))?;
+    check(lane.receive(origin, response(host, SUCCESS), 5))?;
     let Event::Memory(token) =
-        check(lane.receive(ORIGIN, indication(MessageId::REQUEST_MEMORY, MEMORY), 6))?
+        check(lane.receive(origin, indication(MessageId::REQUEST_MEMORY, MEMORY), 6))?
     else {
         return Err("missing memory request".into());
     };
@@ -344,11 +350,11 @@ fn configured_lane(out: &mut [u8]) -> Result<TestLane, String> {
             .prepare_memory(&token, Grants::Dynamic(&[grant]), out),
     )?;
     let ticket = send(&mut lane, command, out, 7)?;
-    check(lane.receive(ORIGIN, response(ticket, SUCCESS), 8))?;
-    check(lane.receive(ORIGIN, indication(MessageId::MEMORY_READY, &[]), 9))?;
+    check(lane.receive(origin, response(ticket, SUCCESS), 8))?;
+    check(lane.receive(origin, indication(MessageId::MEMORY_READY, &[]), 9))?;
     let command = check(lane.boot_mut().prepare_target(out))?;
     let ticket = send(&mut lane, command, out, 10)?;
-    check(lane.receive(ORIGIN, response(ticket, SUCCESS), 11))?;
+    check(lane.receive(origin, response(ticket, SUCCESS), 11))?;
     for (kind, bytes) in [
         (BoardKind::Regdb, vec![1, 2, 3]),
         (BoardKind::Binary, IPQ_BOARD.to_vec()),
@@ -363,22 +369,22 @@ fn configured_lane(out: &mut [u8]) -> Result<TestLane, String> {
         while lane.boot().file_active() {
             let command = check(lane.boot_mut().prepare_file(out))?;
             let ticket = send(&mut lane, command, out, 12)?;
-            check(lane.receive(ORIGIN, response(ticket, SUCCESS), 12))?;
+            check(lane.receive(origin, response(ticket, SUCCESS), 12))?;
         }
     }
     check(lane.boot_mut().skip_calibration())?;
     let command = check(lane.boot_mut().prepare_image(Image::RemoteprocM3, out))?;
     let ticket = send(&mut lane, command, out, 14)?;
-    check(lane.receive(ORIGIN, response(ticket, SUCCESS), 15))?;
+    check(lane.receive(origin, response(ticket, SUCCESS), 15))?;
     assert_eq!(lane.startup_wait(), Some(Waiting::FirmwareReady));
-    check(lane.receive(ORIGIN, indication(MessageId::FIRMWARE_READY, &[]), 16))?;
+    check(lane.receive(origin, indication(MessageId::FIRMWARE_READY, &[]), 16))?;
     assert_eq!(lane.startup_wait(), None);
     let command = check(lane.boot_mut().prepare_logging(true, out))?;
     let ticket = send(&mut lane, command, out, 17)?;
-    check(lane.receive(ORIGIN, response(ticket, SUCCESS), 18))?;
+    check(lane.receive(origin, response(ticket, SUCCESS), 18))?;
     let command = check(lane.boot_mut().prepare_configuration(out))?;
     let ticket = send(&mut lane, command, out, 19)?;
-    check(lane.receive(ORIGIN, response(ticket, SUCCESS), 20))?;
+    check(lane.receive(origin, response(ticket, SUCCESS), 20))?;
     assert_eq!(lane.boot().phase(), Phase::Mode);
     Ok(lane)
 }
@@ -592,12 +598,16 @@ impl wireless_ath12k::srng_hw::Io for CeRegisters {
 }
 
 fn running_lane(out: &mut [u8]) -> Result<TestLane, String> {
+    running_lane_for(ORIGIN, out)
+}
+
+fn running_lane_for(origin: Identity, out: &mut [u8]) -> Result<TestLane, String> {
     use wireless_ath12k::{ce_hw, qmi_wlan::OperatingMode};
-    let mut lane = configured_lane(out)?;
+    let mut lane = configured_lane_for(origin, out)?;
     let command = check(lane.boot_mut().prepare_start(OperatingMode::Normal, out))?;
     let ticket = send(&mut lane, command, out, 21)?;
-    check(lane.receive(ORIGIN, response(ticket, SUCCESS), 22))?;
-    let setup = check(ce_fixture::device_setup(ORIGIN.boot, Chip::Ipq5332))?;
+    check(lane.receive(origin, response(ticket, SUCCESS), 22))?;
+    let setup = check(ce_fixture::device_setup(origin.boot, Chip::Ipq5332))?;
     let mut slots = core::array::from_fn(|_| None);
     let mut device =
         check(check(ce_hw::DevicePlan::new(&setup))?.initialize(&mut CeRegisters, &mut slots))?;
@@ -605,7 +615,7 @@ fn running_lane(out: &mut [u8]) -> Result<TestLane, String> {
         let _ = check(device.take(check(u8::try_from(pipe))?))?;
     }
     let ready = check(device.confirm_hif_started())?;
-    check(lane.boot_mut().confirm_hif(ORIGIN, ready))?;
+    check(lane.boot_mut().confirm_hif(origin, ready))?;
     Ok(lane)
 }
 
@@ -962,5 +972,182 @@ fn empty_socket_drives_pending_work_until_quiescent_and_stop_never_advances() ->
     assert!(!check(drive_pass(&mut service, budget))?);
     assert_eq!(service.pending, 1);
     assert_eq!(service.progressed, 3);
+    Ok(())
+}
+
+// Exercise the paired owner using two complete independent WLFW startup
+// lanes, not synthetic OFF values or a duplicate implementation of advance.
+struct RetirementPairFixture {
+    lanes: [TestLane; 2],
+    wire: [Option<Header>; 2],
+    out: Vec<u8>,
+}
+
+const PEER_ORIGIN: Identity = Identity {
+    boot: BootIdentity {
+        device: NonZeroU64::MIN.saturating_add(1),
+        generation: NonZeroU64::MIN,
+    },
+    incarnation: NonZeroU64::MIN,
+    endpoint: Endpoint { node: 1, port: 4 },
+};
+
+impl RetirementPairFixture {
+    fn new() -> Result<Self, String> {
+        let mut out = vec![0; wireless_ath12k::qmi_download::MAX_DATAGRAM_BYTES];
+        let lanes = [
+            running_lane_for(ORIGIN, &mut out)?,
+            running_lane_for(PEER_ORIGIN, &mut out)?,
+        ];
+        Ok(Self {
+            lanes,
+            wire: [None; 2],
+            out,
+        })
+    }
+
+    fn publish(&mut self, member: usize, origin: Identity, deliver: bool) -> Result<(), String> {
+        use wireless_ath12k::wlfw::StopProgress;
+        let lane = &mut self.lanes[member];
+        assert_eq!(lane.diagnostic_origin(), Some(origin));
+        let frame = &mut self.wire[member];
+        assert!(frame.is_none());
+        let progress = check(lane.stop(116, &mut self.out, |actual, bytes| {
+            assert_eq!(actual, origin);
+            let datagram = Datagram::parse(bytes).map_err(|_| "invalid encoded OFF")?;
+            assert_eq!(datagram.header.message, MessageId::WLAN_MODE);
+            // Actual standard OFF request, mode 4, not a local flag.
+            assert_eq!(&datagram.payload[..7], &[1, 4, 0, 4, 0, 0, 0]);
+            *frame = Some(datagram.header);
+            if deliver {
+                Ok(())
+            } else {
+                Err("uncertain send")
+            }
+        }))?;
+        assert_eq!(progress, StopProgress::Waiting);
+        Ok(())
+    }
+
+    fn acknowledge(
+        &mut self,
+        member: usize,
+        origin: Identity,
+        accept: bool,
+    ) -> Result<wireless_ath12k::firmware_boot::Off, String> {
+        use wireless_ath12k::wlfw::{StopOutcome, StopProgress};
+        // Both independently encoded requests must be on the wire already.
+        assert!(self.wire.iter().all(Option::is_some));
+        let lane = &mut self.lanes[member];
+        let header = self.wire[member].ok_or("OFF not published")?;
+        let payload = if accept {
+            SUCCESS
+        } else {
+            &[2, 4, 0, 1, 0, 1, 0]
+        };
+        check(lane.receive_stopping(
+            origin,
+            Datagram {
+                header: Header {
+                    kind: Kind::Response,
+                    ..header
+                },
+                payload,
+            },
+            117,
+        ))?;
+        let StopProgress::Complete(StopOutcome::Off(off)) =
+            check(lane.stop(118, &mut self.out, |_, _| Err("duplicate OFF")))?
+        else {
+            return Err("missing OFF".into());
+        };
+        Ok(off)
+    }
+}
+
+#[test]
+fn paired_retirement_publishes_both_actual_off_commands_before_receiving() -> Result<(), String> {
+    use core::cell::RefCell;
+    use wireless_ath12k::wlfw::PairedStop;
+    let fixture = RefCell::new(RetirementPairFixture::new()?);
+    let members = [(ORIGIN, Chip::Ipq5332), (PEER_ORIGIN, Chip::Ipq5332)];
+    let mut pair = PairedStop::new(members).ok_or("invalid pair")?;
+    let off = check(pair.advance(
+        |member, origin| fixture.borrow_mut().publish(member, origin, true),
+        |member, origin| fixture.borrow_mut().acknowledge(member, origin, true),
+    ))?;
+    assert_eq!(off.map(|off| off.identity()), [ORIGIN, PEER_ORIGIN]);
+    assert_eq!(pair.receipts(), Some(off));
+    assert_eq!(
+        check(pair.advance(
+            |_, _| Err("duplicate publication"),
+            |_, _| Err("duplicate receipt")
+        ))?,
+        off
+    );
+    Ok(())
+}
+
+#[test]
+fn paired_retirement_preserves_peer_receipt_after_rejected_off_without_resending()
+-> Result<(), String> {
+    use core::cell::RefCell;
+    use wireless_ath12k::wlfw::{PairedStop, PairedStopError};
+    let fixture = RefCell::new(RetirementPairFixture::new()?);
+    let mut pair = PairedStop::new([(ORIGIN, Chip::Ipq5332), (PEER_ORIGIN, Chip::Ipq5332)])
+        .ok_or("invalid pair")?;
+    let result = pair.advance(
+        |member, origin| fixture.borrow_mut().publish(member, origin, true),
+        |member, origin| {
+            fixture
+                .borrow_mut()
+                .acknowledge(member, origin, member == 1)
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(PairedStopError::Receive { member: 0, .. })
+    ));
+    assert_eq!(pair.receipts(), None);
+    assert_eq!(pair.acknowledgement(0), None);
+    assert_eq!(
+        pair.acknowledgement(1).map(|off| off.identity()),
+        Some(PEER_ORIGIN)
+    );
+    assert_eq!(
+        pair.advance(
+            |_, _| Err("duplicate publication"),
+            |_, _| Err("duplicate receive")
+        ),
+        Err(PairedStopError::Incomplete)
+    );
+    Ok(())
+}
+
+#[test]
+fn paired_retirement_uncertain_second_publication_never_manufactures_receipts() -> Result<(), String>
+{
+    use core::cell::RefCell;
+    use wireless_ath12k::wlfw::{PairedStop, PairedStopError};
+    let fixture = RefCell::new(RetirementPairFixture::new()?);
+    let mut pair = PairedStop::new([(ORIGIN, Chip::Ipq5332), (PEER_ORIGIN, Chip::Ipq5332)])
+        .ok_or("invalid pair")?;
+    let result = pair.advance(
+        |member, origin| fixture.borrow_mut().publish(member, origin, member == 0),
+        |_, _| Err("unexpected receive".to_owned()),
+    );
+    assert!(matches!(
+        result,
+        Err(PairedStopError::Publish { member: 1, .. })
+    ));
+    assert!(pair.started());
+    assert_eq!(pair.receipts(), None);
+    assert_eq!(
+        pair.advance(
+            |_, _| Err("duplicate publication"),
+            |_, _| Err("duplicate receive")
+        ),
+        Err(PairedStopError::Incomplete)
+    );
     Ok(())
 }

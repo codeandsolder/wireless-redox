@@ -152,6 +152,115 @@ pub enum StopProgress {
     Complete(StopOutcome),
 }
 
+/// Failure of the one-shot retirement of an original firmware pair.
+#[derive(Debug, Eq, PartialEq)]
+pub enum PairedStopError<E> {
+    /// A previous attempt did not produce both original acknowledgements.
+    Incomplete,
+    /// The original OFF publication failed, possibly after reaching firmware.
+    Publish {
+        /// Original physical member index.
+        member: usize,
+        /// Original publication error.
+        error: E,
+    },
+    /// An original OFF reply failed or expired.
+    Receive {
+        /// Original physical member index.
+        member: usize,
+        /// Original receive error.
+        error: E,
+    },
+    /// A reply did not belong to the originally selected physical member.
+    Identity {
+        /// Original physical member index.
+        member: usize,
+    },
+}
+
+/// Retirement of the original paired WLFW lanes. Both commands are sent
+/// before awaiting either response. No DMA ownership is released by OFF.
+#[derive(Debug)]
+pub struct PairedStop {
+    members: [(Identity, crate::ce_hw::Chip); 2],
+    started: bool,
+    off: [Option<firmware_boot::Off>; 2],
+}
+
+impl PairedStop {
+    /// Bind two distinct, original service incarnations and device boots.
+    #[must_use]
+    pub fn new(members: [(Identity, crate::ce_hw::Chip); 2]) -> Option<Self> {
+        let [left, right] = members.map(|(origin, _)| origin);
+        if left.boot == right.boot || left.endpoint == right.endpoint {
+            return None;
+        }
+        Some(Self {
+            members,
+            started: false,
+            off: [None; 2],
+        })
+    }
+
+    /// Whether publication has been attempted, even if delivery was uncertain.
+    #[must_use]
+    pub const fn started(&self) -> bool {
+        self.started
+    }
+
+    /// Both original OFF acknowledgements; partial retirement is not a pair.
+    #[must_use]
+    pub const fn receipts(&self) -> Option<[firmware_boot::Off; 2]> {
+        match self.off {
+            [Some(left), Some(right)] => Some([left, right]),
+            _ => None,
+        }
+    }
+
+    /// One member's retained acknowledgement, including after a peer failure.
+    #[must_use]
+    pub fn acknowledgement(&self, member: usize) -> Option<firmware_boot::Off> {
+        self.off.get(member).copied().flatten()
+    }
+
+    /// Publish on both original joined lanes before consuming either reply.
+    /// Continue collecting the other already-published reply on receive error;
+    /// never publish a second time after a partial or uncertain attempt.
+    /// # Errors
+    /// A publication, acknowledgement, identity, or incomplete-attempt error.
+    pub fn advance<E>(
+        &mut self,
+        mut publish: impl FnMut(usize, Identity) -> Result<(), E>,
+        mut receive: impl FnMut(usize, Identity) -> Result<firmware_boot::Off, E>,
+    ) -> Result<[firmware_boot::Off; 2], PairedStopError<E>> {
+        if self.started {
+            return self.receipts().ok_or(PairedStopError::Incomplete);
+        }
+        self.started = true;
+        for (member, (origin, _)) in self.members.into_iter().enumerate() {
+            publish(member, origin).map_err(|error| PairedStopError::Publish { member, error })?;
+        }
+        let mut failure = None;
+        for (member, (origin, chip)) in self.members.into_iter().enumerate() {
+            let error = match receive(member, origin) {
+                Ok(off) if off.identity() == origin && off.chip() == chip => {
+                    self.off[member] = Some(off);
+                    continue;
+                }
+                Ok(_) => PairedStopError::Identity { member },
+                Err(error) => PairedStopError::Receive { member, error },
+            };
+            if failure.is_none() {
+                failure = Some(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        self.receipts().ok_or(PairedStopError::Incomplete)
+    }
+}
+
 /// Original native boot and its single deadline-qualified command lane.
 #[derive(Debug)]
 pub struct Lane<B> {

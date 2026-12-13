@@ -19,7 +19,7 @@ use wireless_ath12k::{
     platform_lifecycle::Inventory,
     qmi::diagnostic::{Command, PeerMlo, ReadResult, RegisterWord, Reply, TqmPrefetch},
     qmi_session::Identity,
-    wlfw::StopOutcome,
+    wlfw::{PairedStop, StopOutcome},
 };
 
 use super::{
@@ -523,6 +523,16 @@ impl<'a, P: htc::Protocol> Pair<'a, P> {
         fence::observe_group_reo_cache_block(self.resources(), self.firmware())
     }
 
+    fn publish_off(&self, member: usize, origin: Identity) -> Result {
+        self.powered()?;
+        self.members
+            .get(member)
+            .ok_or(EINVAL)?
+            .begin_stop_wlan(origin)?;
+        pr_info!("Wave7 paired WLAN OFF published: member={}\n", member);
+        self.powered()
+    }
+
     fn off(&self, member: usize, origin: Identity) -> Result<Off> {
         self.powered()?;
         let StopOutcome::Off(off) = self.members.get(member).ok_or(EINVAL)?.stop_wlan()? else {
@@ -551,19 +561,16 @@ pub(crate) struct Owner {
     cache_prepare_deadline: Option<u64>,
     cache_probe: Option<KBox<wireless_ath12k::reo::CacheProbe<Error>>>,
     cache_recheck_failure: Option<Error>,
-    #[cfg(wireless_redox_powered_idle_trial)]
-    early_gates: [Option<wireless_ath12k::qmi::diagnostic::PreResetPair>; 3],
-    #[cfg(wireless_redox_powered_idle_trial)]
-    early_gate_attempted: bool,
-    off_started: bool,
-    off: [Option<Off>; 2],
+    off: PairedStop,
+    post_off_failure: Option<Error>,
 }
 
 impl Owner {
     pub(crate) fn new<P: htc::Protocol>(pair: &Pair<'_, P>) -> Result<Self> {
+        let origins = pair.origins()?;
         Ok(Self {
             inventory: pair.inventory,
-            origins: pair.origins()?,
+            origins,
             prefetch_baseline: false,
             prefetch_attempted: 0,
             prefetch: None,
@@ -572,12 +579,11 @@ impl Owner {
             cache_prepare_deadline: None,
             cache_probe: None,
             cache_recheck_failure: None,
-            #[cfg(wireless_redox_powered_idle_trial)]
-            early_gates: [None; 3],
-            #[cfg(wireless_redox_powered_idle_trial)]
-            early_gate_attempted: false,
-            off_started: false,
-            off: [None, None],
+            off: PairedStop::new(core::array::from_fn(|member| {
+                (origins[member], CHIPS[member])
+            }))
+            .ok_or(EINVAL)?,
+            post_off_failure: None,
         })
     }
 
@@ -793,7 +799,7 @@ impl Owner {
         if let Some(reason) = self.cache_recheck_failure {
             return Err(reason);
         }
-        if self.off_started {
+        if self.off.started() {
             return Err(EBUSY);
         }
         self.hold_peers(pair)?;
@@ -901,35 +907,8 @@ impl Owner {
         Ok(())
     }
 
-    /// The live firmware lane is available only before that member's OFF.
-    #[cfg(wireless_redox_powered_idle_trial)]
-    #[inline(never)]
-    fn verify_early_member<P: htc::Protocol>(
-        &self,
-        pair: &Pair<'_, P>,
-        member: usize,
-        origin: Identity,
-    ) -> Result {
-        for receipt in self.early_gates {
-            let receipt = receipt.ok_or(EBUSY)?;
-            let actual = pair.read(member, origin, receipt.gate.register())?;
-            pr_info!(
-                "Wave7 early pre-OFF: gate={:?} member={} held={:#x} observed={:#x}\n",
-                receipt.gate,
-                member,
-                receipt.held[member],
-                actual
-            );
-            if actual != receipt.held[member] {
-                return Err(EBUSY);
-            }
-        }
-        Ok(())
-    }
-
-    // Only the selected radio still has a live command lane after the
-    // first OFF. Verify its original RXDMA and TQM fetch controls directly
-    // rather than inferring them from the other member's host mapping.
+    // Verify the original firmware-visible RXDMA and TQM controls on
+    // each member while both joined service lanes still respond.
     #[inline(never)]
     fn verify_peer_member<P: htc::Protocol>(
         &self,
@@ -960,13 +939,8 @@ impl Owner {
     #[inline(never)]
     pub(crate) fn stop<P: htc::Protocol>(&mut self, pair: &Pair<'_, P>) -> Result<[Off; 2]> {
         self.matches(pair)?;
-        if !self.off_started {
-            #[cfg(wireless_redox_powered_idle_trial)]
-            if self.early_gates.iter().any(Option::is_none) {
-                return Err(EBUSY);
-            }
-            // Never bypass an incomplete or failed reversible diagnostic,
-            // including by making further gate writes after a failed one.
+        if !self.off.started() {
+            // Never bypass an incomplete or failed reversible diagnostic.
             if let Some(reason) = self.cache_recheck_failure {
                 return Err(reason);
             }
@@ -981,26 +955,28 @@ impl Owner {
             }
             self.hold_peers(pair)?;
             self.verify_cache_restored(pair)?;
-            self.off_started = true;
-        }
-        for (member, origin) in self.origins.into_iter().enumerate() {
-            self.host_held(pair)?;
-            if self.off[member].is_none() {
-                #[cfg(wireless_redox_powered_idle_trial)]
-                self.verify_early_member(pair, member, origin)?;
+            for (member, origin) in self.origins.into_iter().enumerate() {
                 self.verify_peer_member(pair, member, origin)?;
-                #[cfg(wireless_redox_powered_idle_trial)]
-                if member == 0 {
-                    pair.firmware_snapshot("before-first-off", self.origins[1])?;
-                }
-                self.off[member] = Some(pair.off(member, origin)?);
-                #[cfg(wireless_redox_powered_idle_trial)]
-                if member == 0 {
-                    pair.firmware_snapshot("after-first-off", self.origins[1])?;
-                }
             }
             self.host_held(pair)?;
         }
+        // Firmware owns PHY resets and the peer doorbell recipes while
+        // WLAN is running. Publish both OFF commands without waiting for
+        // or re-observing the survivor between them. The original host
+        // allocations stay retained, and any post-OFF change still fails.
+        self.off
+            .advance(
+                |member, origin| pair.publish_off(member, origin),
+                |member, origin| {
+                    let off = pair.off(member, origin)?;
+                    pr_info!("Wave7 paired WLAN OFF acknowledged: member={}\n", member);
+                    Ok(off)
+                },
+            )
+            .map_err(|error| {
+                pr_warn!("Wave7 paired WLAN OFF failed: {:?}\n", error);
+                EBUSY
+            })?;
         self.verify_after_off(pair)
     }
 
@@ -1008,11 +984,25 @@ impl Owner {
     /// gates during later powered stages. RXDMA cannot be sampled after OFF.
     #[inline(never)]
     pub(crate) fn verify_after_off<P: htc::Protocol>(
-        &self,
+        &mut self,
         pair: &Pair<'_, P>,
     ) -> Result<[Off; 2]> {
+        if let Some(reason) = self.post_off_failure {
+            return Err(reason);
+        }
+        let result = self.observe_after_off(pair);
+        if let Err(reason) = result {
+            // A later matching register value cannot restore authority
+            // after the original powered admission was observed to break.
+            self.post_off_failure = Some(reason);
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn observe_after_off<P: htc::Protocol>(&self, pair: &Pair<'_, P>) -> Result<[Off; 2]> {
         self.matches(pair)?;
-        let off = [self.off[0].ok_or(EINVAL)?, self.off[1].ok_or(EINVAL)?];
+        let off = self.off.receipts().ok_or(EINVAL)?;
         self.prefetch
             .as_ref()
             .ok_or(EINVAL)?
@@ -1098,7 +1088,7 @@ impl PoweredStops {
     #[inline(never)]
     fn observe_early_gates<P: htc::Protocol>(&self, pair: &Pair<'_, P>, phase: &str) -> Result {
         self.pre_off.matches(pair)?;
-        if self.pre_off.off_started {
+        if self.pre_off.off.started() {
             return Err(EBUSY);
         }
         for (member, origin) in self.pre_off.origins.into_iter().enumerate() {
@@ -1141,7 +1131,7 @@ impl PoweredStops {
     ) -> Result {
         use wireless_ath12k::qmi::diagnostic::PredicateSample;
         self.pre_off.matches(pair)?;
-        if self.pre_off.off_started {
+        if self.pre_off.off.started() {
             return Err(EBUSY);
         }
         for (member, origin) in self.pre_off.origins.into_iter().enumerate() {
@@ -1169,7 +1159,7 @@ impl PoweredStops {
     fn observe_mxi<P: htc::Protocol>(&self, pair: &Pair<'_, P>, phase: &str) -> Result {
         use wireless_ath12k::qmi::diagnostic::{MxiInterface, MxiSample};
         self.pre_off.matches(pair)?;
-        if self.pre_off.off_started {
+        if self.pre_off.off.started() {
             return Err(EBUSY);
         }
         for (member, origin) in self.pre_off.origins.into_iter().enumerate() {
@@ -1202,7 +1192,7 @@ impl PoweredStops {
     fn observe_wsi<P: htc::Protocol>(&self, pair: &Pair<'_, P>, phase: &str) -> Result {
         use wireless_ath12k::qmi::diagnostic::WsiInterruptSample;
         self.pre_off.matches(pair)?;
-        if self.pre_off.off_started {
+        if self.pre_off.off.started() {
             return Err(EBUSY);
         }
         for (member, (origin, chip)) in self.pre_off.origins.into_iter().zip(CHIPS).enumerate() {
@@ -1238,83 +1228,6 @@ impl PoweredStops {
         self.observe_mxi(pair, phase)
     }
 
-    /// Exercise an early hardware gate on the original parked pair.
-    /// The stage-one shadow update and stage-two reset/master-sync
-    /// sequence are deliberately not reproduced by these controls.
-    #[cfg(wireless_redox_powered_idle_trial)]
-    #[inline(never)]
-    fn hold_early_gate<P: htc::Protocol>(
-        &mut self,
-        pair: &Pair<'_, P>,
-        slot: usize,
-        gate: wireless_ath12k::qmi::diagnostic::PreResetGate,
-    ) -> Result {
-        use wireless_ath12k::qmi::diagnostic::{PreResetPair, PreResetPairError};
-        self.pre_off.matches(pair)?;
-        let origins = self.pre_off.origins;
-        let result = PreResetPair::hold(
-            gate,
-            |register| {
-                self.pre_off.host_held(pair).inspect_err(|error| {
-                    pr_warn!(
-                        "Wave7 early gate host hold: gate={:?} error={:?}\n",
-                        gate,
-                        error
-                    );
-                })?;
-                // Check all previously held controls during each paired observation.
-                for receipt in self.pre_off.early_gates.into_iter().flatten() {
-                    for (member, origin) in origins.into_iter().enumerate() {
-                        let actual = pair.read(member, origin, receipt.gate.register())?;
-                        if actual != receipt.held[member] {
-                            pr_warn!(
-                                "Wave7 earlier gate mismatch: active={:?} held_gate={:?} member={} expected={:#x} observed={:#x}\n",
-                                gate,
-                                receipt.gate,
-                                member,
-                                receipt.held[member],
-                                actual
-                            );
-                            return Err(EBUSY);
-                        }
-                    }
-                }
-                Ok([
-                    pair.read(0, origins[0], register)?,
-                    pair.read(1, origins[1], register)?,
-                ])
-            },
-            |member, command| {
-                pr_info!(
-                    "Wave7 early gate write: gate={:?} member={} word={:#x}\n",
-                    gate,
-                    member,
-                    command.word()
-                );
-                pair.write(member, origins[member], Command::PreReset(command))
-            },
-        );
-        pr_info!(
-            "Wave7 early hardware gate: gate={:?} result={:?}\n",
-            gate,
-            result
-        );
-        if result.is_err() {
-            // Capture the interrupt state only after the gate has failed.
-            // Do not lengthen the successful gate-to-gate interval or replace
-            // the original failure with a secondary diagnostic error.
-            if let Err(error) = self.observe_wsi(pair, "early-gate-failed") {
-                pr_warn!("Wave7 WSI failure observation unavailable: {:?}\n", error);
-            }
-        }
-        let held = result.map_err(|reason| match reason {
-            PreResetPairError::Access { error, .. } => error,
-            _ => EIO,
-        })?;
-        self.pre_off.early_gates[slot] = Some(held);
-        self.pre_off.matches(pair)
-    }
-
     /// Reversible cache diagnostic on the same retained powered-stop
     /// cursor. Preserve both original host-source plans before issuing
     /// any diagnostic gate writes, and never permit a failed probe to
@@ -1335,17 +1248,7 @@ impl PoweredStops {
         #[cfg(wireless_redox_powered_idle_trial)]
         {
             self.observe_firmware_state(pair, "after-cache-restore")?;
-            use wireless_ath12k::qmi::diagnostic::PreResetGate;
-            if self.pre_off.off_started || self.pre_off.early_gate_attempted {
-                return Err(EBUSY);
-            }
-            self.pre_off.early_gate_attempted = true;
-            self.hold_early_gate(pair, 0, PreResetGate::Dmac)?;
-            self.observe_firmware_state(pair, "after-stage-zero")?;
-            self.hold_early_gate(pair, 1, PreResetGate::PmacBit12)?;
-            self.observe_firmware_state(pair, "after-pmac-bit12")?;
-            self.hold_early_gate(pair, 2, PreResetGate::WsibPause)?;
-            self.observe_firmware_state(pair, "after-wsib-pause")?;
+            pair.firmware_snapshot("before-paired-off", self.pre_off.origins[1])?;
         }
         Ok(receipts)
     }

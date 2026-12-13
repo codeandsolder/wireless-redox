@@ -215,6 +215,14 @@ impl<P: htc::Protocol> JoinedMember<'_, P> {
         hif.take_host_destination_stop()
     }
 
+    /// Publish the original joined WLAN OFF without waiting for its reply.
+    pub(crate) fn begin_stop_wlan(&self, origin: wireless_ath12k::qmi_session::Identity) -> Result {
+        if origin != self.diagnostic_origin()? {
+            return Err(EINVAL);
+        }
+        self.service.begin_stop(origin)
+    }
+
     /// Advance the original WLAN retirement lane, retaining its exact
     /// service and OFF witness across retries. An unstarted WLAN mode
     /// does not prove that earlier firmware memory activity was absent.
