@@ -44,13 +44,13 @@ if [[ ${1:-} == --module-package-dependencies && $# == 4 ]]; then
     ' "$work/index.txt" > "$work/missing.txt"
     "$apk" adbgen "$work/missing.txt" > "$work/missing.adb"
     mkdir "$work/missing"
-    if solve_module_package_dependencies "$apk" "$work/missing.adb" "$work/keys" \
+    if solve_package_dependencies "$apk" "$work/missing.adb" "$work/keys" \
         "$work/installed-identities" "$arch" "$work/missing" "$graph" "$work/rejected.json" \
         > "$work/rejected.log" 2>&1; then
         echo 'A missing cross-package module dependency was accepted' >&2
         exit 1
     fi
-    rg -Fq 'module package dependency missing: kmod-qrtr-mhi -> kmod-mhi-bus' "$work/rejected.log"
+    rg -Fq 'package dependency missing: kmod-qrtr-mhi -> kmod-mhi-bus' "$work/rejected.log"
     # Exercise the original solver's versioned virtual provider selection;
     # do not require a literal dependency on the concrete package name.
     mhi_version=$(awk -F '\t' '$1=="kmod-mhi-bus" {print $2}' "$work/installed-identities")
@@ -67,7 +67,7 @@ if [[ ${1:-} == --module-package-dependencies && $# == 4 ]]; then
     ' "$work/index.txt" > "$work/virtual.txt"
     "$apk" adbgen "$work/virtual.txt" > "$work/virtual.adb"
     mkdir "$work/virtual"
-    solve_module_package_dependencies "$apk" "$work/virtual.adb" "$work/keys" \
+    solve_package_dependencies "$apk" "$work/virtual.adb" "$work/keys" \
         "$work/installed-identities" "$arch" "$work/virtual" "$graph" "$work/virtual.json"
     cmp "$work/report.json" "$work/virtual.json"
     # The linked digest must be the exact payload digest, not only the

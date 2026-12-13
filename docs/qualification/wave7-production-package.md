@@ -138,6 +138,45 @@ Independent signed wpad (18 APKs, 3 scripts) and wifi-scripts (24 APKs,
 neither requires the other. The wpad executable remains byte-identical.
 No hardware activity is needed for these checks.
 
+## Userspace APK dependency closure
+
+The production gate now uses the same exact-version APK dependency
+solver as the linked kernel module gate. Each observed userspace loader
+scope is resolved to the actual signed APK file owners; direct DT_NEEDED
+entries are checked against the target loader's resolution, including
+libraries loaded by runtime extensions and symlink targets. Wireless
+script dependencies are derived from the actual compiler input paths.
+Each owner is solved in a new empty APK database against only the exact
+authenticated installed APK versions. For userspace, the actual musl
+loader's owner (libc) and its dependency closure form the explicit
+essential runtime baseline; libgcc is a constituent of that baseline.
+No unrelated image package is seeded. The kernel solve has no baseline.
+
+The original 129-package retained set is rejected for the genuine
+wpad to wifi-scripts dependency. Replaying the actual OpenWrt package
+rules with merged #82, replacing only the three corrected APKs in a
+private signed test repository, and installing that exact 129-package
+set yields 125 observed owned paths, 374 edges (316 ELF, 42 script,
+16 symlink) and 69 independent owner solves, all passing. The original
+65-edge/36-owner kernel regression still passes, including missing
+dependency and versioned virtual-provider tests. This is coverage of
+the observed loader and compiler scopes, not a proof of arbitrary
+runtime dlopen behavior; libss remains explicitly unexercised. The
+separate standalone hostap package tests continue to exercise actual
+target loader and compiler behavior. Historical coldboot image
+admission remains unchanged.
+
+The reconciled production integration revision
+0f28de79cd1b4bbb7d911fcb17a4db3b1fc44a1e passed a fresh package/target
+metadata scan and the existing full Kconfig profile regression with
+the retained feed revisions. Unrelated upstream feed recursion
+diagnostics (qt5base-gui, fwknopd, squeezelite-custom) did not prevent
+the selected Wave7 configurations from resolving. Production metadata
+selects corrected hostapd-common r11/wifi-scripts r6, both RF modes,
+the native module and PPE, and managed sccache. No firmware image was
+built from the still-incomplete driver pin. Evidence:
+admissions/wave7-production-profile-20261213-7d21/.
+
 ## Linked module and APK dependency closure
 
 An image-wide ELF closure can hide undeclared package dependencies: a

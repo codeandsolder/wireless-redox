@@ -262,6 +262,9 @@ wave7_preflight() (
             "$(cat "$kernel/include/config/kernel.release")" "$(cat "$kernel/.vermagic")"
         uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" \
             "$image_root" "$evidence/package/selected-packages" "$work/userspace-elf-closure.json"
+        bash -c 'source "$1"; shift; check_userspace_package_dependencies "$@"' \
+            sh "$scripts/wave7-production-package.sh" "$apk" "$image_root" "$work/repo" "$work/keys" \
+            "$work" "$arch" "$work/userspace-elf-closure.json" "$work/userspace-package-dependencies.json"
         cmp -s "$wireless_apk" "$work/repo/${wireless_apk##*/}"
         cmp -s "$binary" "$image_root/usr/sbin/wpad"
         for applet in hostapd wpa_supplicant; do
@@ -414,7 +417,7 @@ wave7_preflight() (
         cp "$work/inputs.sha256" "$work/repository.sha256" "$work/userspace-elf-closure.json" \
             "$work/wpad.metadata" "$work/common.metadata" "$work/wpad.elf" \
             "$work/runtime-packages" "$work/runtime-package-names" "$work/solved-userspace-closure.json" \
-            "$work/hostap-standalone-packages.json" \
+            "$work/hostap-standalone-packages.json" "$work/userspace-package-dependencies.json" \
             "$work/hostapd.version" "$work/supplicant.version" "$work/iw.version" \
             "$work/runtime-libraries" "$work/nand/metadata.json" "$work/nand/root.list" \
             "$evidence/"

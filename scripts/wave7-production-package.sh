@@ -217,6 +217,8 @@ module_package_graph() (
         then error("linked module lacks exact signed package owner")
         else . end |
         {
+            owners: ($rows|map(.package)|unique),
+            baseline: [],
             modules: [$modules | to_entries[] | .key as $name |
                 $files[.value.filename] + {module:$name}] | sort_by(.package,.module),
             edges: ([$modules | to_entries[] | .key as $name | .value as $module |
@@ -236,9 +238,10 @@ module_package_graph() (
 # alternatives and virtual provides), not a parallel package grammar.
 # The index must contain exactly the authenticated installed archives,
 # not a second version or unrelated available provider.
-solve_module_package_dependencies() (
+solve_package_dependencies() (
     local apk=$1 index=$2 keys=$3 identities=$4 arch=$5 work=$6 graph=$7 report=$8
-    local owner version
+    local owner version name
+    local -a baseline=()
     mkdir "$work/empty-root" || return 1
     local -a solver=("$apk" --allow-untrusted --network=no --logfile=no
         --keys-dir "$keys" --root "$work/empty-root" --arch "$arch"
@@ -249,15 +252,24 @@ solve_module_package_dependencies() (
     jq -e --rawfile identities "$identities" '
         ($identities | split("\n") | map(select(length>0)|split("\t")) |
             map({key:.[0],value:.[1]}) | from_entries) as $versions |
-        all(.modules[]; $versions[.package]!=null)
-    ' "$graph" >/dev/null || fail 'module package owner absent from authenticated inventory'
-    jq -r '[.modules[].package] | unique[]' "$graph" > "$work/consumers" || return 1
+        (.owners + .baseline) as $owners |
+        all($owners[]; $versions[.]!=null) and
+        all(.edges[]; (.consumer as $c | $owners|index($c)!=null) and
+                      (.provider as $p | $owners|index($p)!=null))
+    ' "$graph" >/dev/null || fail 'package graph owner absent from authenticated inventory'
+    jq -r '.baseline[]' "$graph" > "$work/baseline" || return 1
+    while IFS= read -r name; do
+        version=$(awk -F '\t' -v owner="$name" '$1==owner {print $2; n++} END {exit n!=1}' "$identities") ||
+            fail "ambiguous baseline package $name"
+        baseline+=("$name=$version")
+    done < "$work/baseline"
+    jq -r '.owners | unique[]' "$graph" > "$work/consumers" || return 1
     : > "$work/solutions.jsonl"
     while IFS= read -r owner; do
         version=$(awk -F '\t' -v owner="$owner" '$1==owner {print $2; n++} END {exit n!=1}' "$identities") ||
             fail "ambiguous installed consumer $owner"
-        "${solver[@]}" query --recursive --fields name,version --format json "$owner=$version" \
-            > "$work/solution.json" || fail "cannot solve module owner $owner"
+        "${solver[@]}" query --recursive --fields name,version --format json "${baseline[@]}" "$owner=$version" \
+            > "$work/solution.json" || fail "cannot solve package owner $owner"
         jq -e --arg owner "$owner" --arg version "$version" --slurpfile graph "$graph" \
             --rawfile identities "$identities" '
             ($identities | split("\n") | map(select(length>0)|split("\t")) |
@@ -275,37 +287,55 @@ solve_module_package_dependencies() (
                 select($solved|index($provider)==null) |
                 .consumer+" -> "+.provider] | unique) as $missing |
             if ($missing|length)>0 then
-                error("module package dependency missing: "+($missing|join(", "))+
+                error("package dependency missing: "+($missing|join(", "))+
                     " (standalone solve of "+$owner+")")
             else {consumer:$owner, required_providers:$required, selected:(sort_by(.name))}
             end
         ' "$work/solution.json" >> "$work/solutions.jsonl" ||
-            fail "module owner dependency closure rejected: $owner"
+            fail "package owner dependency closure rejected: $owner"
     done < "$work/consumers"
     jq --slurpfile solutions "$work/solutions.jsonl" \
         '. + {solutions:$solutions}' "$graph" > "$report" || return 1
 )
 
-check_module_package_dependencies() (
-    local apk=$1 repo=$2 keys=$3 scratch=$4 arch=$5 closure=$6 report=$7
-    local work="$scratch/module-package-solve" name version
+check_package_dependencies() (
+    local apk=$1 repo=$2 keys=$3 scratch=$4 arch=$5 work=$6 report=$7
+    local name version
     local -a archives=()
-    mkdir "$work" || return 1
-    module_package_graph "$closure" "$scratch/kernel-payload.expected" > "$work/graph.json" || return 1
     while IFS=$'\t' read -r name version _; do
         archives+=("$repo/$name-$version.apk")
     done < "$scratch/installed-identities"
-    (( ${#archives[@]} > 0 )) || fail 'no authenticated APKs for module solver'
+    (( ${#archives[@]} > 0 )) || fail 'no authenticated APKs for dependency solver'
     sha256sum -c --quiet "$scratch/installed-archives.sha256" ||
-        fail 'authenticated APK inputs changed before module dependency solve'
+        fail 'authenticated APK inputs changed before dependency solve'
     "$apk" --keys-dir "$keys" --network=no --logfile=no mkndx \
         --output "$work/packages.adb" "${archives[@]}" > "$work/index.log" || return 1
-    solve_module_package_dependencies "$apk" "$work/packages.adb" "$keys" \
+    solve_package_dependencies "$apk" "$work/packages.adb" "$keys" \
         "$scratch/installed-identities" "$arch" "$work" "$work/graph.json" "$report" || return 1
     sha256sum -c --quiet "$scratch/installed-archives.sha256" ||
-        fail 'authenticated APK inputs changed during module dependency solve'
-    jq -r '"All "+(.edges|length|tostring)+" linked module dependencies covered; "+
+        fail 'authenticated APK inputs changed during dependency solve'
+    jq -r '"All "+(.edges|length|tostring)+" concrete dependency edges covered; "+
         (.solutions|length|tostring)+" independent APK owner solves"' "$report"
+)
+
+check_module_package_dependencies() (
+    local apk=$1 repo=$2 keys=$3 scratch=$4 arch=$5 closure=$6 report=$7
+    local work="$scratch/module-package-solve"
+    mkdir "$work" || return 1
+    module_package_graph "$closure" "$scratch/kernel-payload.expected" > "$work/graph.json" || return 1
+    check_package_dependencies "$apk" "$repo" "$keys" "$scratch" "$arch" "$work" "$report"
+)
+
+check_userspace_package_dependencies() (
+    local apk=$1 root=$2 repo=$3 keys=$4 scratch=$5 arch=$6 closure=$7 report=$8
+    local work="$scratch/userspace-package-solve" scripts
+    scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+    mkdir "$work" || return 1
+    sha256sum -c --quiet "$scratch/installed-archives.sha256" ||
+        fail 'authenticated APK inputs changed before userspace graph construction'
+    uv run --offline --no-project python -B "$scripts/wave7-userspace-closure.py" package-graph \
+        "$root" "$closure" "$apk" "$repo" "$scratch/installed-identities" "$work/graph.json" || return 1
+    check_package_dependencies "$apk" "$repo" "$keys" "$scratch" "$arch" "$work" "$report"
 )
 
 # OpenWrt installs from an APK index. apk-tools 3.0.5 stores the first

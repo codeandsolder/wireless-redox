@@ -373,7 +373,114 @@ def audit(root: Path, required: set[str], scratch: Path, selected: Iterable[str]
     return report
 
 
+def package_graph(root: Path, report: dict, apk: Path, repo: Path,
+                  identities: Path) -> dict:
+    """Bind concrete loader/compiler edges to authenticated APK payload owners.
+
+    The caller has already checked the installed APK identities and signatures
+    and hashes the same archives before and after this audit. Only an observed
+    loader scope is used for DT_NEEDED resolution; no SONAME-wide host search.
+    """
+    if report["failures"]:
+        raise ValueError("Cannot qualify dependencies of a failed userspace closure")
+    root = root.resolve(strict=True)
+    ownership: dict[str, set[str]] = {}
+    packages = set()
+    for line in identities.read_text().splitlines():
+        name, version, _ = line.split("\t")
+        if name in packages or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]*", name) or not re.fullmatch(
+                r"[a-zA-Z0-9][a-zA-Z0-9_.+~:-]*", version):
+            raise ValueError("Invalid authenticated APK identity")
+        packages.add(name)
+        archive = repo / f"{name}-{version}.apk"
+        metadata = json.loads(subprocess.check_output(
+            [str(apk), "adbdump", "--format", "json", str(archive)], text=True))
+        if metadata["info"]["name"] != name or metadata["info"]["version"] != version:
+            raise ValueError(f"Wrong authenticated APK metadata: {archive}")
+        for directory in metadata["paths"]:
+            for entry in directory.get("files", []):
+                path = Path(directory.get("name", "")) / entry["name"]
+                if path.is_absolute() or ".." in path.parts:
+                    raise ValueError(f"Invalid signed APK path: {path}")
+                ownership.setdefault(str(path), set()).add(name)
+
+    objects: dict[str, str] = {}
+    edges: set[tuple[str, str, str, str, str]] = set()
+    needed: dict[str, list[str]] = {}
+
+    def owner(path: str) -> str:
+        relative = Path(path)
+        if relative.is_absolute() or not contained_file(root, relative):
+            raise ValueError(f"Unadmitted userspace object: {path}")
+        names = ownership.get(path, set())
+        if len(names) != 1:
+            raise ValueError(f"No unique signed APK owner: {path}: {sorted(names)}")
+        package = next(iter(names))
+        objects[path] = package
+        return package
+
+    def add(consumer: str, provider: str, kind: str) -> None:
+        edges.add((owner(consumer), owner(provider), consumer, provider, kind))
+
+    def resolve(path: str) -> str:
+        owner(path)
+        actual = str((root / path).resolve(strict=True).relative_to(root))
+        if actual != path:
+            add(path, actual, "symlink")
+        return actual
+
+    for scope in report["dynamic_executables"] + report["runtime_plugins"]:
+        providers = {}
+        for library in scope["libraries"]:
+            name, path = library["name"], library["path"]
+            if name in providers and providers[name] != path:
+                raise ValueError(f"Ambiguous target loader resolution: {name}")
+            providers[name] = path
+        paths = {scope["file"], scope.get("owner", scope["file"]), *providers.values()}
+        for path in sorted(paths):
+            actual = resolve(path)
+            if actual not in needed:
+                dynamic = subprocess.check_output(
+                    ["llvm-readelf", "-d", str(root / actual)], text=True)
+                needed[actual] = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic)
+            for dependency in needed[actual]:
+                if dependency not in providers:
+                    raise ValueError(f"DT_NEEDED {dependency} not resolved in {scope['file']}: {actual}")
+                provider = providers[dependency]
+                add(actual, provider, "elf")
+                resolve(provider)
+    for script in report["wireless_scripts"]:
+        for source in script["sources"]:
+            add(script["file"], source, "script")
+
+    # OpenWrt's libgcc is a constituent of the essential C runtime; its
+    # package does not independently select libc. Seed the actual libc
+    # provider, including its real APK dependencies, in each userspace solve.
+    # This is not a blanket image package set and cannot hide Wi-Fi imports.
+    runtime = owner(str(LOADER_PATH))
+    return {
+        "owners": sorted(set(objects.values())),
+        "baseline": [runtime],
+        "objects": [{"file": path, "package": package}
+                    for path, package in sorted(objects.items())],
+        "edges": [{"consumer": consumer, "provider": provider,
+                   "file": file, "dependency": dependency, "kind": kind}
+                  for consumer, provider, file, dependency, kind in sorted(edges)],
+        "unexercised_shared_objects": report["unexercised_shared_objects"],
+    }
+
+
 def main() -> int:
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "package-graph":
+        parser = argparse.ArgumentParser(description="Build the exact signed userspace package graph")
+        for arg in ("root", "closure", "apk", "repository", "identities", "report"):
+            parser.add_argument(arg, type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        graph = package_graph(args.root, json.loads(args.closure.read_text()),
+                              args.apk, args.repository, args.identities)
+        args.report.write_text(json.dumps(graph, indent=2) + "\n")
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("selected_packages", type=Path)
