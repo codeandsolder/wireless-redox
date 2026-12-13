@@ -2903,3 +2903,34 @@ The original disconnected capture includes +0xaa (zero throughout).
 The continuation word is taken from the independent original idle SRAM
 capture, not fabricated as part of the older physical pair. A live
 associated test is staged to observe both fields and retained packets.
+
+
+### Positive associated retained RX ownership
+
+A leased isolated Asus 2.4 GHz AP and stock Wyse BSS0/WCID1 carried
+ordinary UDP and standard magic-packet traffic; two bidirectional pings
+passed before the experiment. No host system sleep or direct firmware
+writes. Stock GTK suspend, suspend-mode, WoW START, HIF suspend/resume,
+GTK resume, suspend-mode resume and WoW STOP all succeeded. The original
+RX objects 0x0222ef2c (head) and 0x0222ed88 (tail) remained in the separate
+retained list with count and metadata count both 2 across every one of
+400 HIF-held views and 80 HIF-resumed views. HIF flag changed from 1 to 0;
+WoW retained list did not. After the stock resume sequence including
+WoW STOP, all 100 views had zero retained list/metadata, arm clear, mode
+and trigger still 0x102. Baseline, ordinary traffic and stock rebind were
+idle. Byte 1 of 0x02249f48 changed during the associated WoW phase
+(0xff000101), not the separate deferred indication byte 2; both deferred
+indication and continuation remained zero in all views. The 710 views
+are bracketed (355 pairs); the maximum bracket was below 805 us, not an
+atomic firmware stop. Original firmware may release or drop a retained
+object during STOP; this capture does not prove delivery of each object.
+
+Positive retention survives ordinary HIF resume; HIF resume cannot be a
+global RX retirement fence. Native non-WoW admission already excludes
+this configuration and both retained packet owners. All 355 physical
+pairs replay the admission predicate, and independent pending tests use
+the actual retained head/tail/count/metadata words in idle surroundings.
+Both original radios, stock driver and wired management restored; both
+leases released. Evidence directory
+`/home/jan/analysis/mt7925-station-fence-20261210/wow-associated-20261213-80d5548b/`,
+raw run SHA256 13034863b4cbd93e521abd8f4acdb56af5003d32483679bcf3c15dc3d0259915.
