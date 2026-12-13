@@ -476,6 +476,16 @@ pub trait PairOps {
     /// A failed or uncertain host operation must not be acknowledged.
     fn host_stage(&mut self, permit: &StagePermit) -> Result<bool, Self::Error>;
 
+    /// Revalidate the completed paired host stage immediately before the
+    /// first ACK, including after a deferred mailbox observation. This
+    /// must never replay a completed operation. In particular,
+    /// PostResetStart requires fresh readback of both original held
+    /// physical producer exclusions while both requests remain pending.
+    ///
+    /// # Errors
+    /// The original stage or its retained authority is no longer valid.
+    fn verify_host_ready(&mut self, permit: &StagePermit) -> Result<(), Self::Error>;
+
     /// Revalidate the exact stage and publish its ordered ACK/clear writes.
     /// The firmware, not the host, subsequently clears the ACK word.
     ///
@@ -922,6 +932,18 @@ impl Pair {
             b.acknowledgement(self.members[1], stage)
                 .map_err(|_| PairFailure::Protocol)?,
         ];
+        // A stable mailbox can arrive on a later pass, after both host
+        // operations were cached as complete. Revalidate the actual host
+        // stage again, not just the two mailbox request words. Once the
+        // first ACK is published its firmware may legitimately advance.
+        ops.verify_host_ready(&StagePermit {
+            setup: self.members[0],
+            peer: self.members[1],
+            serial,
+            stage,
+            deadline_ns,
+        })
+        .map_err(PairFailure::Backend)?;
         // The first ACK can let its firmware start the next stage before
         // the second ACK returns. Charge that time to the next phase too.
         let next_deadline = self

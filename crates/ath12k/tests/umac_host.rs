@@ -175,6 +175,8 @@ struct Fixture {
     host: Host,
     sequence: Sequence,
     wake: Option<u64>,
+    defer_reset_ack: bool,
+    reset_done: [bool; 2],
 }
 
 impl PairOps for Fixture {
@@ -202,7 +204,19 @@ impl PairOps for Fixture {
         if let Some(ns) = progress.wake_ns {
             self.wake = Some(self.wake.map_or(ns, |old| old.min(ns)));
         }
+        if permit.stage() == Stage::PostResetStart && progress.complete {
+            self.reset_done[self.host.index(permit).map_err(str::to_owned)?] = true;
+            if self.defer_reset_ack && self.reset_done == [true; 2] {
+                self.fw.unstable[0] = true;
+            }
+        }
         Ok(progress.complete)
+    }
+    fn verify_host_ready(&mut self, permit: &StagePermit) -> Result<(), Self::Error> {
+        self.host.now = self.fw.now_ns;
+        let result = self.sequence.verify_ready(permit, &mut self.host);
+        self.fw.now_ns = self.host.now;
+        result.map_err(|e| format!("{e:?}"))
     }
     fn acknowledge(&mut self, ack: Acknowledgement) -> Result<(), Self::Error> {
         self.fw.acknowledge(ack).map_err(str::to_owned)
@@ -249,6 +263,8 @@ fn fixture() -> Result<(Pair, Fixture), String> {
             },
             sequence: Sequence::default(),
             wake: None,
+            defer_reset_ack: false,
+            reset_done: [false; 2],
         },
     ))
 }
@@ -637,5 +653,49 @@ fn lost_exclusion_while_reconstruction_is_pending_is_not_reacquired() -> Result<
             .iter()
             .any(|e| matches!(e, Event::Ack(_, Stage::PostResetStart)))
     );
+    Ok(())
+}
+
+#[test]
+fn deferred_ack_rechecks_both_physical_exclusions_without_replaying_restore() -> Result<(), String>
+{
+    for lost in [None, Some(0), Some(1)] {
+        let (mut pair, mut f) = fixture()?;
+        f.fw.request(0, 8);
+        assert_eq!(f.advance(&mut pair)?, PairProgress::Started);
+        f.request(&mut pair, Stage::PreReset)?;
+        f.acknowledge_stage(&mut pair, Stage::PreReset)?;
+        f.request(&mut pair, Stage::PostResetStart)?;
+        f.fw.now_ns = 40;
+        f.defer_reset_ack = true;
+        for _ in 0..16 {
+            f.assert_pending(&mut pair)?;
+            if f.fw.unstable[0] {
+                break;
+            }
+        }
+        assert_eq!(f.reset_done, [true; 2]);
+        assert!(f.fw.unstable[0]);
+        let before = f.host.steps.clone();
+        f.fw.unstable[0] = false;
+        if let Some(member) = lost {
+            f.host.held[member] = false;
+            let error = f
+                .advance(&mut pair)
+                .err()
+                .ok_or("lost fence acknowledged")?;
+            assert!(error.contains("physical exclusion lost"));
+            assert!(f.fw.words.iter().all(|w| w[8..12] == [0; 4]));
+            f.host.held = [true; 2];
+            assert!(f.advance(&mut pair).is_err());
+        } else {
+            assert_eq!(
+                f.advance(&mut pair)?,
+                PairProgress::Acknowledged(Stage::PostResetStart)
+            );
+        }
+        assert_eq!(f.host.steps[..before.len()], before);
+        assert_eq!(f.host.steps[before.len()..], [Step::VerifyExcluded]);
+    }
     Ok(())
 }
