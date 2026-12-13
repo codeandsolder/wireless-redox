@@ -154,6 +154,19 @@ class OriginalPhysicalProvenance(unittest.TestCase):
             self.assertFalse(view["ownership_qualified"])
 
 
+    def test_reassociated_station_does_not_inherit_mlo_measurement_owner(self):
+        for view in self.observation("reassoc-traffic")["views"]:
+            self.assertEqual(view["collection_generation"], 14)
+            band = view["bands"][0]
+            candidate, = band["visible_candidates"]
+            self.assertEqual(candidate["wlan"], 1)
+            self.assertFalse(candidate["collector_eligible"])
+            self.assertFalse(band["metadata_matches_predicted_last"])
+            self.assertEqual(band["generation_stamp"], 7)
+            self.assertGreater(band["rx_rate_word"], 0)
+            self.assertTrue(any(band["counter_baseline_words"]))
+            self.assertFalse(view["ownership_qualified"])
+
     def test_trial_retains_original_timing_and_rejects_truncation_or_reordering(self):
         from pathlib import Path
         from analyze import trial_samples, summarize_trial
