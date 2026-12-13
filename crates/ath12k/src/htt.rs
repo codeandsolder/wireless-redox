@@ -11,8 +11,6 @@ pub mod umac_host;
 pub mod umac_recovery;
 
 use core::num::NonZeroU16;
-pub mod umac_host;
-pub mod umac_recovery;
 
 use crate::ppdu_telemetry;
 

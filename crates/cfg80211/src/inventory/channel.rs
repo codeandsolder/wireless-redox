@@ -7,7 +7,7 @@
 
 use core::num::NonZeroU64;
 
-use super::{Activation, ChannelUse, Error, LinkId, LinkSpec, ProfileSource, Registry, WiphyId};
+use super::{ChannelUse, Error, LinkId, LinkSpec, ProfileSource, Registry, WiphyId};
 
 /// Replacement channel and beacon interval; radio and link identity remain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
