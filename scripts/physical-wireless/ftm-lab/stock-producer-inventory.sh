@@ -7,8 +7,10 @@ cd "${2:?exact lab inventory directory required}"
 # inventory, original stock firmware request and completion.
 mode=normal; channel=6; freq=2437; frames="${1:-16}"; delta=255; mask=0; value=0
 host_action=0; arm_idle=0; monitor=0
-if [[ "$frames" == arm-idle ]]; then
-    arm_idle=1; frames=1; mode=arm-idle
+if [[ "$frames" == arm-idle || "$frames" == arm-idle-monitor ]]; then
+    mode=$frames
+    if [[ "$frames" == arm-idle-monitor ]]; then monitor=1; fi
+    arm_idle=1; frames=1
     [[ $# == 3 ]]
 elif [[ "$frames" == host || "$frames" == arm-host || "$frames" == arm-host-monitor ]]; then
     mode=$frames
