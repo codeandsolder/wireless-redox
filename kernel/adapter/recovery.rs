@@ -13,7 +13,8 @@ use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     platform_lifecycle::{
         DeviceOps, DevicesDrained, GroupDrained, GroupShutdown, Inventory, MAX_DEVICES,
-        OwnedRecovery, Quiesced, SharedOps, Shutdown, StartupDevice, StartupShared,
+        OwnedRecovery, ParkedDiagnostic, Quiesced, SharedOps, Shutdown, StartupDevice,
+        StartupShared,
     },
     transport::BootIdentity,
 };
@@ -29,6 +30,9 @@ use super::{
 /// The real hardware DMA fence is a required operation, not a notification
 /// or an inference from IRQ shutdown. All operations are retry-safe.
 pub(crate) trait Platform {
+    /// Only a distinct immutable cold-only diagnostic image may enable this.
+    const POWERED_DIAGNOSTIC: bool;
+
     fn boot(&self) -> BootIdentity;
     fn close(&mut self) -> Result;
     fn mask(&mut self) -> Result;
@@ -39,6 +43,14 @@ pub(crate) trait Platform {
     /// A failed/lost service may only use an independently qualified
     /// physical shutdown path, never a manufactured OFF witness.
     fn halt_powered_group<P: htc::Protocol>(
+        inventory: &Inventory,
+        members: [Option<PoweredMember<'_, Self, P>>; MAX_DEVICES],
+    ) -> Result
+    where
+        Self: Sized;
+    /// An independent one-shot diagnostic on the original joined members.
+    /// Success must not imply a DMA fence or permit firmware shutdown.
+    fn diagnose_powered_group<P: htc::Protocol>(
         inventory: &Inventory,
         members: [Option<PoweredMember<'_, Self, P>>; MAX_DEVICES],
     ) -> Result
@@ -71,15 +83,55 @@ pub(crate) struct PoweredMember<'a, B, P: htc::Protocol> {
     service: &'a dyn wlfw::Retirement,
 }
 
-impl<B: Platform, P: htc::Protocol> PoweredMember<'_, B, P> {
+/// Borrow the original joined device independently from its mutable
+/// physical backend. This is not a new service or resource owner.
+pub(crate) struct JoinedMember<'a, P: htc::Protocol> {
+    pub(crate) firmware: &'a remoteproc::UserPd,
+    pub(crate) resources: &'a platform_resources::Owner,
+    hif: Option<&'a hif_start::Owner<P>>,
+    service: &'a dyn wlfw::Retirement,
+}
+
+impl<'a, B: Platform, P: htc::Protocol> PoweredMember<'a, B, P> {
+    /// Split the original backend and joined service so the retained
+    /// fence cursor can advance using the exact same physical resources.
+    pub(crate) fn split(self) -> Result<(&'a mut B, JoinedMember<'a, P>)> {
+        let PhysicalMember {
+            platform,
+            firmware,
+            resources,
+            hif,
+        } = self.physical;
+        let boot = platform.boot();
+        if boot != firmware.boot()
+            || boot != resources.boot()
+            || boot != self.service.boot()
+            || hif.is_some_and(|hif| hif.boot() != boot || !hif.uses_resources(resources))
+        {
+            return Err(EINVAL);
+        }
+        Ok((
+            platform,
+            JoinedMember {
+                firmware,
+                resources,
+                hif,
+                service: self.service,
+            },
+        ))
+    }
+}
+
+impl<P: htc::Protocol> JoinedMember<'_, P> {
+    pub(crate) fn boot(&self) -> BootIdentity {
+        self.resources.boot()
+    }
+
     /// The exact joined service incarnation for the original physical
     /// member. A not-yet-running or already-stopped lane has no origin.
     pub(crate) fn diagnostic_origin(&self) -> Result<wireless_ath12k::qmi_session::Identity> {
         let origin = self.service.diagnostic_origin()?;
-        if origin.boot != self.physical.platform.boot()
-            || origin.boot != self.physical.resources.boot()
-            || origin.boot != self.physical.firmware.boot()
-        {
+        if origin.boot != self.boot() || origin.boot != self.firmware.boot() {
             return Err(EINVAL);
         }
         Ok(origin)
@@ -100,14 +152,76 @@ impl<B: Platform, P: htc::Protocol> PoweredMember<'_, B, P> {
         self.service.diagnostic(origin, command)
     }
 
+    fn cache_hif(&self) -> Result<&hif_start::Owner<P>> {
+        let hif = self.hif.ok_or(ENODEV)?;
+        if hif.boot() != self.boot() || !hif.uses_resources(self.resources) {
+            return Err(EINVAL);
+        }
+        Ok(hif)
+    }
+
+    /// Drain the original joined cache lane before taking its baseline.
+    pub(crate) fn cache_prepare_step(&self, deadline_ns: u64) -> Result<bool> {
+        self.cache_hif()?.cache_prepare_step(deadline_ns)
+    }
+
+    /// Advance the original joined flush under the caller's powered
+    /// epoch lock. No normal producer is reopened.
+    pub(crate) fn cache_flush_step(
+        &self,
+        original: wireless_ath12k::dp_hw::observation::ReoCacheBlock,
+        address: u64,
+        deadline_ns: u64,
+    ) -> Result<wireless_ath12k::reo::CacheProgress> {
+        self.cache_hif()?
+            .cache_flush_step(original, address, deadline_ns)
+    }
+
+    /// Advance the same retained lane's whole-cache unblock and readback.
+    pub(crate) fn cache_unblock_step(
+        &self,
+        deadline_ns: u64,
+    ) -> Result<wireless_ath12k::reo::RestoreProgress> {
+        self.cache_hif()?.cache_unblock_step(deadline_ns)
+    }
+
+    /// Reobserve the original joined restoration without publishing.
+    pub(crate) fn cache_revalidate(&self) -> Result<wireless_ath12k::reo::CacheRestore> {
+        self.cache_hif()?.cache_revalidate()
+    }
+
+    /// Transfer the original initialized host-ring stop plan once.
+    /// Partial setup without an initialized witness cannot use this
+    /// stage as evidence of absent DMA. The backend retains the plan
+    /// through every subsequent powered transition and failed attempt.
+    pub(crate) fn take_host_source_stop(
+        &self,
+    ) -> Result<KBox<wireless_ath12k::dp_hw::HostSourceStop>> {
+        let hif = self.hif.ok_or(ENODEV)?;
+        if hif.boot() != self.boot() || !hif.uses_resources(self.resources) {
+            return Err(EINVAL);
+        }
+        hif.take_host_source_stop()
+    }
+
+    /// Transfer the original initialized host completion-ring inventory once.
+    pub(crate) fn take_host_destination_stop(
+        &self,
+    ) -> Result<KBox<wireless_ath12k::dp_hw::HostDestinationStop>> {
+        let hif = self.hif.ok_or(ENODEV)?;
+        if hif.boot() != self.boot() || !hif.uses_resources(self.resources) {
+            return Err(EINVAL);
+        }
+        hif.take_host_destination_stop()
+    }
+
     /// Advance the original WLAN retirement lane, retaining its exact
     /// service and OFF witness across retries. An unstarted WLAN mode
     /// does not prove that earlier firmware memory activity was absent.
     pub(crate) fn stop_wlan(&self) -> Result<wireless_ath12k::wlfw::StopOutcome> {
         let outcome = self.service.stop()?;
         if let wireless_ath12k::wlfw::StopOutcome::Off(off) = outcome
-            && (off.identity().boot != self.physical.platform.boot()
-                || off.chip() != self.physical.resources.chip())
+            && (off.identity().boot != self.boot() || off.chip() != self.resources.chip())
         {
             return Err(EINVAL);
         }
@@ -389,6 +503,24 @@ impl<B: Platform, P: htc::Protocol> DeviceOps for Device<B, P> {
     }
     fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         self.0.release(proof)
+    }
+}
+
+impl<B: Platform, P: htc::Protocol> ParkedDiagnostic for Device<B, P> {
+    fn diagnose_powered_group(
+        inventory: &Inventory,
+        devices: &mut [Option<Self>; MAX_DEVICES],
+    ) -> Result {
+        if !B::POWERED_DIAGNOSTIC {
+            return Err(ENOTSUPP);
+        }
+        let mut members = core::array::from_fn(|_| None);
+        for (slot, device) in members.iter_mut().zip(devices.iter_mut()) {
+            if let Some(device) = device {
+                *slot = Some(device.0.powered()?);
+            }
+        }
+        B::diagnose_powered_group(inventory, members)
     }
 }
 

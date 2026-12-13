@@ -66,6 +66,24 @@ impl Prepared {
         })
     }
 
+    /// Prepare a command-only queue descriptor for the whole-cache
+    /// diagnostic. It is not installed into any peer lookup or RX route.
+    pub(super) fn cache_probe_queue(device: &Device<Bound>, boot: BootIdentity) -> Result<Self> {
+        let tid = reo::Tid::new(0).ok_or(EINVAL)?;
+        let initial = wireless_ath12k::reo_descriptor::Initial::unaggregated(tid);
+        let memory = Self::allocate(device, boot, initial.bytes())?;
+        if memory.region.address() == 0 || !memory.region.address().is_multiple_of(128) {
+            return Err(EINVAL);
+        }
+        for (index, word) in initial.words().enumerate() {
+            kernel::dma_write!(&memory.allocation, index, = word.to_le())?;
+        }
+        // SAFETY: publish initialized coherent words before any command
+        // can expose the descriptor to the original REO engine.
+        unsafe { wireless_redox_dma_wmb() };
+        Ok(memory)
+    }
+
     /// Arm only after all resource allocation/preflight has succeeded.
     /// The allocation can no longer be implicitly freed on a setup error.
     pub(crate) fn arm(self) -> Armed {
@@ -774,6 +792,14 @@ enum Registers {
     },
 }
 
+fn peer_observation_error(error: dp_hw::observation::Error<Error>) -> Error {
+    match error {
+        dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+        dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+        dp_hw::observation::Error::Geometry(_) => EINVAL,
+    }
+}
+
 /// Owned register mapping for one boot. Fixed hybrid windows remain
 /// unchanged until all users have been stopped and joined.
 pub(crate) struct Mapping {
@@ -862,6 +888,437 @@ impl Mapping {
         region.io().try_read32(offset)
     }
 
+    fn write_register(&self, register: Register, value: u32) -> Result {
+        let (region, offset) = self.resolve(register)?;
+        region.io().try_write32(value, offset)
+    }
+
+    /// Read all physical CE engines without creating a new mapping.
+    /// The caller must retain the original powered boot and serialize
+    /// access against power/reset transitions. A fixed-window witness
+    /// is not valid across a reset, so recheck the hybrid selector.
+    pub(super) fn observe_ce(&self) -> Result<ce_hw::observation::Observation> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = ce_hw::observation::Observation::read(self.boot, chip, |register| {
+            self.read_register(register)
+        })
+        .map_err(|error| match error {
+            ce_hw::observation::Error::Access(error) => error,
+            ce_hw::observation::Error::Unavailable(_) => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the common UMAC inventory and WBM idle link list through
+    /// the original powered fixed-window mapping.
+    pub(super) fn observe_umac(&self) -> Result<dp_hw::observation::Observation> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::observation::Observation::read(self.boot, |register| {
+            self.read_register(register)
+        })
+        .map_err(|error| match error {
+            dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+            dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+            dp_hw::observation::Error::Geometry(_) => EINVAL,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Observe the ordinary common idle request and actual block signals.
+    pub(super) fn observe_umac_idle(&self) -> Result<dp_hw::observation::IdleObservation> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::observation::IdleObservation::read(self.boot, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Common idle controller plus separately bracketed WBM enable.
+    pub(super) fn observe_umac_idle_trial(&self) -> Result<dp_hw::idle_trial::Sample> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::idle_trial::Sample::read(self.boot, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// The only write admitted for the ordinary idle diagnostic. Preserve
+    /// the original delays, masks and WBM state; never force an ACK or
+    /// override a downstream request. The session has already retained the
+    /// attempt before entering here.
+    #[inline(never)]
+    pub(super) fn change_umac_idle_request(
+        &self,
+        original: dp_hw::idle_trial::Baseline,
+        asserted: bool,
+        deadline: u64,
+    ) -> Result {
+        use kernel::time::{ClockSource, Monotonic};
+        let sample = self.observe_umac_idle_trial()?;
+        if !original.matches(sample, !asserted) || (asserted && sample.baseline() != Some(original))
+        {
+            return Err(EBUSY);
+        }
+        let register = dp_hw::idle_trial::REQUEST;
+        if self.read_register(register)? != original.word(!asserted) {
+            return Err(EBUSY);
+        }
+        let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+        if now >= deadline {
+            return Err(ETIMEDOUT);
+        }
+        self.write_register(register, original.word(asserted))?;
+        let observed = self.read_register(register)?;
+        self.verify_fixed_windows()?;
+        if observed != original.word(asserted) {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
+    /// Read exact chip-specific REO, TQM and WBM idle diagnostics.
+    pub(super) fn observe_umac_block_idle(
+        &self,
+    ) -> Result<dp_hw::observation::BlockIdleObservation> {
+        let chip = self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::observation::BlockIdleObservation::read(self.boot, chip, |register| {
+                self.read_register(register)
+            })
+            .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Sample whole-cache and address-resource REO blocks without changing them.
+    pub(super) fn observe_reo_cache_block(&self) -> Result<dp_hw::observation::ReoCacheBlock> {
+        self.verify_fixed_windows()?;
+        let observed = dp_hw::observation::ReoCacheBlock::read(self.boot, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Sample firmware-owned WBM MLO rings through the original mapping.
+    pub(super) fn observe_wbm(&self) -> Result<dp_hw::wbm::Observation> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::wbm::Observation::read(self.boot, |register| self.read_register(register))
+                .map_err(|error| match error {
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+                    dp_hw::observation::Error::Geometry(_) => EINVAL,
+                })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the original powered parser cache controls through the same
+    /// verified fixed windows as the retained WBM rings.
+    pub(super) fn observe_parser_cache(&self) -> Result<dp_hw::wbm::ParserCache> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::wbm::ParserCache::read(self.boot, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// The mode-20 ordinary cache-1 flush only. Require the exact
+    /// original baseline, preserve cache-2 disable, never force a
+    /// response. The retained paired session records the attempt
+    /// before entering this method.
+    pub(super) fn request_parser_cache(&self) -> Result {
+        if !self.observe_parser_cache()?.baseline() {
+            return Err(EBUSY);
+        }
+        let register = Register {
+            space: wireless_ath12k::srng_hw::Space::Device,
+            offset: 0x00a3_4074,
+        };
+        if self.read_register(register)? != 4 {
+            return Err(EBUSY);
+        }
+        self.write_register(register, 5)?;
+        let observed = self.read_register(register)?;
+        self.verify_fixed_windows()?;
+        if !matches!(observed, 4 | 5) {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
+    /// Sample MLO endpoint occupancy and gate state in the original mapping.
+    pub(super) fn observe_wbm_progress(&self) -> Result<dp_hw::wbm::Progress> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::wbm::Progress::read(self.boot, |register| self.read_register(register))
+                .map_err(|error| match error {
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Access(error)) => error,
+                    dp_hw::observation::Error::Read(srng_hw::ReadError::Unavailable(_)) => EIO,
+                    dp_hw::observation::Error::Geometry(_) => EINVAL,
+                })?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the original firmware-owned TQM peer rings.
+    pub(super) fn observe_tqm(&self) -> Result<dp_hw::peer::Inventory<4>> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = dp_hw::peer::Inventory::read_tqm(self.boot, chip, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Observe the firmware-established TQM prefetch gate through host MMIO.
+    pub(super) fn observe_tqm_prefetch(&self) -> Result<dp_hw::tqm::Observation> {
+        let chip = self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::tqm::Observation::read(self.boot, chip, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Read the cache-flush experiment registers without issuing any request.
+    pub(super) fn observe_tqm_cache(&self) -> Result<dp_hw::tqm::CacheObservation> {
+        let chip = self.verify_fixed_windows()?;
+        let observed = dp_hw::tqm::CacheObservation::read(self.boot, chip, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Observe original peer gates and consumer fetch status under the
+    /// same qualified fixed-window mapping, without RXDMA host access.
+    pub(super) fn observe_peer_mlo_admission(
+        &self,
+        family: wireless_ath12k::qmi::diagnostic::PeerMlo,
+    ) -> Result<(
+        dp_hw::peer::admission::HostSample,
+        dp_hw::peer::admission::fetch::PrefetchSample,
+    )> {
+        use dp_hw::peer::admission::{HostSample, fetch::PrefetchSample};
+        let chip = self.verify_fixed_windows()?;
+        let observed = HostSample::read(self.boot, chip, family, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        let prefetch = PrefetchSample::read_host(self.boot, chip, family, |register| {
+            self.read_register(register)
+        })
+        .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok((observed, prefetch))
+    }
+
+    /// Read the original firmware-owned REO MLO inputs.
+    pub(super) fn observe_reo_inputs(&self) -> Result<dp_hw::peer::Inventory<2>> {
+        self.verify_fixed_windows()?;
+        let observed =
+            dp_hw::peer::Inventory::read_reo(self.boot, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    pub(super) fn observe_general_stop(&self) -> Result<dp_hw::general_stop::Sample> {
+        self.verify_fixed_windows()?;
+        let sample =
+            dp_hw::general_stop::Sample::read(self.boot, |register| self.read_register(register))
+                .map_err(peer_observation_error)?;
+        self.verify_fixed_windows()?;
+        Ok(sample)
+    }
+
+    pub(super) fn clear_general_stop(
+        &self,
+        gate: dp_hw::general_stop::Gate,
+        expected: u32,
+    ) -> Result<u32> {
+        self.verify_fixed_windows()?;
+        let register = gate.register();
+        if self.read_register(register)? != expected {
+            return Err(EBUSY);
+        }
+        self.write_register(register, expected & !gate.mask())?;
+        let actual = self.read_register(register)?;
+        self.verify_fixed_windows()?;
+        Ok(actual)
+    }
+
+    /// Clear a previously sampled MLO request through the retained fixed
+    /// mapping. The caller holds the powered group transition locks.
+    pub(super) fn clear_mlo_bits(
+        &self,
+        register: Register,
+        mask: u32,
+        expected: u32,
+    ) -> Result<u32> {
+        self.verify_fixed_windows()?;
+        let word = self.read_register(register)?;
+        if matches!(word, u32::MAX | 0xdead_c0de) {
+            return Err(EIO);
+        }
+        if word & mask != expected {
+            return Err(EBUSY);
+        }
+        self.write_register(register, word & !mask)?;
+        let observed = self.read_register(register)?;
+        self.verify_fixed_windows()?;
+        Ok(observed)
+    }
+
+    /// Validate the original post-OFF inventory before either member writes.
+    pub(super) fn prepare_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
+        self.with_ce_halt(session, |session, io| session.prepare_after_off(io))
+    }
+
+    /// Powered host-side halt, with original firmware OFF and host joins
+    /// established by the recovery caller. Never an allocation-release proof.
+    pub(super) fn halt_ce_after_off(&self, session: &mut ce_hw::halt::Session) -> Result {
+        self.with_ce_halt(session, |session, io| session.after_off(io))
+    }
+
+    /// Recheck the retained powered CE requests without writing hardware.
+    pub(super) fn verify_ce_held(&self, session: &mut ce_hw::halt::Session) -> Result {
+        self.with_ce_halt(session, |session, io| session.verify_held(io))
+    }
+
+    /// Preflight original common UMAC host rings while their producers are joined.
+    pub(super) fn prepare_host_ring_stop<const N: usize>(
+        &self,
+        stop: &mut dp_hw::HostRingStop<N>,
+    ) -> Result {
+        self.with_host_ring_stop(stop.boot(), |io| stop.prepare(io))
+    }
+
+    /// Hold only the original local common UMAC host rings disabled and idle.
+    pub(super) fn halt_host_rings<const N: usize>(&self, stop: &dp_hw::HostRingStop<N>) -> Result {
+        self.with_host_ring_stop(stop.boot(), |io| stop.stop(io))
+    }
+
+    /// Recheck original local stops after peer operations.
+    pub(super) fn verify_host_rings_held<const N: usize>(
+        &self,
+        stop: &dp_hw::HostRingStop<N>,
+    ) -> Result {
+        self.with_host_ring_stop(stop.boot(), |io| stop.verify_held(io))
+    }
+
+    fn with_host_ring_stop(
+        &self,
+        boot: BootIdentity,
+        operation: impl FnOnce(
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), srng_hw::stop::Error<Error>>,
+    ) -> Result {
+        use srng_hw::{ReadError, stop::Error as StopError};
+        self.verify_fixed_windows()?;
+        if boot != self.boot {
+            return Err(EINVAL);
+        }
+        operation(&mut PoweredRegisterIo(self)).map_err(|error| match error {
+            StopError::Read(ReadError::Access(error)) | StopError::Write(error) => error,
+            StopError::Foreign | StopError::Geometry | StopError::NotPrepared => EINVAL,
+            StopError::Busy => EBUSY,
+            StopError::Timeout => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
+    /// Execute an aggregate TCL phase through the original powered mapping.
+    pub(super) fn with_tcl_halt(
+        &self,
+        session: &mut dp_hw::tcl_halt::Session,
+        operation: impl FnOnce(
+            &mut dp_hw::tcl_halt::Session,
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), dp_hw::tcl_halt::Error<Error>>,
+    ) -> Result {
+        use dp_hw::tcl_halt::Error as TclError;
+        use srng_hw::ReadError;
+        let chip = self.verify_fixed_windows()?;
+        if session.boot() != self.boot || session.chip() != chip {
+            return Err(EINVAL);
+        }
+        operation(session, &mut PoweredRegisterIo(self)).map_err(|error| match error {
+            TclError::Read(ReadError::Access(error)) | TclError::Write(error) => error,
+            TclError::Foreign | TclError::NotPrepared => EINVAL,
+            TclError::Busy => EBUSY,
+            TclError::Timeout => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
+    /// Execute a receive-gate phase against the original powered mapping.
+    pub(super) fn with_rx_gate(
+        &self,
+        session: &mut dp_hw::rx_gate::Session,
+        operation: impl FnOnce(
+            &mut dp_hw::rx_gate::Session,
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), dp_hw::rx_gate::Error<Error>>,
+    ) -> Result {
+        use dp_hw::rx_gate::Error as GateError;
+        use srng_hw::ReadError;
+        let chip = self.verify_fixed_windows()?;
+        if session.boot() != self.boot || session.chip() != chip {
+            return Err(EINVAL);
+        }
+        operation(session, &mut PoweredRegisterIo(self)).map_err(|error| match error {
+            GateError::Read(ReadError::Access(error)) | GateError::Write(error) => error,
+            GateError::Foreign | GateError::Geometry(_) | GateError::Order(_) => EINVAL,
+            GateError::Busy(_) => EBUSY,
+            GateError::Timeout(_) => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
+    fn with_ce_halt(
+        &self,
+        session: &mut ce_hw::halt::Session,
+        operation: impl FnOnce(
+            &mut ce_hw::halt::Session,
+            &mut PoweredRegisterIo<'_>,
+        ) -> core::result::Result<(), ce_hw::halt::Error<Error>>,
+    ) -> Result {
+        use ce_hw::{halt, observation};
+        let chip = self.verify_fixed_windows()?;
+        if session.boot() != self.boot || session.chip() != chip {
+            return Err(EINVAL);
+        }
+        operation(session, &mut PoweredRegisterIo(self)).map_err(|error| match error {
+            halt::Error::Observe(observation::Error::Access(error)) | halt::Error::Write(error) => {
+                error
+            }
+            halt::Error::FirmwareActive(_) => EBUSY,
+            halt::Error::Foreign => EINVAL,
+            halt::Error::Timeout(_) => ETIMEDOUT,
+            _ => EIO,
+        })?;
+        self.verify_fixed_windows()?;
+        Ok(())
+    }
+
     /// Sample only the original host CE ring's MMIO pointers and its
     /// corresponding coherent remote-pointer word. Never refresh a
     /// software cursor or read a descriptor owned by hardware.
@@ -912,6 +1369,28 @@ impl Mapping {
     }
 }
 
+pub(super) struct PoweredRegisterIo<'a>(&'a Mapping);
+
+impl srng_hw::stop::Io for PoweredRegisterIo<'_> {
+    type Error = Error;
+
+    fn boot(&self) -> BootIdentity {
+        self.0.boot
+    }
+
+    fn read(&mut self, register: Register) -> Result<u32> {
+        self.0.read_register(register)
+    }
+
+    fn write(&mut self, register: Register, value: u32) -> Result {
+        self.0.write_register(register, value)
+    }
+
+    fn wait(&mut self, micros: u32) {
+        kernel::time::delay::fsleep(kernel::time::Delta::from_micros(i64::from(micros)));
+    }
+}
+
 /// Checked access to the already mapped hybrid BAR. Static CE/UMAC
 /// users may continue accessing their fixed windows; the mutable Mapping
 /// borrow excludes other dynamic-selector users during group setup.
@@ -959,12 +1438,7 @@ impl<'a> CookieCmem<'a> {
                 device, extents, ..
             } => {
                 for offset in [base, last] {
-                    extents
-                        .resolve(Register {
-                            space: Space::Device,
-                            offset,
-                        })
-                        .map_err(|_| EINVAL)?;
+                    extents.resolve_cmem(offset).map_err(|_| EINVAL)?;
                 }
                 Ok(Self::Direct(device))
             }

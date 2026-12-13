@@ -25,6 +25,7 @@ use kernel::{
     prelude::*,
     sync::{Arc, lock::Lock},
 };
+use wireless_ath12k::dp_hw::observation::ReoCacheBlock;
 use wireless_ath12k::{
     ce_hw::Chip,
     cookie, cookie_pool,
@@ -818,6 +819,57 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
     fn with_tx<R>(&self, action: impl FnOnce(&mut packets::Tx<T>) -> Result<R>) -> Result<R> {
         let mut tx = self.tx.lock();
         action(tx.as_mut().ok_or(EINVAL)?)
+    }
+
+    /// Borrow the exclusive original joined command/status lane. The
+    /// HIF owner additionally proves the callback join and powered epoch.
+    fn joined_cache<R>(
+        &self,
+        action: impl FnOnce(&mut Command, &mut Status) -> Result<R>,
+    ) -> Result<R> {
+        if !self.admission.drained() || !self.pools.admission.drained() {
+            return Err(EBUSY);
+        }
+        with(&self.common, |common| {
+            with(&self.command, |command| action(command, &mut common.status))
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn cache_prepare_step(&self, deadline_ns: u64) -> Result<bool> {
+        self.joined_cache(|command, status| command.cache_prepare_step(status, deadline_ns))
+    }
+
+    #[inline(never)]
+    pub(super) fn cache_flush_step(
+        &self,
+        original: ReoCacheBlock,
+        address: u64,
+        deadline_ns: u64,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::CacheProgress> {
+        self.joined_cache(|command, status| {
+            command.cache_flush_step(status, original, address, deadline_ns, readback)
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn cache_revalidate(
+        &self,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::CacheRestore> {
+        self.joined_cache(|command, status| command.cache_revalidate(status, readback))
+    }
+
+    #[inline(never)]
+    pub(super) fn cache_unblock_step(
+        &self,
+        deadline_ns: u64,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::RestoreProgress> {
+        self.joined_cache(|command, status| {
+            command.cache_unblock_step(status, deadline_ns, readback)
+        })
     }
 
     /// Run control publication against the original REO command owner.

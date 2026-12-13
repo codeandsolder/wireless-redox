@@ -8,7 +8,7 @@ use super::{ce, packets::RxPacket, spt};
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     cookie_pool,
-    dp_hw::{RINGS, Role},
+    dp_hw::{RINGS, Role, observation::ReoCacheBlock},
     dp_poll::{self, Fault, RxRecord, TxRecord},
     platform_lifecycle::{GroupDrained, Quiesced},
     release_layout::WAVE7,
@@ -415,6 +415,105 @@ impl Command {
         }
     }
 
+    /// Join and drain old descriptor/status publication before the
+    /// paired baseline snapshot, retaining all original status owners.
+    #[inline(never)]
+    pub(crate) fn cache_prepare_step(
+        &mut self,
+        status: &mut Status,
+        deadline_ns: u64,
+    ) -> Result<bool> {
+        let boot = self.boot;
+        let ring = self.ring()?;
+        ring.begin_cache_prepare(deadline_ns).map_err(cache_error)?;
+        Self::poll_joined(boot, status, ring)?;
+        ring.cache_prepare_progress(cache_now()?)
+            .map_err(cache_error)
+    }
+
+    /// Advance the joined flush using the original baseline and a fresh
+    /// powered readback immediately before any command publication.
+    #[inline(never)]
+    pub(crate) fn cache_flush_step(
+        &mut self,
+        status: &mut Status,
+        original: ReoCacheBlock,
+        address: u64,
+        deadline_ns: u64,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::CacheProgress> {
+        let boot = self.boot;
+        let ring = self.ring()?;
+        ring.begin_cache_retirement(original, address, deadline_ns)
+            .map_err(cache_error)?;
+        Self::poll_joined(boot, status, ring)?;
+        let progress = ring
+            .cache_retirement_progress(cache_now()?)
+            .map_err(cache_error)?;
+        if matches!(progress, reo::CacheProgress::Complete(_)) {
+            return Ok(progress);
+        }
+        let observed = readback()?;
+        ring.advance_cache_retirement(cache_now()?, observed, |io, slot, bytes| {
+            pr_info!(
+                "Wave7 REO cache command: boot={:?} slot={:?} bytes={:02x?}\n",
+                boot,
+                slot,
+                bytes
+            );
+            io.write(slot, 0, bytes)
+        })
+        .map_err(cache_advance_error)
+    }
+
+    /// The same joined lane issues the explicit whole-cache unblock.
+    /// No normal queue operation, status owner or DMA allocation is moved.
+    #[inline(never)]
+    pub(crate) fn cache_unblock_step(
+        &mut self,
+        status: &mut Status,
+        deadline_ns: u64,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::RestoreProgress> {
+        let boot = self.boot;
+        let ring = self.ring()?;
+        Self::poll_joined(boot, status, ring)?;
+        let observed = readback()?;
+        ring.advance_cache_unblock(cache_now()?, deadline_ns, observed, |io, slot, bytes| {
+            io.write(slot, 0, bytes)
+        })
+        .map_err(cache_advance_error)
+    }
+
+    /// Reobserve the exact completed lane; no cache command can be issued.
+    #[inline(never)]
+    pub(crate) fn cache_revalidate(
+        &mut self,
+        status: &mut Status,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::CacheRestore> {
+        let boot = self.boot;
+        let ring = self.ring()?;
+        Self::poll_joined(boot, status, ring)?;
+        let observed = match readback() {
+            Ok(observed) => observed,
+            Err(error) => {
+                let _ = ring.fault_cache_retirement(reo::Error::WrongState);
+                return Err(error);
+            }
+        };
+        ring.revalidate_cache_restored(observed)
+            .map_err(cache_error)
+    }
+
+    fn poll_joined(boot: BootIdentity, status: &mut Status, ring: &mut CommandRing) -> Result {
+        if let Err(error) = status.poll_cache(boot, ring) {
+            let _ = ring.fault_cache_retirement(reo::Error::WrongState);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(crate) fn ring(&mut self) -> Result<&mut CommandRing> {
         self.ring.as_mut().ok_or(EINVAL)
     }
@@ -447,6 +546,46 @@ impl Command {
             return Err(EBUSY);
         }
         ce::release_slots(core::slice::from_mut(&mut self.retired), proof)
+    }
+}
+
+fn cache_now() -> Result<u64> {
+    use kernel::time::{ClockSource, Monotonic};
+    u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)
+}
+
+fn cache_advance_error(reason: reo::CacheAdvanceError<ring_io::Error<Error>>) -> Error {
+    match reason {
+        reo::CacheAdvanceError::State(error) => cache_error(error),
+        reo::CacheAdvanceError::Descriptor(error) => {
+            pr_warn!("Wave7 REO cache command descriptor failed: {:?}\n", error);
+            EIO
+        }
+    }
+}
+
+#[inline(never)]
+fn log_cache_status(
+    boot: BootIdentity,
+    observed_ns: u64,
+    attempt: Option<reo::CacheAttempt>,
+    status: reo::Status,
+) {
+    pr_info!(
+        "Wave7 REO cache status: boot={:?} attempt={:?} observed_ns={} status={:?}\n",
+        boot,
+        attempt,
+        observed_ns,
+        status
+    );
+}
+
+fn cache_error(reason: reo::Error) -> Error {
+    pr_warn!("Wave7 original REO cache retirement failed: {:?}\n", reason);
+    if reason == reo::Error::RetirementTimeout {
+        ETIMEDOUT
+    } else {
+        EIO
     }
 }
 
@@ -536,6 +675,61 @@ impl Status {
             more: poll.remaining() != 0,
             fault,
         })
+    }
+
+    /// Read and correlate the original finite status snapshot without
+    /// delivering normal queue callbacks after the producer join.
+    #[inline(never)]
+    fn poll_cache(&mut self, boot: BootIdentity, ring: &mut CommandRing) -> Result {
+        let worker = self.worker.as_mut().ok_or(EINVAL)?;
+        if worker.boot() != boot || worker.role() != Role::ReoStatus {
+            return Err(EINVAL);
+        }
+        let mut poll = worker.snapshot().map_err(|_| EIO)?;
+        while poll.remaining() != 0 {
+            let report = poll.status(self.scratch.as_mut_slice()).map_err(|_| EIO)?;
+            let mut failure = None;
+            // Drain the entire copied scratch batch even on malformed
+            // status. The original owner remains retained in the ring.
+            for status in self
+                .scratch
+                .as_mut_slice()
+                .iter_mut()
+                .filter_map(Option::take)
+            {
+                if failure.is_some() {
+                    continue;
+                }
+                let result = match status {
+                    Ok(status) => match cache_now() {
+                        Ok(now) => {
+                            let previous = ring.cache_status();
+                            let result = ring.cache_retirement_status(boot, status, now);
+                            // The retained diagnostic command (including a
+                            // failing hardware completion) is distinct
+                            // from old queue statuses drained here.
+                            if ring.cache_status() != previous {
+                                log_cache_status(boot, now, ring.cache_attempt(), status);
+                            }
+                            result
+                        }
+                        Err(_) => ring.fault_cache_retirement(reo::Error::WrongState),
+                    },
+                    Err(reo_wire::Error::Status(reason)) => ring.fault_cache_retirement(reason),
+                    Err(_) => ring.fault_cache_retirement(reo::Error::TruncatedStatus),
+                };
+                if let Err(reason) = result {
+                    failure = Some(reason);
+                }
+            }
+            if let Some(reason) = failure {
+                return Err(cache_error(reason));
+            }
+            if report.fault.is_some() || report.copied == 0 {
+                return Err(EIO);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {

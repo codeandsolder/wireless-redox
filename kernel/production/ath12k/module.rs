@@ -170,6 +170,13 @@ mod tx_skb;
 #[allow(dead_code, reason = "production factory journal identity")]
 #[path = "../../adapter/wave7_dfs_identity.rs"]
 mod wave7_dfs_identity;
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "qualified physical fence stages awaiting final isolation proof"
+)]
+#[path = "../../adapter/wave7_dma_fence.rs"]
+mod wave7_dma_fence;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/wave7_module.rs"]
 mod wave7_module;
@@ -179,15 +186,24 @@ mod wave7_module;
 )]
 #[path = "../../adapter/wave7_native.rs"]
 mod wave7_native;
+#[allow(
+    dead_code,
+    reason = "original pre-OFF admission awaits complete physical backend"
+)]
+#[path = "../../adapter/wave7_pre_off.rs"]
+mod wave7_pre_off;
 #[allow(dead_code, reason = "concrete boot callback routes")]
 #[path = "../../adapter/wave7_protocol.rs"]
 mod wave7_protocol;
-#[allow(dead_code, reason = "original recovery mailbox pending physical notification qualification")]
-#[path = "../../adapter/wave7_umac_mailbox.rs"]
-mod wave7_umac_mailbox;
 #[allow(dead_code, reason = "production physical journal services")]
 #[path = "../../adapter/wave7_services.rs"]
 mod wave7_services;
+#[allow(
+    dead_code,
+    reason = "original recovery mailbox pending physical notification qualification"
+)]
+#[path = "../../adapter/wave7_umac_mailbox.rs"]
+mod wave7_umac_mailbox;
 #[allow(dead_code, reason = "production integration in progress")]
 #[path = "../../adapter/wiphy.rs"]
 mod wiphy;
@@ -217,11 +233,20 @@ type ColdBootModule = wave7_native::Module<wave7_coldboot::ColdBoot>;
 #[cfg(wireless_redox_cold_boot)]
 use kernel::prelude::*;
 
-#[cfg(wireless_redox_cold_boot)]
+#[cfg(all(wireless_redox_cold_boot, not(wireless_redox_powered_diagnostic)))]
 module! {
     type: ColdBootModule,
     name: "wireless_ath12k_coldboot_native",
     authors: ["wireless-redox contributors"],
     description: "Wave7 native cold-boot diagnostic; no live removal or recovery",
+    license: "GPL",
+}
+
+#[cfg(all(wireless_redox_cold_boot, wireless_redox_powered_diagnostic))]
+module! {
+    type: ColdBootModule,
+    name: "wireless_ath12k_powered_diagnostic",
+    authors: ["wireless-redox contributors"],
+    description: "Wave7 paired powered REO diagnostic; retained cold-only lifetime",
     license: "GPL",
 }

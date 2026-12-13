@@ -44,6 +44,140 @@ static CALLBACKS: fn(
 #[used]
 static PERSISTENT: fn(&ReadyGroup) -> Result<Persistent> = Persistent::recover;
 
+// Instantiate the original partially qualified physical stages and HIF
+// owner. These are actual code-generation witnesses, not a Platform
+// implementation or an authorization to issue a quiescence proof.
+use super::{platform_resources::Owner as Resources, remoteproc::UserPd, wave7_dma_fence as fence};
+use wireless_ath12k::{
+    dp_hw::{self, HostSourceStop},
+    firmware_boot::Off,
+};
+
+#[used]
+static SOURCE_STOP: fn(&hif_start::Owner<Protocol>) -> Result<KBox<HostSourceStop>> =
+    hif_start::Owner::take_host_source_stop;
+
+#[used]
+static FENCE_CE: fn(&Resources) -> fence::PoweredCe = fence::PoweredCe::new;
+
+#[used]
+static FENCE_CE_PAIR: fn(
+    &mut fence::PoweredCe,
+    &mut fence::PoweredCe,
+    [&UserPd; 2],
+    [Off; 2],
+) -> Result = fence::PoweredCe::halt_group;
+
+#[used]
+static FENCE_HOST_SOURCES: fn(
+    &mut fence::PoweredCe,
+    &mut fence::PoweredCe,
+    [&UserPd; 2],
+    [&mut HostSourceStop; 2],
+) -> Result = fence::PoweredCe::halt_host_sources_group;
+
+#[used]
+static FENCE_TCL: fn(
+    &mut fence::PoweredCe,
+    &mut fence::PoweredCe,
+    [&UserPd; 2],
+    [&HostSourceStop; 2],
+) -> Result = fence::PoweredCe::halt_tcl_group;
+
+#[used]
+static FENCE_RX: fn(
+    &mut fence::PoweredCe,
+    &mut fence::PoweredCe,
+    [&UserPd; 2],
+    [&HostSourceStop; 2],
+) -> Result = fence::PoweredCe::halt_receive_group;
+
+#[used]
+static FENCE_WBM_MLO: fn(
+    &mut fence::PoweredCe,
+    &mut fence::PoweredCe,
+    [&UserPd; 2],
+    [&HostSourceStop; 2],
+    &mut dp_hw::wbm::admission::Session,
+) -> Result = fence::PoweredCe::close_mlo_admission_group;
+
+#[used]
+static TQM_PREFETCH: fn([&Resources; 2], [&UserPd; 2]) -> Result<[dp_hw::tqm::Observation; 2]> =
+    fence::observe_group_tqm_prefetch;
+
+#[used]
+static PEER_ADMISSION: fn(
+    [&Resources; 2],
+    [&UserPd; 2],
+    wireless_ath12k::qmi::diagnostic::PeerMlo,
+) -> Result<dp_hw::peer::admission::fetch::HostObservation> = fence::observe_group_peer_admission;
+
+#[used]
+static GCC_OBSERVATION: fn(&UserPd, &UserPd) -> Result<fence::Observation<fence::GccRegisters>> =
+    fence::observe;
+
+// Instantiate the actual joined service/paired admission path while
+// independent physical isolation is still being qualified.
+use super::{recovery::JoinedMember, wave7_pre_off as pre_off};
+use wireless_ath12k::platform_lifecycle::Inventory;
+
+#[used]
+static PRE_OFF_PAIR: for<'a> fn(
+    &Inventory,
+    [JoinedMember<'a, Protocol>; 2],
+) -> Result<pre_off::Pair<'a, Protocol>> =
+    |inventory, members| pre_off::Pair::new(inventory, members);
+
+#[used]
+static PRE_OFF_OWNER: fn(&pre_off::Pair<'_, Protocol>) -> Result<pre_off::Owner> =
+    pre_off::Owner::new;
+
+#[used]
+static PRE_OFF_STOP: fn(&mut pre_off::Owner, &pre_off::Pair<'_, Protocol>) -> Result<[Off; 2]> =
+    pre_off::Owner::stop;
+
+#[used]
+static PRE_OFF_VERIFY: fn(&pre_off::Owner, &pre_off::Pair<'_, Protocol>) -> Result<[Off; 2]> =
+    pre_off::Owner::verify_after_off;
+
+#[used]
+static POWERED_STOPS: fn(&pre_off::Pair<'_, Protocol>) -> Result<KBox<pre_off::PoweredStops>> =
+    pre_off::PoweredStops::new;
+
+#[used]
+static POWERED_HALT: fn(&mut pre_off::PoweredStops, &pre_off::Pair<'_, Protocol>) -> Result =
+    pre_off::PoweredStops::halt;
+
+// Code-generate the actual joined host REO command/status retirement
+// separately from the independently qualified physical fence.
+#[used]
+static REO_CACHE: fn(
+    &mut pre_off::PoweredStops,
+    &pre_off::Pair<'_, Protocol>,
+) -> Result<[wireless_ath12k::reo::CacheRestore; 2]> = pre_off::PoweredStops::probe_reo;
+
+// Code-generate the original paired parser flush and bracketed idle
+// observation, without manufacturing an aggregate or fabric witness.
+#[used]
+static PARSER_CACHE: fn(
+    &mut pre_off::PoweredStops,
+    &pre_off::Pair<'_, Protocol>,
+) -> Result<[dp_hw::wbm::ParserCache; 2]> = pre_off::PoweredStops::flush_parser;
+
+#[used]
+static IDLE_OBSERVATION: fn(
+    &mut pre_off::PoweredStops,
+    &pre_off::Pair<'_, Protocol>,
+) -> Result<[dp_hw::observation::IdleObservation; 2]> =
+    pre_off::PoweredStops::observe_idle_after_parser;
+
+// Code-generate the original reversible normal request, independently
+// of the currently admitted powered REO image.
+#[used]
+static IDLE_TRIAL: fn(
+    &mut pre_off::PoweredStops,
+    &pre_off::Pair<'_, Protocol>,
+) -> Result<dp_hw::idle_trial::Outcome> = pre_off::PoweredStops::probe_idle;
 // Code-generate the real boot-local RF checkout and return using the
 // installed Wave7 policy type. No detector, AP, or RF grant is enabled.
 use super::{

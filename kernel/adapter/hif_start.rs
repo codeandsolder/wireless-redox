@@ -380,6 +380,20 @@ impl Storage {
     }
 }
 
+// Keep the fallible geometry constructor and its result copy outside
+// the original HIF lock/ownership transfer's stack frame.
+#[inline(never)]
+fn allocate_host_stop<const N: usize>(
+    initialized: &dp_hw::Initialized,
+    construct: fn(
+        &dp_hw::Initialized,
+    ) -> core::result::Result<dp_hw::HostRingStop<N>, dp_hw::Error>,
+) -> Result<KBox<dp_hw::HostRingStop<N>>> {
+    let storage = KBox::new_uninit(GFP_KERNEL)?;
+    let plan = construct(initialized).map_err(|_| EINVAL)?;
+    Ok(storage.write(plan))
+}
+
 /// The original armed datapath allocation set is recorded before the
 /// first hardware write, even if initialization fails partway through.
 struct Datapath<P: htc::Protocol> {
@@ -388,6 +402,7 @@ struct Datapath<P: htc::Protocol> {
     umac: Option<ce::UmacInventory>,
     lmac: Option<ce::LmacBindings>,
     runtime: Option<KBox<datapath::Runtime<P>>>,
+    host_stop_taken: u8,
     tx_monitor: Option<KBox<tx_monitor::Session>>,
     cookie_regions: KVVec<wireless_ath12k::srng_hw::DmaRegion>,
 }
@@ -400,6 +415,7 @@ impl<P: htc::Protocol> Datapath<P> {
             umac: None,
             lmac: None,
             runtime: None,
+            host_stop_taken: 0,
             tx_monitor: None,
             cookie_regions: KVVec::new(),
         }
@@ -1805,6 +1821,115 @@ impl<P: htc::Protocol> Owner<P> {
         controller.join_delivery()?;
         self.0.state.lock().joined = true;
         Ok(())
+    }
+
+    /// Borrow the original installed radio only after all normal HIF
+    /// producers join. No runtime or upper callback authority is returned.
+    fn joined_cache_radio(&self) -> Result<Arc<datapath::RadioOf<P>>> {
+        let radio = {
+            let state = self.0.state.lock();
+            if !state.closed || !state.joined || state.drained || state.released {
+                return Err(EBUSY);
+            }
+            state
+                .datapath
+                .as_ref()
+                .and_then(|dp| dp.runtime.as_ref())
+                .and_then(|runtime| runtime.installed_radio())
+                .cloned()
+                .ok_or(ENODEV)?
+        };
+        if radio.boot() != self.boot() {
+            return Err(EINVAL);
+        }
+        Ok(radio)
+    }
+
+    fn cache_readback(&self) -> Result<dp_hw::observation::ReoCacheBlock> {
+        self.0
+            .resources
+            .with(|armed| armed.fixed_mapping()?.observe_reo_cache_block())
+    }
+
+    #[inline(never)]
+    pub(crate) fn cache_prepare_step(&self, deadline_ns: u64) -> Result<bool> {
+        self.joined_cache_radio()?.cache_prepare_step(deadline_ns)
+    }
+
+    #[inline(never)]
+    pub(crate) fn cache_flush_step(
+        &self,
+        original: dp_hw::observation::ReoCacheBlock,
+        address: u64,
+        deadline_ns: u64,
+    ) -> Result<wireless_ath12k::reo::CacheProgress> {
+        self.joined_cache_radio()?
+            .cache_flush_step(original, address, deadline_ns, || self.cache_readback())
+    }
+
+    #[inline(never)]
+    pub(crate) fn cache_revalidate(&self) -> Result<wireless_ath12k::reo::CacheRestore> {
+        self.joined_cache_radio()?
+            .cache_revalidate(|| self.cache_readback())
+    }
+
+    #[inline(never)]
+    pub(crate) fn cache_unblock_step(
+        &self,
+        deadline_ns: u64,
+    ) -> Result<wireless_ath12k::reo::RestoreProgress> {
+        self.joined_cache_radio()?
+            .cache_unblock_step(deadline_ns, || self.cache_readback())
+    }
+
+    /// Transfer the single retained stop plan derived from the exact
+    /// initialized UMAC inventory, including initialization that completed
+    /// before runtime/cursor binding. Only the joined recovery owner may
+    /// acquire it. The caller retains the original plan across all failed
+    /// physical operations; it must never rebaseline the source cursors.
+    /// Missing full initialization is not evidence that DMA is absent.
+    #[inline(never)]
+    pub(crate) fn take_host_source_stop(&self) -> Result<KBox<dp_hw::HostSourceStop>> {
+        self.take_host_stop(1, dp_hw::Initialized::host_source_stop)
+    }
+
+    pub(crate) fn take_host_destination_stop(&self) -> Result<KBox<dp_hw::HostDestinationStop>> {
+        self.take_host_stop(2, dp_hw::Initialized::host_destination_stop)
+    }
+
+    #[inline(never)]
+    fn take_host_stop<const N: usize>(
+        &self,
+        flag: u8,
+        construct: fn(
+            &dp_hw::Initialized,
+        ) -> core::result::Result<dp_hw::HostRingStop<N>, dp_hw::Error>,
+    ) -> Result<KBox<dp_hw::HostRingStop<N>>> {
+        let mut state = self.0.state.lock();
+        if !state.closed || !state.joined || state.drained || state.released {
+            return Err(EBUSY);
+        }
+        let dp = state.datapath.as_deref_mut().ok_or(ENODEV)?;
+        if dp.host_stop_taken & flag != 0 {
+            return Err(EBUSY);
+        }
+        let initialized = match (
+            dp.umac.as_ref(),
+            dp.hardware
+                .as_ref()
+                .and_then(|hardware| hardware.umac.as_ref()),
+        ) {
+            (Some(inventory), None) => inventory.initialized(),
+            (None, Some(initialized)) => initialized,
+            (None, None) => return Err(ENODEV),
+            (Some(_), Some(_)) => return Err(EINVAL),
+        };
+        if initialized.init().boot() != self.boot() {
+            return Err(EINVAL);
+        }
+        let plan = allocate_host_stop(initialized, construct)?;
+        dp.host_stop_taken |= flag;
+        Ok(plan)
     }
 
     pub(super) fn drain<'a>(&'a self, proof: &'a Quiesced) -> Result<Drained<'a, P>> {
