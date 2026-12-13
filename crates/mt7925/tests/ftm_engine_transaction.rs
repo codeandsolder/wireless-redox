@@ -2372,6 +2372,74 @@ mod physical_route {
     }
 
     #[test]
+    fn alternate_producer_activity_blocks_preload_and_preserves_owned_commands()
+    -> Result<(), String> {
+        // Each recovered callback, band mode, filter mask and count is
+        // independently sufficient to reject the otherwise idle PHY.
+        for (address, value) in [
+            (0x0226_4f88, 0xe009_e6d0),
+            (0x0226_4f8c, 1),
+            (0x0223_9d60, 1),
+            (0x0223_9d6c, 1 << 16),
+            (0x0225_d93c, 1),
+            (0x0225_d95c, 1 << 16),
+        ] {
+            let mut f = Fixture::new()?;
+            f.idle_for_preload(0x4000_0000);
+            f.bus.borrow_mut().device.registers.insert(address, value);
+            assert!(f.reserve(0, 0).is_err());
+            assert!(!f.owner.active());
+            assert_eq!(f.bus.borrow().device.writes, 0);
+            f.bus.borrow_mut().device.registers.insert(address, 0);
+            f.reserve(0, 0)?;
+            assert!(!f.preload(1)?);
+            let writes = f.bus.borrow().device.writes;
+            f.bus.borrow_mut().device.registers.insert(address, value);
+            assert!(f.preload(32).is_err());
+            assert!(f.owner.active() && f.owner.faulted());
+            let bus = f.bus.borrow();
+            assert_eq!(bus.device.writes, writes);
+            assert_eq!((bus.route, bus.route_writes, bus.acks), (0xd803, 0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn alternate_producer_activation_after_preload_prevents_route_and_ack() -> Result<(), String> {
+        for after_route in [false, true] {
+            let mut f = Fixture::new()?;
+            f.idle_for_preload(0x4000_0000);
+            f.reserve(0, 0)?;
+            f.finish_preload()?;
+            f.negotiated();
+            if after_route {
+                f.begin()?;
+                let snapshot = f.hold(110)?;
+                let mut tx = f.admit(110, snapshot, [Fixture::candidate(105)?])?;
+                f.bus
+                    .borrow_mut()
+                    .device
+                    .registers
+                    .insert(0x0226_4f88, 0xe009_e6d0);
+                assert!(f.service(&mut tx).is_err());
+            } else {
+                f.bus
+                    .borrow_mut()
+                    .device
+                    .registers
+                    .insert(0x0226_4f88, 0xe009_e6d0);
+                assert!(f.begin().is_err());
+                assert_eq!(f.bus.borrow().route_writes, 0);
+            }
+            assert!(f.owner.active() && f.owner.faulted());
+            let bus = f.bus.borrow();
+            assert_eq!(bus.acks, 0);
+            assert_eq!(bus.device.uploads, 1345);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn marker_loss_at_negotiation_or_first_estimator_access_faults_original_owner()
     -> Result<(), String> {
         for when in 0..3 {

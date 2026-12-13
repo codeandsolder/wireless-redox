@@ -34,6 +34,35 @@ const GATES: [u32; 11] = [
     0x830a_5e60,
 ];
 
+// Independent stock-firmware witnesses for the alternate CSI report
+// producer. The two callback slots are used by e009e1ec; e009e2de
+// skips hardware disable while either remains occupied. The two
+// fourteen-byte band records and five-address filter are shared with
+// unified command 0x4a. This check is deliberately only a rejection
+// witness; zero observations cannot grant continuous producer exclusion.
+const PRODUCERS: [u32; 6] = [
+    0x0226_4f88,
+    0x0226_4f8c,
+    0x0223_9d60,
+    0x0223_9d6c,
+    0x0225_d93c,
+    0x0225_d95c,
+];
+
+fn check_producers<B: mmio::Io>(regs: &mut Registers<B>) -> Result<(), Error<B::Error>> {
+    let [first, second, band0, band1, mask, count] = fields(regs, PRODUCERS)?;
+    if first != 0
+        || second != 0
+        || band0 & 0xff != 0
+        || band1 & 0x00ff_0000 != 0
+        || mask != 0
+        || count & 0x00ff_0000 != 0
+    {
+        return Err(Error::Identity);
+    }
+    Ok(())
+}
+
 /// The two physically observed pre-command ready encodings are both
 /// admissible, but any change during the program invalidates its owner.
 fn guard<B: mmio::Io>(regs: &mut Registers<B>) -> Result<u32, Error<B::Error>> {
@@ -85,6 +114,7 @@ struct Witness {
 impl Witness {
     fn capture<B: mmio::Io>(regs: &mut Registers<B>) -> Result<Self, Error<B::Error>> {
         let ready = guard(regs)?;
+        check_producers(regs)?;
         let gates = idle_gates(regs)?;
         let selector = physical(regs, SELECTOR)?;
         if status(regs)? & BUSY_MASK != 0 || guard(regs)? != ready {
@@ -110,6 +140,7 @@ impl Witness {
         boundary: bool,
     ) -> Result<(), Error<B::Error>> {
         self.guard(regs)?;
+        check_producers(regs)?;
         if idle_gates(regs)? != self.gates
             || physical(regs, SELECTOR)? != self.selector
             || (status(regs)? & BUSY_MASK != 0 && boundary)
@@ -296,6 +327,7 @@ pub(super) fn verify_marker<B: mmio::Io>(
     regs: &mut Registers<B>,
     marker: u32,
 ) -> Result<(), Error<B::Error>> {
+    check_producers(regs)?;
     if physical(regs, SELECTOR)? != marker || status(regs)? & BUSY_MASK != 0 {
         return Err(Error::Identity);
     }
