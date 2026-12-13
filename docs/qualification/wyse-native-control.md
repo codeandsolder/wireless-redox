@@ -3053,3 +3053,49 @@ Evidence:
 `native-trace-identity-20261213-80d5548b/`
 (manifest 0ea0ce6b6b1c8a9cf2038aa0ad4b7650c8259fc7486d021127523f4c8e5724cb).
 Stock driver and wired management restored; lease released.
+
+
+#### Original RTOS receive-wait boundary
+
+The original WIFI task can be observed at the top-level message
+receive independently of shared trace writer serialization.
+Task descriptor 0x02209ed0 identifies TCB 0x022022d0 and queue
+0x022023a0. The original infinite queue receive at 0x0080904e
+links the TCB event item into queue+0x24 and state item into the
+indefinite scheduler list 0x02208524. Its blocking ecall at
+0x00809170 saves a real 0x80-byte trap frame (MEPC +0, RA +4,
+mstatus +0x74). The two original caller frames put return PCs
+0x00820402 at saved SP+0xcc and 0x0090d830 at +0xfc. The latter is
+the top-level WIFI receive call, not a nested queue wait.
+
+Require original task and queue geometry, both scheduler-current
+and trap-owner TCBs agreeing and not WIFI, zero IRQ nesting,
+reciprocal receive waiter links and empty queue, original state
+container, bounded saved SP and exact saved register/return frame
+in forward/reverse order. A stale saved PC or a detached/ready
+task cannot qualify. Original recovery guards and latched recovery
+authority remain required.
+
+Stock physical qualification: baseline 80 pairs (148/160 individual
+views linked to the original receive wait); corrected six HIF
+cycles (three full power, three original sleep policy), all
+accepted, 330 paired views, 239 confirmed. Held 109/180, resumed
+110/120, baseline/restored 20/30. Each of the twelve HIF results
+has a subsequent paired top-level receive confirmation; first
+confirmed brackets end 2.556–6.735 ms after ACK, maximum bracket
+2.408 ms. IRQ nesting is dynamic, not identity. Eight views
+occurred during nesting=1; active task and pending work remain
+distinct from a receive wait. Original stock restoration passed
+and leases released. Evidence in
+`/home/jan/analysis/mt7925-station-fence-20261210/wifi-queue-hif-qualified-20261213-80d5548b/`
+and sibling `native-trace-observer-20261213-80d5548b/`.
+Raw SHA256 a3f2922e15b155a43a1053cdd3b4910845d626dd374ba9adb3049272be0380a2.
+
+Native HIF qualification now observes this task boundary after
+accepted suspend and the existing owner/transport checks, before
+IRQ/DMA mutation, and after resume before ordinary publication.
+It is a point execution witness only, not a global or per-peer
+producer exclusion proof. The MCU can wake the task after the
+observation; retained DMA and independently executing/deferred
+producers still need their own retirement authority. Native system
+sleep admission is not enabled by this change.

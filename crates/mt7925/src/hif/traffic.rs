@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Live transport-idle predicates of the qualified `PCIe` HIF firmware.
 
-use super::{GateObservation, PcieGateLayout, RX_FILTER_CID, WOW_CID, classify_identity, combine};
+use super::{
+    GateObservation, PcieGateLayout, RX_FILTER_CID, WOW_CID, classify_identity, combine, read_words,
+};
 use crate::{
     dma::DMA_BUSY,
     firmware,
@@ -232,7 +234,7 @@ fn wow_idle<E>(
     read: &mut impl FnMut(u32) -> Result<u32, E>,
     reverse: bool,
 ) -> Result<GateObservation, E> {
-    let words = owner_words(read, WOW_REGISTERS, reverse)?;
+    let words = read_words(read, WOW_REGISTERS, reverse)?;
     let [
         cid,
         handler,
@@ -309,30 +311,11 @@ const GENERATED_TX_REGISTERS: [u32; 9] = [
     0x0226_061c, // count
 ];
 
-fn owner_words<const N: usize, E>(
-    read: &mut impl FnMut(u32) -> Result<u32, E>,
-    addresses: [u32; N],
-    reverse: bool,
-) -> Result<[u32; N], E> {
-    let mut words = [0; N];
-    let entries = words.iter_mut().zip(addresses);
-    if reverse {
-        for (word, address) in entries.rev() {
-            *word = read(address)?;
-        }
-    } else {
-        for (word, address) in entries {
-            *word = read(address)?;
-        }
-    }
-    Ok(words)
-}
-
 fn rx_filter_idle<E>(
     read: &mut impl FnMut(u32) -> Result<u32, E>,
     reverse: bool,
 ) -> Result<GateObservation, E> {
-    let words = owner_words(read, RX_FILTER_REGISTERS, reverse)?;
+    let words = read_words(read, RX_FILTER_REGISTERS, reverse)?;
     let [cid, handler, configuration, bss, scratch] = words;
     Ok(if words.contains(&u32::MAX) {
         GateObservation::Unavailable
@@ -349,7 +332,7 @@ fn generated_tx_idle<E>(
     read: &mut impl FnMut(u32) -> Result<u32, E>,
     reverse: bool,
 ) -> Result<GateObservation, E> {
-    let words = owner_words(read, GENERATED_TX_REGISTERS, reverse)?;
+    let words = read_words(read, GENERATED_TX_REGISTERS, reverse)?;
     let [
         context,
         next,

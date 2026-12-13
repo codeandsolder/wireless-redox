@@ -146,6 +146,7 @@ enum HifObservation {
     RxFilterIdle,
     GeneratedTxIdle,
     ResultSource,
+    TaskWait { suspended: bool },
     Gate { suspended: bool },
 }
 
@@ -418,6 +419,15 @@ impl Context {
             .map_err(Failure::Kernel)?;
         Self::observe_hif(&self.control, layout, HifObservation::GeneratedTxIdle)
             .map_err(Failure::Kernel)?;
+        // The accepted result may precede the enclosing WIFI dispatcher
+        // return. Require an actual top-level receive wait under the
+        // still-closed host admission before touching IRQ/DMA ownership.
+        Self::observe_hif(
+            &self.control,
+            layout,
+            HifObservation::TaskWait { suspended: true },
+        )
+        .map_err(Failure::Kernel)?;
         // Once IRQ/DMA mutation starts, a partial failure is not known to
         // be reversible without independently qualifying the hardware.
         self.power = PowerState::Faulted;
@@ -508,7 +518,12 @@ impl Context {
                 // Reopen ordinary publication only after the distinct
                 // retained RX owner is still unconfigured and idle.
                 Self::observe_hif(&self.control, layout, HifObservation::NonWowIdle)?;
-                Self::observe_hif(&self.control, layout, HifObservation::RxFilterIdle)
+                Self::observe_hif(&self.control, layout, HifObservation::RxFilterIdle)?;
+                Self::observe_hif(
+                    &self.control,
+                    layout,
+                    HifObservation::TaskWait { suspended: false },
+                )
             },
         );
         match result {
@@ -568,6 +583,9 @@ impl Context {
                         HifObservation::RxFilterIdle => layout.observe_rx_filter_idle(read),
                         HifObservation::GeneratedTxIdle => layout.observe_generated_tx_idle(read),
                         HifObservation::ResultSource => layout.observe_result_source(read),
+                        HifObservation::TaskWait { suspended } => {
+                            layout.observe_wifi_receive_wait(suspended, read)
+                        }
                         HifObservation::Gate { suspended: true } => {
                             layout.observe_suspended_idle(read)
                         }
