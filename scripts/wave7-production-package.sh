@@ -753,6 +753,85 @@ check_prepared_source() {
         "$pinned" "$prepared" "$module" "$arch"
 }
 
+# Both driver and privileged userspace daemon must originate in the
+# same pinned workspace. Bind the actual vendored archive, full prepared
+# source tree and Cargo install output, then replay OpenWrt's real strip.
+dfs_vendor_archive() (
+    local tree=$1 pin="$1/package/kernel/wireless-redox/source.mk" version archive hash
+    version=$(sed -n 's/^WIRELESS_REDOX_VERSION:=//p' "$pin")
+    [[ $version =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+~-]*$ ]] || fail 'invalid shared DFS version'
+    archive="$tree/dl/wireless-dfs-store-$version-vendor.tar.zst"
+    test -f "$archive" && test ! -L "$archive" || fail 'missing exact DFS vendor archive'
+    hash=$(sha256sum "$archive") || return 1
+    test "$(sed -n 's/^WIRELESS_REDOX_DFS_VENDOR_HASH:=//p' "$pin")" = "${hash%% *}" ||
+        fail 'DFS vendor archive differs from shared source pin'
+    printf '%s\n' "$archive"
+)
+
+check_dfs_package_source() (
+    local tree=$1 kernel=$2 pinned=$3 work=$4 packaged=$5
+    local vendor package_dir="$1/package/utils/wireless-dfs-store" version prepared installed target profile path
+    local -a paths
+    vendor=$(dfs_vendor_archive "$tree") || return 1
+    version=${vendor##*/wireless-dfs-store-}
+    version=${version%-vendor.tar.zst}
+    mkdir "$work/dfs-vendor" || return 1
+    tar --zstd -xf "$vendor" -C "$work/dfs-vendor" || return 1
+    test "$(find "$work/dfs-vendor" -mindepth 1 -maxdepth 1 -printf '%f\n')" = "wireless-dfs-store-$version" ||
+        fail 'unexpected DFS vendor archive root'
+    # Resolve the original package's actual Cargo install paths/profile.
+    cat > "$work/dfs-paths.mk" <<'MAKE'
+.PHONY: wave7-dfs-build-paths
+wave7-dfs-build-paths:
+	@printf '%s\n' "$(PKG_BUILD_DIR)" "$(PKG_INSTALL_DIR)" "$(RUSTC_TARGET_ARCH)" "$(CARGO_PKG_PROFILE)"
+MAKE
+    make -s -C "$package_dir" "TOPDIR=$tree" -f Makefile -f "$work/dfs-paths.mk" \
+        wave7-dfs-build-paths > "$work/dfs-build-paths.txt" || return 1
+    mapfile -t paths < "$work/dfs-build-paths.txt"
+    test "${#paths[@]}" = 4 || fail 'invalid DFS build path inventory'
+    prepared=${paths[0]}
+    installed=${paths[1]}
+    target=${paths[2]}
+    profile=${paths[3]}
+    [[ "$prepared" == "$(dirname "$(dirname "$kernel")")/wireless-dfs-store-$version" &&
+       "$installed" == "$prepared/ipkg-install" &&
+       "$target" =~ ^[a-zA-Z0-9_+-]+$ && "$profile" =~ ^[a-zA-Z0-9_-]+$ ]] ||
+        fail 'DFS package build paths differ from exact target tree'
+    [[ $profile != dev ]] || profile=debug
+    local linked="$prepared/target/$target/$profile/wireless-dfs-store"
+    local executable="$installed/bin/wireless-dfs-store"
+    for path in "$linked" "$executable" "$packaged"; do
+        test -f "$path" && test ! -L "$path" && test -x "$path" ||
+            fail "missing regular DFS executable: $path"
+    done
+    cmp -s "$linked" "$executable" || fail 'DFS cargo install differs from original linked executable'
+    sha256sum "$vendor" "$tree/package/kernel/wireless-redox/source.mk" "$package_dir/Makefile" \
+        "$tree/staging_dir/host/bin/cargo" "$linked" "$executable" > "$work/dfs-inputs.sha256" || return 1
+    check_dfs_prepared "$tree" "$pinned" "$work" > "$work/dfs-source.log" || return 1
+    local scripts
+    scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+    uv run --offline --no-project python -B "$scripts/wave7-source-inventory.py" \
+        dfs-metadata "$work/dfs-vendor/wireless-dfs-store-$version" "$tree/staging_dir/host/bin/cargo" \
+        "$work/dfs-cargo-metadata.json" >> "$work/dfs-source.log" || return 1
+    cat "$work/dfs-source.log"
+    replay_package_stripping "$tree" "$package_dir" "$executable" "$packaged" \
+        usr/sbin/wireless-dfs-store "$work" "$work/dfs-rstrip.log" ||
+        fail 'packaged DFS executable differs from actual stripped Cargo output'
+    sha256sum -c --quiet "$work/dfs-inputs.sha256" || fail 'DFS build inputs changed during verification'
+    echo 'WAVE7 EXACT DFS SOURCE AND PACKAGED EXECUTABLE PASS'
+)
+
+check_dfs_prepared() (
+    local tree=$1 pinned=$2 work=$3 arch scripts prepared archived
+    arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$tree/.config")
+    scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+    IFS= read -r prepared < "$work/dfs-build-paths.txt"
+    archived="$work/dfs-vendor/${prepared##*/}"
+    sha256sum -c --quiet "$work/dfs-inputs.sha256" || fail 'DFS build inputs changed'
+    uv run --offline --no-project python -B "$scripts/wave7-source-inventory.py" \
+        dfs "$pinned" "$archived" "$prepared" "$arch"
+)
+
 # Use the actual Kbuild result, not a grep of Makefile syntax: a composite
 # can be selected by a conditional variable or other ordinary Kbuild rule.
 check_kbuild_module() (
@@ -790,22 +869,28 @@ check_kbuild_stack() (
 # Reproduce the actual selected package's stripping policy, with its own
 # cross-toolchain and Kconfig. A copied build ID alone does not establish
 # that the remaining ELF bytes originated from Kbuild.
-check_kbuild_packaging() (
-    local tree=$1 original=$2 packaged=$3 scratch=$4
+replay_package_stripping() (
+    local tree=$1 package_dir=$2 original=$3 packaged=$4 relative=$5 scratch=$6 log=$7
     local replay
     replay=$(mktemp -d "$scratch/rstrip-replay.XXXXXXXX")
     trap 'rm -rf -- "$replay"' EXIT
-    mkdir "$replay/payload"
-    cp "$original" "$replay/payload/"
+    mkdir -p "$replay/payload/$(dirname "$relative")"
+    cp -p "$original" "$replay/payload/$relative"
     cat > "$replay/verify.mk" <<'MAKE'
 .PHONY: verify-kbuild-packaging
 verify-kbuild-packaging:
 	$(RSTRIP) "$(VERIFY_DIR)"
 MAKE
-    make -C "$tree/package/kernel/wireless-redox" "TOPDIR=$tree" -f Makefile -f "$replay/verify.mk" \
-        "VERIFY_DIR=$replay/payload" V=s verify-kbuild-packaging > "$scratch/kbuild-rstrip.log" 2>&1 ||
-        fail 'could not replay actual Kbuild package stripping'
-    cmp -s "$replay/payload/${original##*/}" "$packaged" ||
+    make -C "$package_dir" "TOPDIR=$tree" -f Makefile -f "$replay/verify.mk" \
+        "VERIFY_DIR=$replay/payload" V=s verify-kbuild-packaging > "$log" 2>&1 ||
+        fail 'could not replay actual package stripping'
+    cmp -s "$replay/payload/$relative" "$packaged"
+)
+
+check_kbuild_packaging() (
+    local tree=$1 original=$2 packaged=$3 scratch=$4
+    replay_package_stripping "$tree" "$tree/package/kernel/wireless-redox" \
+        "$original" "$packaged" "${original##*/}" "$scratch" "$scratch/kbuild-rstrip.log" ||
         fail 'packaged module differs from actual stripped Kbuild module'
 )
 
@@ -884,6 +969,7 @@ main() (
     test "${archive##*/}" = "wireless-redox-$source_revision.tar.gz"
     archive_hash=$(sha256sum "$archive")
     rg -Fxq "WIRELESS_REDOX_SOURCE_HASH:=${archive_hash%% *}" "$source_pin"
+    vendor=$(dfs_vendor_archive "$tree")
     git -C "$repo" cat-file -e "$source_revision:kernel/production/ath12k/Kbuild"
     git -C "$repo" cat-file -e "$source_revision:kernel/production/ath12k/module.rs"
     work=$(mktemp -d "$evidence/work.XXXXXXXX")
@@ -898,7 +984,7 @@ main() (
         "$normal_debug" "$normal_kernel" "$ram_debug" "$ram_kernel" "$normal_dtb" "$ram_dtb" \
         "$tree/public-key.pem" "$tree/staging_dir/packages/qualcommbe/packages.adb" \
         "$kernel/include/config/kernel.release" \
-        "$kernel/.vermagic" "$recipe" "$source_pin" "$inventory" "$archive" "$package" "$dfs_apk" "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk" \
+        "$kernel/.vermagic" "$recipe" "$source_pin" "$inventory" "$archive" "$vendor" "$package" "$dfs_apk" "$receipt/image.apk" "$receipt/first.apk" "$receipt/second.apk" \
         "$receipt/openwrt-revision" "$receipt/source-inputs.sha256" "$receipt/apk.sha256" \
         "$receipt/first.clean.log" "$receipt/first.compile.log" "$receipt/second.clean.log" "$receipt/second.compile.log" > "$work/inputs.sha256"
     check_image_dtb_replay "$tree" "$kernel" "$work" "$normal_dtb" "$ram_dtb"
@@ -1033,6 +1119,8 @@ main() (
         test -f "$root/$path" && test ! -L "$root/$path"
         cmp -s "$work/dfs/$path" "$root/$path" || fail "image DFS package differs: $path"
     done
+    check_dfs_package_source "$tree" "$kernel" "$work/pinned/wireless-redox-$source_revision" "$work" \
+        "$work/dfs/usr/sbin/wireless-dfs-store"
     llvm-readelf -h "$work/dfs/usr/sbin/wireless-dfs-store" > "$work/dfs.elf"
     rg -q 'Machine:[[:space:]]+AArch64' "$work/dfs.elf"
     for pkg in iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
@@ -1067,13 +1155,14 @@ main() (
         --verify-report "$root" "$work/root-replay.json"
     check_prepared_source "$tree" "$work/pinned/wireless-redox-$source_revision" \
         "$image_base/wireless-redox-$source_revision" "$module"
+    check_dfs_prepared "$tree" "$work/pinned/wireless-redox-$source_revision" "$work"
     sha256sum -c "$work/inputs.sha256"
     sha256sum -c "$work/installed-archives.sha256"
     test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
     check_clean_tree "$tree"
     check_published_source "$repo" "$source_revision"
     persist_package_root_receipt "$root" "$work" "$evidence" "$work/root-replay.json"
-    cp "$work/"{inputs.sha256,root-replay.json,closure.json,metadata,elf,dtb-replay.log,kbuild-rstrip.log,stack.log} "$evidence/"
+    cp "$work/"{inputs.sha256,root-replay.json,closure.json,metadata,elf,dtb-replay.log,kbuild-rstrip.log,stack.log,dfs-inputs.sha256,dfs-source.log,dfs-rstrip.log,dfs-build-paths.txt,dfs-cargo-metadata.json} "$evidence/"
     printf '%s\n' "$owrt_revision" > "$evidence/openwrt-revision"
     printf '%s\n' "$source_revision" > "$evidence/wireless-revision"
     printf '%s %s\n' "$module" "$layout" > "$evidence/module-policy"

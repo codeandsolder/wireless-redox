@@ -140,6 +140,38 @@ actual transitive nftables dependencies pass. A wrong signed payload
 digest fails before solving. No original APK or ELF is modified and no
 package is installed into the target image.
 
+## DFS daemon source and packaged executable
+
+Both normal and coldboot admission verify the shared source pin's actual
+Cargo vendor archive SHA-256. Compare every original workspace path
+against the exact Git archive; only the generator's appended Cargo
+configuration and vendor tree may differ. Verify each locked external
+crate identity, file inventory and file checksum. The original OpenWrt
+Cargo executes `metadata --locked --offline` in the archived workspace,
+and every resolved manifest must belong to that workspace or its vendor
+tree, never a host registry cache. Compare the entire archived source
+and vendor tree to the actual prepared package before and after the
+remaining admission checks, excluding only generated build/staging outputs.
+
+Query the original package Makefile for its build directory, Cargo target,
+profile and install directory. Verify the actual linked daemon equals its
+Cargo install output; reproduce the real OpenWrt `RSTRIP` transformation
+and compare byte-for-byte against the authenticated extracted DFS APK.
+The report binds vendor archive, source pin, package recipe, actual Cargo
+and both executable inputs. The outer production admission rechecks that
+manifest after userspace qualification. This attests actual prepared
+sources and package output provenance, not an independent clean rebuild.
+
+Regression `scripts/tests/wave7-source-inventory.sh --dfs OPENWRT KERNEL
+SCRATCH` passed against both real retained fourth and original normal
+builds, including altered workspace/prepared source, vendored file or
+lock digest, host-cache Cargo fallback and different executable negatives.
+The retained fourth verifies 1166 pinned paths, 452 vendor files and
+1852 prepared paths; the original normal verifies 965, 359 and 1508
+respectively. Both resolve eight exact workspace/vendor packages and
+reproduce the packaged executable without recompiling. Test copies and
+restrip output are disposable scratch.
+
 ## Retained kernel module development
 
 The development build consumes the complete `kernel-payload.expected`

@@ -406,6 +406,7 @@ wave7_preflight() (
             --verify-report "$image_root" "$evidence/package/root-replay.json"
         sha256sum -c "$evidence/package/inputs.sha256"
         sha256sum -c "$evidence/package/installed-package-files.sha256"
+        sha256sum -c "$evidence/package/dfs-inputs.sha256"
         cp "$work/inputs.sha256" "$work/repository.sha256" "$work/userspace-elf-closure.json" \
             "$work/wpad.metadata" "$work/common.metadata" "$work/wpad.elf" \
             "$work/runtime-packages" "$work/runtime-package-names" "$work/solved-userspace-closure.json" \

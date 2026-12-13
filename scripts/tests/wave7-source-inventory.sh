@@ -4,6 +4,138 @@
 set -euo pipefail
 # shellcheck source=../wave7-production-package.sh
 source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
+if [[ ${1:-} == --dfs && $# == 4 ]]; then
+    dfs_tree=$(realpath -e "$2")
+    dfs_kernel=$(realpath -e "$3")
+    dfs_scratch=$(realpath -e "$4")
+    scripts=$(dirname "$(realpath "$0")")/..
+    repo=$(git -C "$scripts" rev-parse --show-toplevel)
+    pin="$dfs_tree/package/kernel/wireless-redox/source.mk"
+    revision=$(sed -n 's/^WIRELESS_REDOX_SOURCE_VERSION:=//p' "$pin")
+    [[ $revision =~ ^[0-9a-f]{40}$ ]]
+    version=$(inventory_field wireless-dfs-store Version "$dfs_tree/tmp/.packageinfo")
+    apk="$dfs_tree/staging_dir/host/bin/apk"
+    package="$dfs_tree/staging_dir/packages/qualcommbe/wireless-dfs-store-$version.apk"
+    work=$(mktemp -d "$dfs_scratch/dfs-source-contract.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    mkdir "$work/pinned" "$work/apk" "$work/keys"
+    cp "$dfs_tree/public-key.pem" "$work/keys/"
+    "$apk" --keys-dir "$work/keys" --network=no --logfile=no verify "$package"
+    git -C "$repo" archive "$revision" | tar -xf - -C "$work/pinned"
+    "$apk" --allow-untrusted extract --destination "$work/apk" --no-chown "$package"
+    binary="$work/apk/usr/sbin/wireless-dfs-store"
+    check_dfs_package_source "$dfs_tree" "$dfs_kernel" "$work/pinned" "$work" "$binary"
+    check_dfs_prepared "$dfs_tree" "$work/pinned" "$work"
+    IFS= read -r prepared < "$work/dfs-build-paths.txt"
+    archived="$work/dfs-vendor/${prepared##*/}"
+    arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$dfs_tree/.config")
+    # Use small exact archive-only copies for mutation cases, never the
+    # actual prepared target tree or its regenerable Cargo objects.
+    uv run --offline --no-project python -B - "$scripts/wave7-source-inventory.py" \
+        "$work/pinned" "$archived" "$work" "$arch" "$dfs_tree/staging_dir/host/bin/cargo" <<'PY'
+import json
+from pathlib import Path
+import runpy
+import shutil
+import sys
+
+implementation, pinned, archived, work, arch, cargo = sys.argv[1:]
+pinned, archived, work, cargo = map(Path, (pinned, archived, work, cargo))
+audit = runpy.run_path(implementation)
+verify = audit["verify_dfs"]
+metadata = audit["verify_cargo_metadata"]
+candidate = work / "prepared-copy"
+shutil.copytree(archived, candidate, symlinks=True)
+verify(pinned, archived, candidate, arch)
+
+
+def reject(call, expected):
+    try:
+        call()
+    except ValueError as error:
+        assert expected in str(error), error
+    else:
+        raise AssertionError(f"accepted invalid DFS source: {expected}")
+
+
+def check():
+    verify(pinned, archived, candidate, arch)
+
+
+source = candidate / "scripts/dfs-store/src/main.rs"
+original = source.read_bytes()
+source.write_bytes(original + b"\n// changed prepared source\n")
+reject(check, "prepared source bytes differ")
+source.write_bytes(original)
+extra = source.with_name("unpinned.rs")
+extra.touch()
+reject(check, "unexpected prepared source entry")
+extra.unlink()
+
+# A vendored archive can no longer replace the pinned workspace even
+# if the prepared tree was extracted from those altered archive bytes.
+original_lock = (archived / "Cargo.lock").read_bytes()
+for root in (archived, candidate):
+    (root / "Cargo.lock").write_bytes(original_lock + b"\n# changed lock\n")
+reject(check, "prepared source bytes differ: Cargo.lock")
+for root in (archived, candidate):
+    (root / "Cargo.lock").write_bytes(original_lock)
+
+# A matching archive/prepared pair is not enough when the actual vendor
+# file content or package checksum disagrees with Cargo's locked identity.
+checksum = next((archived / "vendor").glob("*/.cargo-checksum.json"))
+relative = checksum.relative_to(archived)
+record = json.loads(checksum.read_text())
+file = relative.parent / next(name for name in record["files"] if name.endswith(".rs"))
+original = (archived / file).read_bytes()
+for root in (archived, candidate):
+    (root / file).write_bytes(original + b"\n// changed vendor file\n")
+reject(check, "vendored file digest differs")
+for root in (archived, candidate):
+    (root / file).write_bytes(original)
+original = checksum.read_bytes()
+record["package"] = "0" * 64
+for root in (archived, candidate):
+    (root / relative).write_text(json.dumps(record))
+reject(check, "vendored crate identities differ")
+for root in (archived, candidate):
+    (root / relative).write_bytes(original)
+
+config = archived / ".cargo/config.toml"
+original = config.read_bytes()
+for root in (archived, candidate):
+    (root / ".cargo/config.toml").write_text("[net]\noffline = true\n")
+reject(check, "vendored cargo configuration does not select the local offline tree")
+# If host cargo happens to have the crate cached, merely running offline
+# still resolves outside this archive. Either error must be rejected.
+try:
+    metadata(archived, cargo, work / "bad-metadata.json")
+except ValueError as error:
+    assert "unadmitted manifest" in str(error) or "locked offline DFS Cargo resolution failed" in str(error), error
+else:
+    raise AssertionError("accepted host-cache Cargo source resolution")
+for root in (archived, candidate):
+    (root / ".cargo/config.toml").write_bytes(original)
+check()
+metadata(archived, cargo, work / "replayed-metadata.json")
+assert (work / "dfs-cargo-metadata.json").read_bytes() == (work / "replayed-metadata.json").read_bytes()
+print("WAVE7_REAL_DFS_SOURCE_INVENTORY_PASS")
+PY
+    # The original real Cargo output must reproduce the packaged bytes
+    # under the original RSTRIP recipe; the same signed APK's extracted
+    # binary with one changed byte must fail that comparison.
+    install_dir=$(sed -n '2p' "$work/dfs-build-paths.txt")
+    cp "$binary" "$work/modified-dfs"
+    printf '\001' | dd of="$work/modified-dfs" bs=1 count=1 conv=notrunc status=none
+    if replay_package_stripping "$dfs_tree" "$dfs_tree/package/utils/wireless-dfs-store" \
+        "$install_dir/bin/wireless-dfs-store" "$work/modified-dfs" usr/sbin/wireless-dfs-store \
+        "$work" "$work/negative-strip.log"; then
+        echo 'A different packaged DFS executable was accepted' >&2
+        exit 1
+    fi
+    echo WAVE7_REAL_DFS_PACKAGE_SOURCE_AND_STRIP_PASS
+    exit 0
+fi
 [[ $# == 6 ]] || { echo "usage: $0 OPENWRT PREPARED SOURCE_ARCHIVE SOURCE_REV MODULE SCRATCH" >&2; exit 2; }
 tree=$(realpath -e "$1")
 prepared=$(realpath -e "$2")

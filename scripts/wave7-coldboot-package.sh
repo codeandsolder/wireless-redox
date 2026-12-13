@@ -29,7 +29,7 @@ module=wireless_ath12k_coldboot_native
 package=kmod-wireless-redox-ath12k-coldboot
 base=$(dirname "$kernel")
 archive="$tree/dl/wireless-redox-$revision.tar.gz"
-vendor="$tree/dl/wireless-dfs-store-$(sed -n 's/^WIRELESS_REDOX_VERSION:=//p' "$pin")-vendor.tar.zst"
+vendor=$(dfs_vendor_archive "$tree")
 apk="$tree/staging_dir/host/bin/apk"
 inventory="$tree/tmp/.packageinfo"
 config="$tree/.config"
@@ -141,6 +141,9 @@ done
 for path in usr/sbin/wireless-dfs-store etc/init.d/wireless-dfs-store etc/hotplug.d/misc/90-wireless-dfs-store; do
     cmp "$work/dfs/$path" "$root/$path"
 done
+check_dfs_package_source "$tree" "$kernel" "$work/pinned/wireless-redox-$revision" "$work" \
+    "$work/dfs/usr/sbin/wireless-dfs-store"
+cp "$work/"{dfs-inputs.sha256,dfs-source.log,dfs-rstrip.log,dfs-build-paths.txt,dfs-cargo-metadata.json} "$evidence/"
 for path in etc/wireless-redox-dfs overlay/persistent; do
     test ! -e "$work/dfs/$path" && test ! -L "$work/dfs/$path"
     test ! -e "$root/$path" && test ! -L "$root/$path"
@@ -164,6 +167,7 @@ uv run --offline --no-project python -B "$here/wave7-root-inventory.py" \
     --verify-report "$root" "$evidence/root-replay.json"
 check_prepared_source "$tree" "$work/pinned/wireless-redox-$revision" \
     "$base/wireless-redox-$revision" "$module"
+check_dfs_prepared "$tree" "$work/pinned/wireless-redox-$revision" "$work"
 sha256sum -c "$evidence/inputs.sha256"
 sha256sum -c "$evidence/abi-inputs.sha256"
 sha256sum -c "$evidence/installed-archives.sha256"
