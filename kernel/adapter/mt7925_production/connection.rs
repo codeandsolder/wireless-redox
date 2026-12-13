@@ -1337,10 +1337,8 @@ where
         id: InterfaceId,
         retired: &crate::mt7925_driver::DeviceRetirement<'_, P>,
     ) -> DResult<Option<ReleasedConnection>> {
-        if !retired.matches(&self.port)
-            || !registry.wiphy_closing(id.wiphy())
-            || self.binding.is_some()
-            || !self.interfaces.hosts_removed()
+        if !retired.matches(&self.port) || !registry.wiphy_closing(id.wiphy())
+            || self.binding.is_some() || !self.interfaces.hosts_removed()
             || !self.data.status_empty()
         {
             return Err(dispatch::Error::BUSY);
@@ -1348,11 +1346,7 @@ where
         if self.data.station_mut(id)?.private_bss.is_some() {
             self.release_private_bss(id)?;
         }
-        if self
-            .data
-            .station_mut(id)?
-            .terminal_connection
-            .as_ref()
+        if self.data.station_mut(id)?.terminal_connection.as_ref()
             .is_some_and(|terminal| terminal.retired.is_some())
         {
             self.release_terminal_connection(id)?;
@@ -2619,24 +2613,18 @@ where
                 return Err(dispatch::Error::STALE);
             }
             let activation = device.data.host_close_target(self.interface, connection)?;
-            let endpoint = device
-                .retirement_endpoint(self.interface)
-                .ok_or(dispatch::Error::STALE)?;
+            let endpoint = device.retirement_endpoint(self.interface).ok_or(dispatch::Error::STALE)?;
             Ok::<_, dispatch::Error>((endpoint, activation))
         })??;
         let receipt = endpoint.join_association_close(activation)?;
         self.core.terminal(self.wiphy, |frontend, _| {
             let device = (self.project)(frontend)?;
             if device.data.epoch() != self.port.epoch()
-                || device
-                    .retirement_endpoint(self.interface)
-                    .is_none_or(|current| !core::ptr::eq(&*current, &*endpoint))
+                || device.retirement_endpoint(self.interface).is_none_or(|current| !core::ptr::eq(&*current, &*endpoint))
             {
                 return Err(dispatch::Error::STALE);
             }
-            device
-                .data
-                .join_host_close(self.interface, connection, receipt)
+            device.data.join_host_close(self.interface, connection, receipt)
         })?
     }
 
@@ -2657,9 +2645,7 @@ where
         }
         self.join_host_close(ticket.connection())?;
         let progress = self.core.terminal(self.wiphy, |frontend, _| {
-            (self.project)(frontend)?
-                .data
-                .termination_progress(self.interface, ticket)
+            (self.project)(frontend)?.data.termination_progress(self.interface, ticket)
         })??;
         match progress {
             TerminationProgress::Pending => Ok(Effect::NONE),
@@ -2673,9 +2659,7 @@ where
                     // supersession of the exact drain by RF loss/expiry.
                     // Ambiguous publication always returns PROTOCOL.
                     let permitted = self.core.terminal(self.wiphy, |frontend, _| {
-                        (self.project)(frontend)?
-                            .data
-                            .terminal_tx_permitted(self.interface, ticket)
+                        (self.project)(frontend)?.data.terminal_tx_permitted(self.interface, ticket)
                     })??;
                     if permitted {
                         Err(dispatch::Error::STALE)
