@@ -475,14 +475,9 @@ impl DatapathStorage {
             .umac
             .as_ref()
             .ok_or(DatapathFailure::Resource(EINVAL))?;
-        // Allocate the host owner before the idle ring is published.
-        let idle = KBox::<IdleBanks>::new_uninit(GFP_KERNEL)
-            .map_err(|error| DatapathFailure::Resource(error.into()))?;
         output.idle = Some(
-            idle.write(
-                initialize_idle(umac, device, mapping, read, &mut self.idle)
-                    .map_err(DatapathFailure::Idle)?,
-            ),
+            initialize_idle(umac, device, mapping, read, &mut self.idle)
+                .map_err(DatapathFailure::Idle)?,
         );
         Ok(())
     }
@@ -1931,7 +1926,7 @@ pub(crate) fn initialize_idle(
     mapping: &Mapping,
     pointers: &ReadPointers,
     input: &mut Option<KBox<IdleStorage>>,
-) -> core::result::Result<IdleBanks, IdleInitFailure> {
+) -> core::result::Result<KBox<IdleBanks>, IdleInitFailure> {
     let boot = hardware.init().boot();
     let storage = input
         .as_deref_mut()
@@ -1945,6 +1940,12 @@ pub(crate) fn initialize_idle(
     {
         return Err(IdleInitFailure::Resource(EINVAL));
     }
+    // Both allocations precede hardware publication. Keep the large bank
+    // inventory separate so moving the small platform owner never copies it.
+    let owner = KBox::<IdleBanks>::new_uninit(GFP_KERNEL)
+        .map_err(|error| IdleInitFailure::Resource(error.into()))?;
+    let banks = KBox::<dp_idle::Initialized<LinkSlots>>::new_uninit(GFP_KERNEL)
+        .map_err(|error| IdleInitFailure::Resource(error.into()))?;
     prepare_idle(hardware, device, pointers, storage)?;
     let pointer_words = [storage
         .prepared
@@ -1961,28 +1962,30 @@ pub(crate) fn initialize_idle(
         pointer_words: &pointer_words,
         write_pointers: None,
     };
-    let initialized = storage
-        .prepared
-        .as_mut()
-        .ok_or(IdleInitFailure::Resource(EINVAL))?
-        .initialize(&mut io)
-        .map_err(IdleInitFailure::Io)?;
+    let initialized = banks.write(
+        storage
+            .prepared
+            .as_mut()
+            .ok_or(IdleInitFailure::Resource(EINVAL))?
+            .initialize(&mut io)
+            .map_err(IdleInitFailure::Io)?,
+    );
     let allocations = core::mem::take(&mut storage.allocations);
     *input = None;
-    Ok(IdleBanks {
+    Ok(owner.write(IdleBanks {
         initialized,
         allocations,
-    })
+    }))
 }
 
 /// Real link bank owner, movable into a long-lived worker.
 pub(crate) struct IdleBanks {
-    initialized: dp_idle::Initialized<LinkSlots>,
+    initialized: KBox<dp_idle::Initialized<LinkSlots>>,
     allocations: [Option<Armed>; dp_resources::IDLE_ALLOCATIONS],
 }
 
 impl IdleBanks {
-    pub(crate) const fn initialized(&self) -> &dp_idle::Initialized<LinkSlots> {
+    pub(crate) fn initialized(&self) -> &dp_idle::Initialized<LinkSlots> {
         &self.initialized
     }
 

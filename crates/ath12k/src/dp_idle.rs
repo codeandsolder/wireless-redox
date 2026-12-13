@@ -274,6 +274,7 @@ impl<S: StateStorage> Prepared<S> {
     /// # Errors
     /// Any failed access prevents a success witness. The platform retains
     /// all DMA allocations and ownership storage until a hardware fence.
+    #[inline(never)]
     pub fn initialize<I: Io>(&mut self, io: &mut I) -> Result<Initialized<S>, InitError<I::Error>> {
         if self.attempted {
             return Err(InitError::Invalid(Error::Attempted));
