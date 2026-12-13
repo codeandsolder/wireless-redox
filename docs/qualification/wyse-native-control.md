@@ -2963,9 +2963,15 @@ of a detached callback or all TX producers, or proof of host receipt.
 Original archived idle SRAM 02200000.bin SHA256
 83879f4f7ecc02ba1ffe3747f64126a56b51acfa9c3af25d966208db485d85b5
 supplies the exact original state for the modeled replay. Independent
-mutation tests exercise each owner and read/recovery failure. A new
-stock read-only observation is being qualified; no positive generated
-TX list occupancy or fresh physical idle result is claimed here yet.
+mutation tests exercise each owner and read/recovery failure. Actual
+stock read-only observation captured 40 forward/reverse pairs (80 views,
+maximum 566937 ns). Exact identities and all relevant owner fields were
+idle in every view; stale timer expiry 0x01da1133 and interval word
+0x00ef0000 remained nonzero. No positive occupied generated-TX capture.
+All 40 physical pairs replay both owner predicates; independent owner
+mutations use the live idle state. Original stock driver and management
+restoration verified, Wyse lease released. Raw run SHA256
+a86372f69537603ea3bdc73e41100346d64c86d43980d815c14467578dd4af74.
 Evidence: `/home/jan/analysis/mt7925-station-fence-20261210/`
 `rx-offload-owner-20261213/`, `firmware-tx-dispatch-20261213/` and
 `generated-tx-idle-20261213-80d5548b/`.

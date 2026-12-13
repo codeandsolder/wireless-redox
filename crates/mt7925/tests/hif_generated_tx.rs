@@ -7,8 +7,8 @@ use wireless_mt7925::{
 };
 
 type Registers = BTreeMap<u32, u32>;
-fn captures() -> Result<Vec<Registers>, String> {
-    let mut lines = include_str!("fixtures/hif-generated-tx-wyse.txt").lines();
+fn captures(source: &str) -> Result<Vec<Registers>, String> {
+    let mut lines = source.lines();
     let _ = lines.next().ok_or("source")?;
     let addresses = lines
         .next()
@@ -36,7 +36,7 @@ fn read(map: &Registers, address: u32) -> Result<u32, u32> {
 #[test]
 fn original_archived_firmware_owners_are_idle() -> Result<(), String> {
     let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("layout")?;
-    let captures = captures()?;
+    let captures = captures(include_str!("fixtures/hif-generated-tx-wyse.txt"))?;
     assert_eq!(captures.len(), 1);
     // The original archived SRAM state supplies a modeled repeated read.
     // It does not establish a fresh paired physical observation.
@@ -54,7 +54,7 @@ fn original_archived_firmware_owners_are_idle() -> Result<(), String> {
 #[test]
 fn independent_owners_cannot_be_hidden_by_idle_other_queues() -> Result<(), String> {
     let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("layout")?;
-    let idle = captures()?
+    let idle = captures(include_str!("fixtures/hif-generated-tx-live-wyse.txt"))?
         .into_iter()
         .find(|r| r[&0x0222_fdc4] & 0xff00 == 0)
         .ok_or("idle capture")?;
@@ -131,5 +131,34 @@ fn independent_owners_cannot_be_hidden_by_idle_other_queues() -> Result<(), Stri
         }),
         Ok(GateObservation::Confirmed)
     );
+    Ok(())
+}
+
+#[test]
+fn actual_stock_idle_owner_pairs_include_inactive_timer_with_stale_expiry() -> Result<(), String> {
+    let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("layout")?;
+    let captured = captures(include_str!("fixtures/hif-generated-tx-live-wyse.txt"))?;
+    assert_eq!(captured.len(), 80);
+    for pair in captured.chunks_exact(2) {
+        for generated_tx in [false, true] {
+            let mut visits = BTreeMap::new();
+            let observe = |a| {
+                let n = visits.entry(a).or_insert(0_u32);
+                *n += 1;
+                read(&pair[usize::from(*n > 1)], a)
+            };
+            let observed = if generated_tx {
+                layout.observe_generated_tx_idle(observe)
+            } else {
+                layout.observe_rx_filter_idle(observe)
+            };
+            assert_eq!(observed, Ok(GateObservation::Confirmed));
+        }
+        for sample in pair {
+            assert_ne!(sample[&0x0226_05f4], 0);
+            assert_ne!(sample[&0x0226_05f8], 0);
+            assert_eq!([sample[&0x0226_05e8], sample[&0x0226_05ec]], [0; 2]);
+        }
+    }
     Ok(())
 }
