@@ -488,8 +488,10 @@ impl Interfaces {
         self.table.get(id).is_ok()
     }
 
-    pub(super) fn closing(&self, id: InterfaceId) -> bool {
-        self.table.get(id).is_ok_and(Record::closing)
+    pub(super) fn bss_close_requested(&self, id: InterfaceId) -> bool {
+        self.table
+            .get(id)
+            .is_ok_and(|record| record.closing() || record.metadata.link_closed)
     }
 
     pub(super) fn remove(
@@ -558,6 +560,11 @@ impl CreateWork {
         });
         let result = core
             .terminal(id.wiphy(), |device, registry| {
+                let executed = if device.command_open() {
+                    executed
+                } else {
+                    Err(dispatch::Error::BUSY)
+                };
                 device
                     .interfaces_mut()?
                     .join_create(registry, &mut original, executed)

@@ -921,10 +921,6 @@ impl Data {
         self.accounting.bss(id).is_ok()
     }
 
-    pub(super) fn close_bss(&mut self, id: InterfaceId) -> Outcome<()> {
-        self.close_requested(|candidate| candidate == id)
-    }
-
     pub(super) fn close_requested(
         &mut self,
         mut requested: impl FnMut(InterfaceId) -> bool,

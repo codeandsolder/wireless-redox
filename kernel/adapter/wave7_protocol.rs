@@ -185,8 +185,12 @@ impl Member {
         }
         let producer = self
             .sink
-            .with_retained_owner(|device| device.producer())
+            .with_retained_owner(|device| {
+                device.pause_commands(permit)?;
+                Ok::<_, Error>(device.producer())
+            })
             .map_err(|error| Error::from_errno(error.linux()))?
+            .transpose()?
             .flatten();
         producer.map_or(Ok(true), |producer| {
             producer.pause(permit, wake).map_err(|reason| {
@@ -210,7 +214,11 @@ impl Member {
                 pr_err!("Wave7 TX producer resume failed: {:?}\n", reason);
                 EIO
             })
-        })
+        })?;
+        self.sink
+            .with_retained_owner(|device| device.resume_commands(completed))
+            .map_err(|error| Error::from_errno(error.linux()))?
+            .unwrap_or(Ok(()))
     }
 
     /// Reconcile an actual retained command against the original Core

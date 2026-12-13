@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use wireless_ath12k::htt::umac_recovery::{
-    Acknowledgement, Observation, PairOps, Setup, Stage, StagePermit, Start, State, initial_mailbox,
+    Acknowledgement, CommandAdmission, Observation, PairOps, Setup, Stage, StagePermit, Start,
+    State, initial_mailbox,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +28,7 @@ pub struct Firmware {
     pub permits: Vec<(Setup, Stage, core::num::NonZeroU64, u64)>,
     pub events: Vec<Event>,
     pub fail: Option<Event>,
+    pub command_admission: Option<[CommandAdmission; 2]>,
 }
 
 impl Firmware {
@@ -46,6 +48,7 @@ impl Firmware {
             permits: Vec::new(),
             events: Vec::new(),
             fail: None,
+            command_admission: None,
         }
     }
 
@@ -119,6 +122,19 @@ impl PairOps for Firmware {
         let (setup, stage) = (permit.setup(), permit.stage());
         let index = self.index(setup)?;
         assert_eq!(permit.peer(), self.members[1 - index]);
+        if let Some(gates) = &mut self.command_admission {
+            if stage == Stage::PreReset {
+                gates[index]
+                    .pause(permit)
+                    .map_err(|_| "command pause rejected")?;
+                // Only the original frontend may consume the permit.
+                if gates[1 - index].pause(permit).is_ok() {
+                    return Err("foreign frontend accepted permit");
+                }
+            } else if !gates[index].holds(permit) {
+                return Err("command admission reopened before restoration");
+            }
+        }
         self.permits
             .push((setup, stage, permit.serial(), permit.deadline_ns()));
         self.record(Event::Host(setup, stage))?;
