@@ -597,6 +597,34 @@ impl HostState {
         Ok(progress.complete)
     }
 
+    #[inline(never)]
+    fn verify_ready<P: RecoveryProtocol>(
+        &mut self,
+        host: &mut dyn HostStages<P>,
+        permit: &StagePermit,
+        members: &mut Members<'_, P>,
+    ) -> Result {
+        members.stage(permit)?;
+        self.physical
+            .pause
+            .as_ref()
+            .ok_or(EINVAL)?
+            .check(members, permit, permit.stage())?;
+        let mut ops = HostBackend {
+            physical: &mut self.physical,
+            host,
+            members,
+        };
+        self.sequence
+            .verify_ready(permit, &mut ops)
+            .map_err(|error| match error {
+                umac_host::Error::Backend(error) => error,
+                umac_host::Error::Deadline => ETIMEDOUT,
+                umac_host::Error::Authority => EINVAL,
+                umac_host::Error::Clock | umac_host::Error::Faulted => EIO,
+            })
+    }
+
     fn recovered(&mut self, completed: Completed) -> Result {
         let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
         if !pause.resumed || !completed.contains(pause.setups[0], pause.setups[1], pause.serial) {
@@ -924,6 +952,15 @@ impl<P: RecoveryProtocol> PairOps for Ops<'_, P> {
         Ok(self
             .state
             .advance(self.host, permit, &mut self.members, &mut self.host_wake)?)
+    }
+
+    fn verify_host_ready(
+        &mut self,
+        permit: &StagePermit,
+    ) -> core::result::Result<(), OperationError> {
+        Ok(self
+            .state
+            .verify_ready(self.host, permit, &mut self.members)?)
     }
 
     #[inline(never)]

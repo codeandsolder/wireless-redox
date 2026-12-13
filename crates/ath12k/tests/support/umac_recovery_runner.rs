@@ -52,6 +52,9 @@ where
     fn host_stage(&mut self, permit: &StagePermit) -> Result<bool, Self::Error> {
         (self.operation)(RecoveryEvent::Stage(permit))
     }
+    fn verify_host_ready(&mut self, permit: &StagePermit) -> Result<(), Self::Error> {
+        check(self.fw.verify_host_ready(permit))
+    }
     fn acknowledge(&mut self, acknowledgement: Acknowledgement) -> Result<(), Self::Error> {
         check(self.fw.acknowledge(acknowledgement))
     }

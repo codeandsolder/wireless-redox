@@ -137,6 +137,22 @@ impl PairOps for Firmware {
         Ok(self.host_done[index])
     }
 
+    fn verify_host_ready(&mut self, permit: &StagePermit) -> Result<(), Self::Error> {
+        let i = self.index(permit.setup())?;
+        if self.members[1 - i] != permit.peer() || self.host_done != [true; 2] {
+            return Err("unready host");
+        }
+        for setup in self.members {
+            if self
+                .observe(setup)?
+                .is_none_or(|o| o.state() != State::Pending(permit.stage()))
+            {
+                return Err("changed stage");
+            }
+        }
+        Ok(())
+    }
+
     fn acknowledge(&mut self, ack: Acknowledgement) -> Result<(), Self::Error> {
         let setup = ack.setup();
         let Some(sample) = self.observe(setup)? else {
