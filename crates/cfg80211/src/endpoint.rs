@@ -72,6 +72,15 @@ pub enum Rejected<T> {
     Full(T),
 }
 
+/// When an original never-published packet may be dispatched again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetryWhen {
+    /// The producer may retry without a capacity notification.
+    Ready,
+    /// Wait for actual downstream capacity unless it returned during dispatch.
+    Credit,
+}
+
 /// Failed retry retains the original packet. Closing admission consumes
 /// the outstanding dispatch identity but never silently loses its owner.
 #[derive(Debug)]
@@ -116,6 +125,8 @@ pub struct Queue<R, T, S> {
     serial: u64,
     dispatch_serial: u64,
     dispatch: Option<(Dispatch, Activation<R>)>,
+    credit_during_dispatch: bool,
+    waiting_credit: bool,
     head: usize,
     count: usize,
     slots: S,
@@ -140,6 +151,8 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
             serial: 0,
             dispatch_serial: 0,
             dispatch: None,
+            credit_during_dispatch: false,
+            waiting_credit: false,
             head: 0,
             count: 0,
             slots,
@@ -169,6 +182,25 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
     #[must_use = "account the original queued packets"]
     pub const fn pending(&self) -> usize {
         self.count
+    }
+
+    /// A worker can consume the oldest queued packet without a credit wait.
+    #[must_use = "schedule only a runnable FIFO"]
+    pub const fn ready(&self) -> bool {
+        self.active.is_some() && self.count != 0 && !self.waiting_credit
+    }
+
+    /// Downstream credit returned. Remember a notification racing an
+    /// outstanding submission, so a later rejected owner cannot sleep
+    /// through the event. Return true only when waking a parked FIFO.
+    #[must_use = "wake a parked original endpoint"]
+    pub fn credit(&mut self) -> bool {
+        if self.active.is_none() {
+            return false;
+        }
+        self.credit_during_dispatch |= self.dispatch.is_some();
+        let waiting = core::mem::take(&mut self.waiting_credit);
+        waiting && self.ready()
     }
 
     /// Whether a new packet fits the original active queue.
@@ -220,6 +252,8 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
     /// Close this association; queued and dispatched owners remain.
     pub const fn deactivate(&mut self) {
         self.active = None;
+        self.waiting_credit = false;
+        self.credit_during_dispatch = false;
     }
 
     /// Administrative stop also invalidates the association.
@@ -283,7 +317,7 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
     /// # Errors
     /// Another dispatch is outstanding or its identity is exhausted.
     pub fn dispatch(&mut self) -> Result<Option<Work<R, T>>, Error> {
-        if self.active.is_none() || self.count == 0 {
+        if !self.ready() {
             return Ok(None);
         }
         if self.dispatch.is_some() {
@@ -301,6 +335,7 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
         };
         self.dispatch_serial = serial.get();
         self.dispatch = Some((dispatch, packet.activation));
+        self.credit_during_dispatch = false;
         Ok(Some((dispatch, packet)))
     }
 
@@ -321,7 +356,12 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
     /// # Errors
     /// Stale dispatch, or admission closed while the worker was running.
     /// On closure the exact dispatch is completed and its owner returned.
-    pub fn retry(&mut self, dispatch: Dispatch, owner: T) -> Result<(), RetryError<T>> {
+    pub fn retry(
+        &mut self,
+        dispatch: Dispatch,
+        owner: T,
+        when: RetryWhen,
+    ) -> Result<(), RetryError<T>> {
         let Some((ticket, activation)) = self.dispatch else {
             return Err(RetryError {
                 reason: Error::Dispatch,
@@ -356,6 +396,7 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
         slots[head] = Some(Packet { activation, owner });
         self.head = head;
         self.count += 1;
+        self.waiting_credit = when == RetryWhen::Credit && !self.credit_during_dispatch;
         Ok(())
     }
 

@@ -48,6 +48,7 @@ struct Destination<I, F, G, R> {
     epoch: Epoch,
     publisher: Publisher,
     project: Project<F, R>,
+    wake_data: fn(&Core<I, F, G>, WiphyId, Epoch),
 }
 
 impl<I, F, G, R> Clone for Destination<I, F, G, R> {
@@ -58,6 +59,7 @@ impl<I, F, G, R> Clone for Destination<I, F, G, R> {
             epoch: self.epoch,
             publisher: self.publisher,
             project: self.project,
+            wake_data: self.wake_data,
         }
     }
 }
@@ -238,6 +240,7 @@ impl<I: ProfileSource, F, G, R: PolicyProvider, H: Signals> CoreSink<I, F, G, R,
         id: WiphyId,
         publisher: genl::Publisher,
         project: Project<F, R>,
+        wake_data: fn(&Core<I, F, G>, WiphyId, Epoch),
     ) -> dispatch::Result<()> {
         if core.preparing(id, |frontend| project(frontend).map(|data| data.epoch()))?? != self.epoch
         {
@@ -253,6 +256,7 @@ impl<I: ProfileSource, F, G, R: PolicyProvider, H: Signals> CoreSink<I, F, G, R,
             epoch: self.epoch,
             publisher,
             project,
+            wake_data,
         });
         Ok(())
     }
@@ -272,11 +276,15 @@ impl<I: ProfileSource, F, G, R: PolicyProvider, H: Signals> CoreSink<I, F, G, R,
             return Err(dispatch::Error::BUSY);
         }
         if let Some(target) = self.target() {
-            if !target.core.inspect_retained(target.id, |frontend, _| {
-                target.owner(frontend).is_ok_and(|data| data.status_empty())
-            })? {
-                return Err(dispatch::Error::BUSY);
-            }
+            let credit = target.core.inspect_retained(target.id, |frontend, _| {
+                let owner = target.owner(frontend)?;
+                if !owner.status_empty() {
+                    return Err(dispatch::Error::BUSY);
+                }
+                Ok(owner.take_credit_wake())
+            })??;
+            // Break the original capacity producer/Core cycle outside Core.
+            drop(credit);
         }
         let original = core::mem::replace(&mut *self.target.lock(), Binding::Detached);
         drop(original);
@@ -356,8 +364,13 @@ where
         })
     }
 
-    fn wake(&self) {
-        self.signals.wake();
+    fn wake(&self, joined_terminal: bool) {
+        if let Some(target) = self.target() {
+            (target.wake_data)(&target.core, target.id, target.epoch);
+        }
+        if joined_terminal {
+            self.signals.wake();
+        }
     }
     fn record(&self, epoch: Epoch, record: txfree::Record) {
         self.signals.record(epoch, record);

@@ -47,6 +47,17 @@ type StatusSink<H> = Arc<
     >,
 >;
 type Status<H> = Arc<terminal::Deferred<StatusSink<H>>>;
+
+/// Queue-only capacity notification from an exact software retirement
+/// under Core; the original deferred worker handles the wake outside it.
+struct CreditWake<S: terminal::Sink>(Arc<terminal::Deferred<S>>);
+
+impl<S: terminal::Sink> Wake for CreditWake<S> {
+    fn kick(&self) {
+        terminal::Deferred::request_wake(&self.0);
+    }
+}
+
 pub(crate) type NativeDevice<H> = Device<
     Physical<H>,
     <H as Host>::Profile,
@@ -221,6 +232,15 @@ fn wake<H: Host>(core: &FamilyCore<H>, id: WiphyId) {
     });
 }
 
+/// Called only by the original deferred capacity worker, not by native IRQ.
+fn wake_data<H: Host>(core: &FamilyCore<H>, id: WiphyId, epoch: Epoch) {
+    let _ = core.live(id, |frontend, _| {
+        if let Ok(device) = H::project(frontend) {
+            device.credit(id, epoch);
+        }
+    });
+}
+
 /// Actual original physical frontend. The callback Arcs exist before
 /// boot; no device is visible until they bind the same private wiphy.
 pub(crate) struct Physical<H: Host> {
@@ -308,7 +328,21 @@ impl<H: Host> Physical<H> {
             admin,
         )?;
         self.sink
-            .bind(family.core.clone(), id, family.publisher, data::<H>)
+            .bind(
+                family.core.clone(),
+                id,
+                family.publisher,
+                data::<H>,
+                wake_data::<H>,
+            )
+            .map_err(errno)?;
+        let credit: Arc<dyn Wake> = Arc::new(CreditWake(self.status.clone()), GFP_KERNEL)?;
+        family
+            .core
+            .preparing(id, |frontend| {
+                data::<H>(frontend)?.install_credit_wake(credit)
+            })
+            .map_err(errno)?
             .map_err(errno)?;
         self.rx
             .bind(Ingress::new(

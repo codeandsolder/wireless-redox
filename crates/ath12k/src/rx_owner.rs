@@ -391,9 +391,12 @@ impl<T, S: cookie_pool::Storage<Buffer<T>>> Pool<T, S> {
     pub fn drain_all(
         &mut self,
         proof: &crate::platform_lifecycle::Quiesced,
-        retire: impl FnMut(Buffer<T>),
+        mut retire: impl FnMut(Buffer<T>),
     ) -> Result<(), Error> {
-        Ok(self.slots.drain_all(proof, retire)?)
+        Ok(self.slots.drain_all(proof, |owner| {
+            retire(owner);
+            Ok(())
+        })?)
     }
 
     /// Number of free cookie ownership slots.

@@ -1305,7 +1305,10 @@ impl<T, S: Storage<TxBuffer<T>>> TxPool<T, S> {
         if !self.empty() {
             return Err(cookie_pool::Error::OwnerUnavailable);
         }
-        self.pool.drain_all(proof.quiesced(), drop)?;
+        self.pool.drain_all(proof.quiesced(), |owner| {
+            drop(owner);
+            Ok(())
+        })?;
         self.reset_retired = true;
         Ok(())
     }
@@ -2214,7 +2217,10 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             return Err(Error::Phase);
         }
         tx.pool
-            .drain_all(proof.quiesced(), drop)
+            .drain_all(proof.quiesced(), |owner| {
+                drop(owner);
+                Ok(())
+            })
             .map_err(|_| Error::Identity)?;
         tx.reset_retired = true;
         self.rx_uncertain = false;
@@ -2231,7 +2237,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
     pub fn drain_tx(
         &mut self,
         mode: DrainMode<'_>,
-        deliver: impl FnMut(TxBuffer<T>),
+        mut deliver: impl FnMut(TxBuffer<T>),
     ) -> Result<(), cookie_pool::Error> {
         if self.phase != Phase::Fenced {
             return Err(cookie_pool::Error::Inactive);
@@ -2249,7 +2255,10 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
                     return Err(cookie_pool::Error::WrongBoot);
                 }
                 tx.reset_retired = true;
-                tx.pool.drain_all(proof, deliver)
+                tx.pool.drain_all(proof, |owner| {
+                    deliver(owner);
+                    Ok(())
+                })
             }
         }
     }

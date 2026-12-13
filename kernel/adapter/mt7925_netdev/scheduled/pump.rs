@@ -17,7 +17,7 @@ use kernel::{
 };
 use wireless_cfg80211::{
     dispatch::{self, Operation, Target, operations::ControlFrame},
-    endpoint::Activation,
+    endpoint::{Activation, RetryWhen},
     inventory::{ProfileSource, Registry, WiphyId},
     regulatory as rf,
     runtime::{
@@ -639,7 +639,8 @@ where
         receipts: &mut KVVec<station::Publication>,
     ) -> Pass {
         let capacity = match live.netdev_capacity() {
-            Ok(0) => return Pass::Retry,
+            // A real descriptor or token return kicks this exact pump.
+            Ok(0) => return Pass::Idle,
             Ok(capacity) => capacity,
             Err(error) if error == EIO => return Pass::Fault,
             Err(_) => return Pass::Idle,
@@ -845,11 +846,11 @@ where
         match result {
             Ok(()) => {
                 Pump::kick(pump);
-                Submission::Accepted
+                Submission::Deferred
             }
             Err(rejected) if rejected.reason == dispatch::Error::NO_SPACE => {
                 // Retry the exact CPU allocation, not an already-mapped frame.
-                Submission::Retry(rejected.packet.into_host())
+                Submission::Retry(rejected.packet.into_host(), RetryWhen::Credit)
             }
             Err(_) => Submission::Dropped,
         }

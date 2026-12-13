@@ -452,7 +452,7 @@ pub(crate) struct ServicePacket<S, T> {
 pub(crate) type DefaultPacket<T> = ServicePacket<(sawf::Binding, queue_owner::DefaultTx), T>;
 pub(crate) type DynamicPacket<T> = ServicePacket<dynamic_owner::Selection, T>;
 
-impl<'a, S, M> ServicePacket<S, super::super::tx_skb::Prepared<'a, M>> {
+impl<S, M> ServicePacket<S, super::super::tx_skb::Prepared<M>> {
     pub(crate) fn cancel(
         self,
     ) -> Option<(super::super::tx_skb::Skb, super::super::tx_skb::Charge<M>)> {
@@ -460,7 +460,7 @@ impl<'a, S, M> ServicePacket<S, super::super::tx_skb::Prepared<'a, M>> {
     }
 }
 
-impl<'a, S, M: Copy> ServicePacket<S, super::super::tx_skb::PreparedTso<'a, M>> {
+impl<S, M: Copy> ServicePacket<S, super::super::tx_skb::PreparedTso<M>> {
     pub(crate) fn cancel(
         self,
     ) -> Option<(super::super::tx_skb::Skb, super::super::tx_skb::Charge<M>)> {
@@ -695,7 +695,7 @@ impl QueueOwner {
         input: &mut Option<super::super::tx_skb::Skb>,
         context: P::Metadata,
         metadata: wireless_ath12k::tx_bank::Packet,
-    ) -> Result<DefaultPacket<super::super::tx_skb::Prepared<'a, P::Metadata>>>
+    ) -> Result<DefaultPacket<super::super::tx_skb::Prepared<P::Metadata>>>
     where
         P: htc::Protocol,
         A: DerefMut<Target = [Slot]>,
@@ -726,7 +726,7 @@ impl QueueOwner {
         runtime: &Runtime<'_, P>,
         authority: &Authority<A>,
         ring: u8,
-        prepared: &mut DefaultPacket<super::super::tx_skb::Prepared<'_, P::Metadata>>,
+        prepared: &mut DefaultPacket<super::super::tx_skb::Prepared<P::Metadata>>,
         account: impl FnOnce(
             super::super::tx_skb::Charge<P::Metadata>,
             wireless_ath12k::cookie_pool::Identity,
@@ -765,7 +765,7 @@ impl QueueOwner {
         input: &mut Option<super::super::tx_skb::Skb>,
         context: P::Metadata,
         metadata: wireless_ath12k::tx_bank::Packet,
-    ) -> Result<DefaultPacket<super::super::tx_skb::PreparedTso<'a, P::Metadata>>>
+    ) -> Result<DefaultPacket<super::super::tx_skb::PreparedTso<P::Metadata>>>
     where
         P: htc::Protocol,
         A: DerefMut<Target = [Slot]>,
@@ -795,7 +795,7 @@ impl QueueOwner {
         runtime: &Runtime<'_, P>,
         authority: &Authority<A>,
         ring: u8,
-        prepared: &mut DefaultPacket<super::super::tx_skb::PreparedTso<'_, P::Metadata>>,
+        prepared: &mut DefaultPacket<super::super::tx_skb::PreparedTso<P::Metadata>>,
         account: impl FnOnce(
             super::super::tx_skb::Charge<P::Metadata>,
             &[wireless_ath12k::tx_owner::Submission<super::super::tx_skb::Owner<P::Metadata>>],
@@ -994,7 +994,7 @@ impl DynamicOwner {
         input: &mut Option<super::super::tx_skb::Skb>,
         context: P::Metadata,
         metadata: wireless_ath12k::tx_bank::Packet,
-    ) -> Result<DynamicPacket<super::super::tx_skb::Prepared<'a, P::Metadata>>>
+    ) -> Result<DynamicPacket<super::super::tx_skb::Prepared<P::Metadata>>>
     where
         P: htc::Protocol,
         A: DerefMut<Target = [Slot]>,
@@ -1019,7 +1019,7 @@ impl DynamicOwner {
         runtime: &Runtime<'_, P>,
         authority: &Authority<A>,
         ring: u8,
-        prepared: &mut DynamicPacket<super::super::tx_skb::Prepared<'_, P::Metadata>>,
+        prepared: &mut DynamicPacket<super::super::tx_skb::Prepared<P::Metadata>>,
         account: impl FnOnce(
             super::super::tx_skb::Charge<P::Metadata>,
             wireless_ath12k::cookie_pool::Identity,
@@ -1057,7 +1057,7 @@ impl DynamicOwner {
         input: &mut Option<super::super::tx_skb::Skb>,
         context: P::Metadata,
         metadata: wireless_ath12k::tx_bank::Packet,
-    ) -> Result<DynamicPacket<super::super::tx_skb::PreparedTso<'a, P::Metadata>>>
+    ) -> Result<DynamicPacket<super::super::tx_skb::PreparedTso<P::Metadata>>>
     where
         P: htc::Protocol,
         A: DerefMut<Target = [Slot]>,
@@ -1082,7 +1082,7 @@ impl DynamicOwner {
         runtime: &Runtime<'_, P>,
         authority: &Authority<A>,
         ring: u8,
-        prepared: &mut DynamicPacket<super::super::tx_skb::PreparedTso<'_, P::Metadata>>,
+        prepared: &mut DynamicPacket<super::super::tx_skb::PreparedTso<P::Metadata>>,
         account: impl FnOnce(
             super::super::tx_skb::Charge<P::Metadata>,
             &[wireless_ath12k::tx_owner::Submission<super::super::tx_skb::Owner<P::Metadata>>],

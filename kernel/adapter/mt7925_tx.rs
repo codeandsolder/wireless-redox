@@ -60,6 +60,8 @@ pub(crate) trait Completions<T>: Send + Sync + 'static {
         publication: &mut impl tx::Publication<T, Error>,
     ) -> core::result::Result<usize, tx::Error<Error>>;
     fn complete(&self, completion: Completion<T>);
+    /// Real descriptor or token capacity returned, independently of TX status.
+    fn credit(&self);
     /// Project the original authorized pair identity before token reuse.
     fn pair_station(&self, owner: &T, wlan: u16) -> Option<Station>;
     /// Accumulate an original pair section under queue/status lock order.
@@ -246,18 +248,30 @@ impl<T: Send + 'static, C: Completions<T>> DataTx for Arc<TxService<T, C>> {
     }
 
     fn reap(&self, budget: usize) -> Result<Disposition> {
-        for _ in 0..budget {
-            let progress = {
-                let mut slot = self.queue.lock();
-                slot.as_mut().ok_or(ENODEV)?.reap().map_err(|_| EIO)?
-            };
-            match progress {
-                Reap::Idle => return Ok(Disposition::Idle),
-                Reap::Pending => {}
-                Reap::Complete(completion) => self.completions.complete(completion),
+        let mut reclaimed = false;
+        let result = (|| {
+            for _ in 0..budget {
+                let progress = {
+                    let mut slot = self.queue.lock();
+                    slot.as_mut().ok_or(ENODEV)?.reap().map_err(|_| EIO)?
+                };
+                match progress {
+                    Reap::Idle => return Ok(Disposition::Idle),
+                    Reap::Pending => reclaimed = true,
+                    Reap::Complete(completion) => {
+                        reclaimed = true;
+                        self.completions.complete(completion);
+                    }
+                }
             }
+            Ok(Disposition::More)
+        })();
+        // A prefix can return capacity even if a later record faults.
+        // Notify outside the original queue lock, without inventing TXS.
+        if reclaimed {
+            self.completions.credit();
         }
-        Ok(Disposition::More)
+        result
     }
 }
 
@@ -307,8 +321,9 @@ impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
                     let mut station = None;
                     let progress = queue
                         .firmware_free_observed(epoch, release, |owner| {
-                            station = release.wlan.and_then(|wlan|
-                                self.tx.completions.pair_station(owner, wlan));
+                            station = release
+                                .wlan
+                                .and_then(|wlan| self.tx.completions.pair_station(owner, wlan));
                         })
                         .map_err(|_| EIO)?;
                     if let FirmwareProgress::Complete(owner) = progress {
@@ -325,8 +340,12 @@ impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
         };
         // Even a later bad ownership transition must not discard earlier
         // terminal owners or report callbacks under the token mutex.
+        let reclaimed = !self.retired.is_empty();
         for completion in self.retired.drain_all() {
             self.tx.completions.complete(completion);
+        }
+        if reclaimed {
+            self.tx.completions.credit();
         }
         result?;
         for record in note.records() {

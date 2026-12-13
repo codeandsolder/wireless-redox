@@ -49,6 +49,7 @@ impl Owner {
         let state = self.snapshot(runtime)?;
         if self.purpose != Purpose::Remote
             || self.closing
+            || self.disassociating
             || self.drained
             || self.retired
             || self.key.is_some()

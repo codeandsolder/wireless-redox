@@ -182,14 +182,18 @@ fn start_update_and_stop_follow_original_hardware_publications() -> Result<(), S
     let stop = check(link.stop())?;
     let mut tx = check(Transaction::new(TARGET, link, stop))?;
     assert!(!link.data_allowed());
+    assert_eq!(tx.step(), Step::Drain);
+    assert!(matches!(tx.command(link, None, TIM), Err(Error::Busy)));
+    assert!(matches!(tx.complete(link), Err(Error::Busy)));
+    check(tx.drained())?;
+    assert_eq!(tx.step(), Step::Down);
+    assert_eq!(tx.drained(), Err(Error::Busy));
     submit(&mut tx, link, &mut lane)?;
     let ticket = submit(&mut tx, link, &mut lane)?;
     assert_eq!(tx.awaiting(), Some(ticket));
     let completion = check(lane.receive(BOOT, Event::Stopped(TARGET.vdev)))?;
     check(tx.receive(Receipt { ticket, completion }))?;
-    assert_eq!(tx.step(), Step::Drain);
-    assert!(matches!(tx.complete(link), Err(Error::Busy)));
-    check(tx.drained())?;
+    assert_eq!(tx.step(), Step::Complete);
     assert!(check(tx.complete(link))?.active.is_some());
     assert_eq!(link.phase(), Phase::Stopped);
     Ok(())
@@ -224,5 +228,279 @@ fn cancellation_before_visibility_returns_owner_but_failure_after_start_retains_
     assert_eq!(link.phase(), Phase::Faulted);
     assert!(link.active().is_some());
     assert!(!link.data_allowed());
+    Ok(())
+}
+
+const RSN_REQUIRED: &[u8] =
+    b"\x30\x14\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x08\xc0\x00";
+
+#[test]
+fn retained_network_identity_and_replacement_geometry() -> Result<(), String> {
+    use wireless_ath12k::ap_control::{Network, StartIntent};
+    let dtim = NonZeroU8::new(2).ok_or("period")?;
+    let head = [HEAD.as_slice(), b"\x00\x06native", RSN_REQUIRED].concat();
+    let frame = check(BeaconTemplate::new(&head, &[]))?;
+    let intent = check(StartIntent::new(
+        TARGET,
+        ADDRESS,
+        frame,
+        Network {
+            ssid: Some(b"native"),
+            hidden: 0,
+            interval: 100,
+            dtim,
+        },
+    ))?;
+    let command = intent.command(TARGET, START.profile());
+    assert_eq!(
+        command.kind,
+        StartKind::Initial {
+            ssid: b"native",
+            hidden: false,
+            pmf: true,
+            multi_link: None
+        }
+    );
+    assert_eq!(command.profile(), START.profile());
+    assert_eq!(intent.initial_tim(), TIM);
+    assert!(check(intent.validate(TARGET, ADDRESS, frame))? >= head.len() + 256);
+    assert_eq!(
+        intent.validate(TARGET, [2, 0, 0, 0, 0, 0], frame),
+        Err(Error::Template)
+    );
+    let duplicate = check(BeaconTemplate::new(&head, b"\x00\x01x"))?;
+    assert_eq!(
+        intent.validate(TARGET, ADDRESS, duplicate),
+        Err(Error::Template)
+    );
+    let hidden = [HEAD.as_slice(), b"\x00\x00"].concat();
+    let frame = check(BeaconTemplate::new(&hidden, &[]))?;
+    assert!(
+        StartIntent::new(
+            TARGET,
+            ADDRESS,
+            frame,
+            Network {
+                ssid: None,
+                hidden: 1,
+                interval: 100,
+                dtim
+            }
+        )
+        .is_err()
+    );
+    let intent = check(StartIntent::new(
+        TARGET,
+        ADDRESS,
+        frame,
+        Network {
+            ssid: Some(b"native"),
+            hidden: 1,
+            interval: 100,
+            dtim,
+        },
+    ))?;
+    assert!(matches!(
+        intent.command(TARGET, START.profile()).kind,
+        StartKind::Initial {
+            ssid: b"native",
+            hidden: true,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn single_association_owns_all_negotiated_variable_parameters() -> Result<(), String> {
+    use wireless_ath12k::{
+        wmi_assoc::{Association, Eht, He, MAX_BYTES, Mcs, SingleAssociation},
+        wmi_peer::Target,
+    };
+    let target = Target {
+        vif: TARGET,
+        address: [2, 0, 0, 0, 0, 1],
+    };
+    let mut expected = [0; MAX_BYTES];
+    let (owned, len) = {
+        let rates = [12, 24, 48, 108];
+        let ht = [0, 3, 7, 15];
+        let he = [
+            Mcs {
+                rx: 0xfffa,
+                tx: 0xfffe,
+            },
+            Mcs {
+                rx: 0xfffe,
+                tx: 0xfffe,
+            },
+        ];
+        let eht = [Mcs { rx: 0x11, tx: 0x22 }];
+        let input = Association {
+            aid: 123,
+            new_assoc: true,
+            nss: 2,
+            legacy_rates: &rates,
+            ht_rates: &ht,
+            he: He {
+                mcs: &he,
+                ..He::default()
+            },
+            eht: Eht {
+                mcs: &eht,
+                ..Eht::default()
+            },
+            ..Association::default()
+        };
+        let len = input
+            .write(target, &mut expected)
+            .map_err(|e| format!("{e:?}"))?;
+        (
+            SingleAssociation::new(target, &input).map_err(|e| format!("{e:?}"))?,
+            len,
+        )
+    };
+    let mut actual = [0; MAX_BYTES];
+    let written = owned
+        .parameters()
+        .write(target, &mut actual)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(written, len);
+    assert_eq!(&actual[..written], &expected[..len]);
+    assert!(
+        SingleAssociation::new(
+            target,
+            &Association {
+                nss: 0,
+                ..Association::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        SingleAssociation::new(
+            target,
+            &Association {
+                nss: 1,
+                legacy_rates: &[0; 129],
+                ..Association::default()
+            }
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn ap_beacon_pmf_policy_cannot_be_downgraded_or_invented_by_update() -> Result<(), String> {
+    use wireless_ath12k::ap_control::{Network, StartIntent};
+    use wireless_ieee80211::security::rsn::ManagementProtection;
+    let head = [HEAD.as_slice(), b"\x00\x06native"].concat();
+    let request = Network {
+        ssid: None,
+        hidden: 0,
+        interval: 100,
+        dtim: NonZeroU8::new(2).ok_or("period")?,
+    };
+    let required = check(BeaconTemplate::new(&head, RSN_REQUIRED))?;
+    let intent = check(StartIntent::new(TARGET, ADDRESS, required, request))?;
+    assert_eq!(
+        intent.management_protection(),
+        ManagementProtection::Required
+    );
+    assert!(!intent.management_protection().accepts(false));
+    let open = check(BeaconTemplate::new(&head, &[]))?;
+    assert_eq!(intent.validate(TARGET, ADDRESS, open), Err(Error::Template));
+    let open_intent = check(StartIntent::new(TARGET, ADDRESS, open, request))?;
+    assert_eq!(
+        open_intent.management_protection(),
+        ManagementProtection::Disabled
+    );
+    assert_eq!(
+        open_intent.validate(TARGET, ADDRESS, required),
+        Err(Error::Template)
+    );
+    let mut capable = RSN_REQUIRED.to_vec();
+    capable[20] = 0x80;
+    let frame = check(BeaconTemplate::new(&head, &capable))?;
+    let optional = check(StartIntent::new(TARGET, ADDRESS, frame, request))?;
+    assert_eq!(
+        optional.management_protection(),
+        ManagementProtection::Capable
+    );
+    assert!(optional.management_protection().accepts(false));
+    assert!(optional.management_protection().accepts(true));
+    assert_eq!(
+        intent.validate(TARGET, ADDRESS, frame),
+        Err(Error::Template)
+    );
+    capable[20] = 0x40;
+    let malformed = check(BeaconTemplate::new(&head, &capable))?;
+    assert_eq!(
+        StartIntent::new(TARGET, ADDRESS, malformed, request),
+        Err(Error::Template)
+    );
+    let duplicate = [RSN_REQUIRED, RSN_REQUIRED].concat();
+    let duplicate = check(BeaconTemplate::new(&head, &duplicate))?;
+    assert_eq!(
+        StartIntent::new(TARGET, ADDRESS, duplicate, request),
+        Err(Error::Template)
+    );
+    Ok(())
+}
+
+#[test]
+fn beacon_security_elements_are_immutable_during_live_replacement() -> Result<(), String> {
+    use wireless_ath12k::ap_control::{Network, StartIntent};
+    let mut head = [HEAD.as_slice(), b"\x00\x06native"].concat();
+    head[34] |= 0x10;
+    let request = Network {
+        ssid: None,
+        hidden: 0,
+        interval: 100,
+        dtim: NonZeroU8::new(2).ok_or("period")?,
+    };
+    let wpa = b"\xdd\x16\x00\x50\xf2\x01\x01\x00\x00\x50\xf2\x02\x01\x00\x00\x50\xf2\x04\x01\x00\x00\x50\xf2\x02";
+    let tail = [RSN_REQUIRED, wpa.as_slice()].concat();
+    let current = check(BeaconTemplate::new(&head, &tail))?;
+    let intent = check(StartIntent::new(TARGET, ADDRESS, current, request))?;
+    let security = intent.security();
+    assert!(security.privacy && security.rsn && security.wpa);
+    let unrelated = [tail.as_slice(), &[1, 1, 0x82]].concat();
+    let update = check(BeaconTemplate::new(&head, &unrelated))?;
+    check(intent.validate_update(TARGET, ADDRESS, current, update))?;
+    let mut changed = tail.clone();
+    changed[7] = 8; // group cipher changed, PMF policy unchanged.
+    let update = check(BeaconTemplate::new(&head, &changed))?;
+    assert_eq!(
+        intent.validate_update(TARGET, ADDRESS, current, update),
+        Err(Error::Template)
+    );
+    let only_rsn = check(BeaconTemplate::new(&head, RSN_REQUIRED))?;
+    assert_eq!(
+        intent.validate_update(TARGET, ADDRESS, current, only_rsn),
+        Err(Error::Template)
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_stop_cannot_reopen_after_upper_teardown() -> Result<(), String> {
+    let mut ap = ap()?;
+    let id = check(ap.add_link(LinkId::LEGACY))?;
+    let link = check(ap.link_mut(id))?;
+    let mut lane = created()?;
+    let shared = check(link.start(config()?))?;
+    let mut tx = check(Transaction::new(TARGET, link, shared))?;
+    started(&mut tx, link, &mut lane)?;
+    let stop = check(link.stop())?;
+    let mut tx = check(Transaction::new(TARGET, link, stop))?;
+    assert_eq!(tx.step(), Step::Drain);
+    // Peer and key teardown may already have side effects before any WMI
+    // doorbell, so failure cannot restore the running AP.
+    assert!(check(tx.fail(link))?.active.is_none());
+    assert_eq!(link.phase(), Phase::Faulted);
+    assert!(!link.data_allowed());
+    assert!(link.active().is_some());
     Ok(())
 }

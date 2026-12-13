@@ -449,10 +449,17 @@ impl Pools {
 /// outside that lock. Fault only schedules recovery and never joins it.
 pub(crate) trait Sink<T>: Send + Sync + 'static {
     fn tx_eligible(&self, owner: &T) -> bool;
-    fn tx_retired(&self, result: TxResult<T>);
+    /// A rejected terminal handoff returns the exact detached owner to
+    /// the original completion ring; the rest of the batch is retained.
+    fn tx_retired(
+        &self,
+        result: TxResult<T>,
+    ) -> core::result::Result<(), wireless_ath12k::tx_owner::Retirement<T>>;
     fn tx_notification(&self, completion: wbm::Completion);
     fn tx_invalid(&self, completion: wbm::Completion, reason: cookie::Error);
-    fn tx_aborted(&self, owner: T, proof: &Quiesced);
+    /// A rejected fenced handoff returns the owner to its original pool
+    /// slot. This does not reopen a retired cookie epoch.
+    fn tx_aborted(&self, owner: T, proof: &Quiesced) -> core::result::Result<(), T>;
     fn rx(&self, packet: rx_msdu::Packet<'_, RxPacket>, metadata: rx_compact::Metadata);
     fn rx_rejected(&self, failure: rx_poll::Failure<Error>);
     fn fragment(&self, input: rx_fragment::Input<RxPacket>) -> Option<ReturnRequest>;
@@ -1225,12 +1232,10 @@ impl ProducerPause {
     ) -> Result<bool> {
         let radio = self.recovering_radio(radios, permit)?;
         for ring in &radio.tx_rings {
-            let retired = with(ring, |ring| {
-                ring.take_recovery_retirement(permit)
+            if with(ring, |ring| {
+                ring.retire_recovery_next(permit, |retired| radio.sink.tx_retired(retired))
                     .map_err(recovery_access_error)
-            })?;
-            if let Some(retired) = retired {
-                radio.sink.tx_retired(retired);
+            })? {
                 return Ok(true);
             }
         }
@@ -1750,11 +1755,27 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         route: wireless_ath12k::tx_bank::Route,
         metadata: wireless_ath12k::tx_bank::Packet,
         dynamic: Option<wireless_ath12k::sawf::dynamic_owner::Selection>,
-    ) -> Result<tx_skb::Prepared<'_, M>> {
+    ) -> Result<tx_skb::Prepared<M>> {
         let _group = self.pools.enter().map_err(|_| EBUSY)?;
-        let activity = self.admission.enter().map_err(|_| EBUSY)?;
+        let activity = self.admission.enter_retained().map_err(|_| EBUSY)?;
         self.device
             .prepare(activity, input, context, route, metadata, dynamic)
+    }
+
+    /// The same group/local admission and physical cookie pool own the
+    /// firmware-directed control exception, not an independent TX ring.
+    pub(crate) fn prepare_clear_control(
+        &self,
+        input: &mut Option<tx_skb::Skb>,
+        context: M,
+        route: wireless_ath12k::tx_bank::Route,
+        tid: Option<wireless_ieee80211::qos::Tid>,
+        sequence: wireless_ieee80211::sequence::SequenceControl,
+    ) -> Result<tx_skb::Prepared<M>> {
+        let _group = self.pools.enter().map_err(|_| EBUSY)?;
+        let activity = self.admission.enter_retained().map_err(|_| EBUSY)?;
+        self.device
+            .prepare_clear_control(activity, input, context, route, tid, sequence)
     }
 
     pub(crate) fn prepare_tso(
@@ -1764,9 +1785,9 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         route: wireless_ath12k::tx_bank::Route,
         metadata: wireless_ath12k::tx_bank::Packet,
         dynamic: Option<wireless_ath12k::sawf::dynamic_owner::Selection>,
-    ) -> Result<tx_skb::PreparedTso<'_, M>> {
+    ) -> Result<tx_skb::PreparedTso<M>> {
         let _group = self.pools.enter().map_err(|_| EBUSY)?;
-        let activity = self.admission.enter().map_err(|_| EBUSY)?;
+        let activity = self.admission.enter_retained().map_err(|_| EBUSY)?;
         self.device
             .prepare_tso(activity, input, context, route, metadata, dynamic)
     }
@@ -1777,7 +1798,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
     pub(crate) fn submit(
         &self,
         index: u8,
-        packet: &mut tx_skb::Prepared<'_, M>,
+        packet: &mut tx_skb::Prepared<M>,
         account: impl FnOnce(tx_skb::Charge<M>, wireless_ath12k::cookie_pool::Identity),
     ) -> Result<wireless_ath12k::cookie_pool::Identity> {
         let _group = self.pools.enter().map_err(|_| EBUSY)?;
@@ -1791,7 +1812,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
     pub(crate) fn submit_tso(
         &self,
         index: u8,
-        packet: &mut tx_skb::PreparedTso<'_, M>,
+        packet: &mut tx_skb::PreparedTso<M>,
         account: impl FnOnce(
             tx_skb::Charge<M>,
             &[wireless_ath12k::tx_owner::Submission<tx_skb::Owner<M>>],
@@ -1876,8 +1897,11 @@ impl<T, S: Sink<T>> exception::Io for Access<'_, T, S> {
 }
 
 impl<T, S: Sink<T>> TxSink<T> for Access<'_, T, S> {
-    fn retire(&mut self, result: TxResult<T>) {
-        self.0.sink.tx_retired(result);
+    fn retire(
+        &mut self,
+        result: TxResult<T>,
+    ) -> core::result::Result<(), wireless_ath12k::tx_owner::Retirement<T>> {
+        self.0.sink.tx_retired(result)
     }
     fn notification(&mut self, completion: wbm::Completion) {
         self.0.sink.tx_notification(completion);

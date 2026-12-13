@@ -307,6 +307,7 @@ fn transmission_never_reuses_ipn_after_failure_or_reprogramming() -> TestResult 
         &mut crypto,
     ))?;
     assert_eq!(crypto.numbers, [1, 2, 3]);
+    assert_eq!(check(tx.transmit_ipn(identity))?, pn(3)?);
     let remove = check(tx.begin_remove(identity))?;
     check(tx.finish_remove(remove, Outcome::Accepted))?;
     assert_eq!(

@@ -26,6 +26,42 @@ pub struct Retirement<T> {
     pub owner: T,
 }
 
+/// Result of handing off a preallocated terminal slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Handoff {
+    /// There was no terminal record.
+    Empty,
+    /// The original packet owner was accepted.
+    Accepted,
+    /// A cookie error was delivered; it held no packet.
+    Invalid,
+}
+
+/// Transfer a detached terminal record to its actual consumer. A rejected
+/// packet remains in the same original slot with its exact terminal receipt.
+/// The caller stops processing that batch and retains it for recovery.
+///
+/// # Errors
+/// The consumer refused ownership and returned the original retirement.
+pub fn handoff<T>(
+    slot: &mut Option<Result<Retirement<T>, Error>>,
+    consume: impl FnOnce(Result<Retirement<T>, Error>) -> Result<(), Retirement<T>>,
+) -> Result<Handoff, Error> {
+    let Some(result) = slot.take() else {
+        return Ok(Handoff::Empty);
+    };
+    let invalid = result.is_err();
+    if let Err(owner) = consume(result) {
+        *slot = Some(Ok(owner));
+        return Err(Error::RetirementRejected);
+    }
+    Ok(if invalid {
+        Handoff::Invalid
+    } else {
+        Handoff::Accepted
+    })
+}
+
 impl<T, S: Storage<T>> Pool<T, S> {
     /// Transfer a terminal owner exactly once, with its original pdev,
     /// packet, DMA and accounting metadata intact. Eligibility is checked

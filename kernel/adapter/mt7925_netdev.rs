@@ -4,7 +4,7 @@
 //! admission still independently validate the selection before mapping.
 
 use kernel::{prelude::*, sync::Arc};
-use wireless_cfg80211::endpoint::Activation;
+use wireless_cfg80211::endpoint::{Activation, RetryWhen};
 use wireless_mac80211::rx_security::KeyEpoch;
 use wireless_mt7925::{
     descriptor::TX_POINTER_SEGMENTS,
@@ -60,7 +60,7 @@ impl<P: Frontend, S: Selector<P>> NativeTx<P, S> {
     fn submit_live(&self, live: Live<'_, P>, route: InterfaceRoute, packet: HostSkb) -> Submission {
         match live.netdev_credit() {
             Ok(true) => {}
-            Ok(false) => return Submission::Retry(packet),
+            Ok(false) => return Submission::Retry(packet, RetryWhen::Ready),
             Err(_) => return Submission::Dropped,
         }
         let Ok(packet) = CpuPacket::from_host(packet) else {
@@ -101,7 +101,7 @@ impl<P: Frontend, S: Selector<P>> NativeTx<P, S> {
             return Submission::Dropped;
         }
         match live.publish_tx(&mut ()) {
-            Ok(1) => Submission::Accepted,
+            Ok(1) => Submission::Published,
             Err(_) => {
                 // cancel_tx only works on a definite pre-doorbell failure.
                 // Ambiguous ownership stays in the queue until fenced drain.

@@ -15,8 +15,8 @@ use wireless_cfg80211::{
     regulatory as rf,
     runtime::{
         connection::{Connection, DriverCompletion, Retired},
-        production::{StationRecord, StationSelection},
         control_port::{self as control, status},
+        production::{StationRecord, StationSelection},
         station::{self, LinkBinding, TxLink},
     },
 };
@@ -24,12 +24,12 @@ use wireless_ieee80211::{msdu::EthernetHeader, scatter::Span};
 use wireless_mac80211::{
     mlme::{self, Admission, topology::LINK_COUNT},
     rate_quality::{PointHistory, PointSlot, Rate},
-    telemetry::{Clock as MeasurementClock, Stamp},
     runtime::tx::{
         Peer, Reserved, Route, SequenceSource,
         key::HardwareKeys,
         queues::{LINK_QUEUES, LinkQueues},
     },
+    telemetry::{Clock as MeasurementClock, Stamp},
     tx_scheduler::{Ac, Cancel, Policy as SchedulerPolicy, PriorityInput, QosMap, Wmm},
 };
 use wireless_mt7925::{
@@ -47,7 +47,7 @@ use super::{
         pump::{self, Clock, Doorbell, Link, Pick, Slot},
     },
     mt7925_production::Wake,
-    netdev::Transmit,
+    netdev::{Transmit, TxStats},
     production_interface::Child,
     streaming::CpuPacket,
     wireless_core::{self, Arena, Radio, Rf},
@@ -112,10 +112,15 @@ impl LinkOwner {
     #[inline(never)]
     fn record_txs(&mut self, observation: &PacketObservation, clock: Clock) -> bool {
         observation.point().is_some_and(|point| {
-            self.txs.observe(&point, Stamp {
-                clock: point.at.clock,
-                ticks: clock.ms,
-            }).is_ok()
+            self.txs
+                .observe(
+                    &point,
+                    Stamp {
+                        clock: point.at.clock,
+                        ticks: clock.ms,
+                    },
+                )
+                .is_ok()
         })
     }
 
@@ -133,17 +138,20 @@ impl LinkOwner {
             },
             ticks: now.ms,
         };
-        self.txs.latest(stamp, |point| {
-            (point.key.direction == wireless_mac80211::rate_quality::Direction::Tx
-                && point.unit == wireless_mac80211::telemetry::Unit::Packet
-                && point.key.scope.device == epoch.device
-                && point.key.scope.radio == context.radio()
-                && point.key.channel == context.serial()
-                && point.key.scope.interface == Some(binding.activation().interface().wire())
-                && point.key.scope.link == Some(self.native.lifetime)
-                && point.key.scope.peer == Some(self.native.peer))
+        self.txs
+            .latest(stamp, |point| {
+                (point.key.direction == wireless_mac80211::rate_quality::Direction::Tx
+                    && point.unit == wireless_mac80211::telemetry::Unit::Packet
+                    && point.key.scope.device == epoch.device
+                    && point.key.scope.radio == context.radio()
+                    && point.key.channel == context.serial()
+                    && point.key.scope.interface == Some(binding.activation().interface().wire())
+                    && point.key.scope.link == Some(self.native.lifetime)
+                    && point.key.scope.peer == Some(self.native.peer))
                 .then_some(point.key.rate)
-        }).ok().flatten()
+            })
+            .ok()
+            .flatten()
     }
 
     fn number(&self) -> u8 {
@@ -172,6 +180,7 @@ pub(crate) struct StationOwner {
     id: InterfaceId,
     physical: PhysicalStation,
     net: Net,
+    tx_stats: Option<Arc<TxStats>>,
     pub(crate) native: KBox<mlme::Station>,
     pub(crate) connection: Option<Connection<RequestBuffer>>,
     peer: Option<TxPeer>,
@@ -244,6 +253,7 @@ impl StationOwner {
             id,
             physical,
             net,
+            tx_stats: None,
             native,
             connection: None,
             peer: None,
@@ -490,6 +500,7 @@ pub(crate) struct Datapath<R> {
     statuses: Statuses,
     faulted: Option<Completed>,
     deadline_wake: Option<Arc<dyn Wake>>,
+    credit_wake: Option<Arc<dyn Wake>>,
 }
 
 impl<R: rf::PolicyProvider> Datapath<R> {
@@ -523,6 +534,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             ).map_err(|error| Error::from_errno(error.linux()))?,
             faulted: None,
             deadline_wake: None,
+            credit_wake: None,
             // Transfer the original RF authority only after every fallible
             // allocation above has succeeded.
             rf: rf.take().ok_or(EINVAL)?,
@@ -550,6 +562,28 @@ impl<R: rf::PolicyProvider> Datapath<R> {
 
     pub(crate) fn wake_deadline(&self) {
         if let Some(wake) = &self.deadline_wake {
+            wake.kick();
+        }
+    }
+
+    /// Bind the original deferred capacity producer while hidden.
+    pub(crate) fn install_credit_wake(&mut self, wake: Arc<dyn Wake>) -> dispatch::Result<()> {
+        if self.credit_wake.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.credit_wake = Some(wake);
+        Ok(())
+    }
+
+    /// The caller drops this Arc outside Core after terminal producer join.
+    pub(crate) fn take_credit_wake(&mut self) -> Option<Arc<dyn Wake>> {
+        self.credit_wake.take()
+    }
+
+    /// Software cancellation/drain returns real shared packet slots even
+    /// without native DMA completion. Queue notification, never enter Core.
+    fn wake_credit(&self) {
+        if let Some(wake) = &self.credit_wake {
             wake.kick();
         }
     }
@@ -615,7 +649,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         child: &Child<P, T>,
         station: &mut Option<KBox<StationOwner>>,
     ) -> dispatch::Result<()> {
-        let owner = station.as_ref().ok_or(dispatch::Error::STALE)?;
+        let owner = station.as_mut().ok_or(dispatch::Error::STALE)?;
         if owner.physical.epoch != self.epoch
             || Some(owner.physical) != child.firmware().station()
             || owner.id != child.id()
@@ -633,6 +667,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .iter_mut()
             .find(|slot| slot.is_none())
             .ok_or(dispatch::Error::NO_SPACE)?;
+        let endpoint = child.endpoint().ok_or(dispatch::Error::STALE)?;
+        owner.tx_stats = Some(endpoint.tx_stats());
         child.publish(registry)?;
         // The original owner was checked before publication; no fallible
         // operation follows the opening of the Linux endpoint admin gate.
@@ -1060,7 +1096,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 ticks: Clock::now().ms,
             },
             TXS_HORIZON_NS,
-        ).map_err(|_| dispatch::Error::INVALID)?;
+        )
+        .map_err(|_| dispatch::Error::INVALID)?;
         owner.links[usize::from(number)] = Some(LinkOwner {
             queues,
             inventory: config.inventory,
@@ -1302,7 +1339,29 @@ impl<R: rf::PolicyProvider> Datapath<R> {
 
     fn join_completed(&mut self, completed: Completed) -> Joined {
         match self.statuses.complete(completed) {
-            Ok(Some(packet)) => Joined::Release(packet),
+            Ok(Some(packet)) => {
+                if let Some((route, published)) = packet.terminal.ethernet() {
+                    let stats = route.station().ok().and_then(|route| {
+                        let owner =
+                            Self::find(&self.stations, route.source().connection.interface())
+                                .ok()?;
+                        let peer = owner.peer.as_ref()?;
+                        (peer.owner() == route.owner()
+                            && peer.connection() == route.source().connection)
+                            .then_some(owner.tx_stats.as_ref())
+                            .flatten()
+                    });
+                    let Some(stats) = stats else {
+                        // Never attribute an old terminal to another netdev.
+                        self.faulted = Some(packet);
+                        return Joined::Fault;
+                    };
+                    let bytes =
+                        u32::try_from(packet.packet.packet.bytes().len()).unwrap_or(u32::MAX);
+                    stats.record(bytes, published);
+                }
+                Joined::Release(packet)
+            }
             Ok(None) => Joined::Status,
             Err(packet) => {
                 // All ingress prevalidates the original credit. Preserve
@@ -1333,7 +1392,10 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return;
         };
         if link.binding.is_none()
-            || link.proofs.egress_context(epoch, egress).map(|context| context.id)
+            || link
+                .proofs
+                .egress_context(epoch, egress)
+                .map(|context| context.id)
                 != Some(observation.context())
         {
             return;
@@ -1341,9 +1403,11 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if !link.record_txs(&observation, clock) {
             return;
         }
-        if link.last_txs.as_ref().is_some_and(|last| {
-            !observation.receipt().report_newer_than(last.receipt())
-        }) {
+        if link
+            .last_txs
+            .as_ref()
+            .is_some_and(|last| !observation.receipt().report_newer_than(last.receipt()))
+        {
             return;
         }
         link.last_txs = Some(observation);
@@ -1545,13 +1609,13 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             connection: peer.connection(),
             now,
         };
-        let mlo = association.filter(|_| original.target.mld()).map(|association| {
-            replies::StationMlo {
+        let mlo = association
+            .filter(|_| original.target.mld())
+            .map(|association| replies::StationMlo {
                 association_link: original.target.primary(),
                 valid_links: association.links & view.valid_links,
                 links: &links,
-            }
-        });
+            });
         let rate = if connected && !original.target.mld() {
             owner.link(0).ok().and_then(|link| link.last_rate(now))
         } else {
@@ -1733,14 +1797,18 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 .map_err(station::mac_error)?
             {
                 let (packet, terminal) = packet.retire();
-                return Ok(Some(self.join_completed(Completed {
+                let joined = self.join_completed(Completed {
                     packet: Frame {
                         packet,
                         evidence: Retirement::NeverVisible,
                     },
                     terminal,
                     acked: false,
-                })));
+                });
+                if !matches!(joined, Joined::Fault) {
+                    self.wake_credit();
+                }
+                return Ok(Some(joined));
             }
         }
         Ok(None)
@@ -1958,14 +2026,18 @@ where
             .map_err(|_| EIO)?
             .ok_or(EIO)?;
         let (packet, terminal) = packet.retire();
-        match self.join_completed(Completed {
+        let joined = self.join_completed(Completed {
             packet: Frame {
                 packet,
                 evidence: Retirement::NeverVisible,
             },
             terminal,
             acked: false,
-        }) {
+        });
+        if !matches!(joined, Joined::Fault) {
+            self.wake_credit();
+        }
+        match joined {
             Joined::Release(completed) => Ok(Some(completed.packet.packet)),
             Joined::Status => Ok(None),
             Joined::Management(..) | Joined::Fault => Err(EIO),

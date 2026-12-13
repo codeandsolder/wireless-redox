@@ -173,11 +173,7 @@ unsafe impl Host for WitnessHost {
         Ok((Diagnostic, [Diagnostic, Diagnostic]))
     }
     fn family(&self) -> Result<Family<Self>> {
-        Ok(Family {
-            core: self.family.core.clone(),
-            publisher: self.family.publisher,
-            notifier: self.family.notifier.clone(),
-        })
+        Ok(self.family.clone())
     }
     fn initial(&mut self, _: &mut super::mt7925_driver::Live<'_, PciFrontend>) -> Result<Initial> {
         self.initial.take().ok_or(ENODEV)
@@ -253,6 +249,7 @@ static BIND_TERMINAL: fn(
     WiphyId,
     super::genl::Publisher,
     fn(&mut CompositeFrontend) -> dispatch::Result<&mut Shared>,
+    fn(&SharedCore, WiphyId, Epoch),
 ) -> wireless_cfg80211::dispatch::Result<()> = CoreSink::bind;
 #[used]
 static DETACH_TERMINAL: fn(&CoreSink) -> wireless_cfg80211::dispatch::Result<()> = CoreSink::detach;
