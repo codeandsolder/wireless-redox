@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Live transport-idle predicates of the qualified `PCIe` HIF firmware.
 
-use super::{GateObservation, PcieGateLayout, WOW_CID, classify_identity, combine};
+use super::{GateObservation, PcieGateLayout, RX_FILTER_CID, WOW_CID, classify_identity, combine};
 use crate::{
     dma::DMA_BUSY,
     firmware,
@@ -232,17 +232,7 @@ fn wow_idle<E>(
     read: &mut impl FnMut(u32) -> Result<u32, E>,
     reverse: bool,
 ) -> Result<GateObservation, E> {
-    let mut words = [0; WOW_REGISTERS.len()];
-    let entries = words.iter_mut().zip(WOW_REGISTERS);
-    if reverse {
-        for (word, address) in entries.rev() {
-            *word = read(address)?;
-        }
-    } else {
-        for (word, address) in entries {
-            *word = read(address)?;
-        }
-    }
+    let words = owner_words(read, WOW_REGISTERS, reverse)?;
     let [
         cid,
         handler,
@@ -292,6 +282,102 @@ fn wow_idle<E>(
     })
 }
 
+// Unified CID 0x60 installs a programmable RX interpreter. It can
+// allocate a new TX object using the original packet's station/BSS.
+// Local PM_DISABLE does not clear the global program. The scratch
+// pointer is transient, not an execution marker or TX inventory.
+const RX_FILTER_REGISTERS: [u32; 5] = [
+    0x0221_c0e4, // command identity
+    0x0221_c0e8, // handler
+    0x0223_88c8, // mode, companion state, program extent
+    0x0222_fe44, // four BSS flags
+    0x0222_ff6c, // temporary packet construction owner
+];
+
+// HIF context +0x64 is the independent generated-TX status list, not
+// the incoming command-retry list at +0x54. Submission can precede
+// tracking, and unlink precedes the original completion callback.
+const GENERATED_TX_REGISTERS: [u32; 9] = [
+    0x0222_e18c, // context identity
+    0x0226_05e8, // status pump timer next
+    0x0226_05ec, // previous
+    0x0226_05f0, // marker
+    0x0226_05fc, // callback argument
+    0x0226_0600, // callback
+    0x0226_0614, // completion-list head
+    0x0226_0618, // tail
+    0x0226_061c, // count
+];
+
+fn owner_words<const N: usize, E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+    addresses: [u32; N],
+    reverse: bool,
+) -> Result<[u32; N], E> {
+    let mut words = [0; N];
+    let entries = words.iter_mut().zip(addresses);
+    if reverse {
+        for (word, address) in entries.rev() {
+            *word = read(address)?;
+        }
+    } else {
+        for (word, address) in entries {
+            *word = read(address)?;
+        }
+    }
+    Ok(words)
+}
+
+fn rx_filter_idle<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+    reverse: bool,
+) -> Result<GateObservation, E> {
+    let words = owner_words(read, RX_FILTER_REGISTERS, reverse)?;
+    let [cid, handler, configuration, bss, scratch] = words;
+    Ok(if words.contains(&u32::MAX) {
+        GateObservation::Unavailable
+    } else if cid != u32::from(RX_FILTER_CID) || handler != 0xe003_7634 {
+        GateObservation::LayoutMismatch
+    } else if configuration != 0 || bss != 0 || scratch != 0 {
+        GateObservation::Pending
+    } else {
+        GateObservation::Confirmed
+    })
+}
+
+fn generated_tx_idle<E>(
+    read: &mut impl FnMut(u32) -> Result<u32, E>,
+    reverse: bool,
+) -> Result<GateObservation, E> {
+    let words = owner_words(read, GENERATED_TX_REGISTERS, reverse)?;
+    let [
+        context,
+        next,
+        prev,
+        marker,
+        argument,
+        callback,
+        head,
+        tail,
+        count,
+    ] = words;
+    Ok(if words.contains(&u32::MAX) {
+        GateObservation::Unavailable
+    } else if context != 0x0226_05b0 || argument != 0 || callback != 0xe008_693c {
+        GateObservation::LayoutMismatch
+    } else if next != 0
+        || prev != 0
+        || marker != 0x0123_4567
+        || head != 0x0226_0614
+        || tail != 0x0226_0614
+        || count != 0
+    {
+        GateObservation::Pending
+    } else {
+        GateObservation::Confirmed
+    })
+}
+
 fn timer_idle<E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<GateObservation, E> {
     Ok(match firmware::observe_timer_dispatch(read)? {
         firmware::TimerDispatch::Idle => GateObservation::Confirmed,
@@ -322,14 +408,51 @@ impl PcieGateLayout {
         self,
         mut read: impl FnMut(u32) -> Result<u32, E>,
     ) -> Result<GateObservation, E> {
-        if let Some(fault) = self.traffic_identity(&mut read)? {
+        self.observe_owner_idle(&mut read, wow_idle)
+    }
+
+    /// Observe the independent programmable RX-to-TX interpreter idle.
+    /// Original dispatch, global program configuration, all BSS flags
+    /// and temporary packet scratch must qualify in both directions.
+    /// The caller excludes CID 0x60 publication throughout the epoch.
+    /// Not an execution fence or downstream TX completion proof.
+    ///
+    /// # Errors
+    /// A checked physical register read failed.
+    pub fn observe_rx_filter_idle<E>(
+        self,
+        mut read: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<GateObservation, E> {
+        self.observe_owner_idle(&mut read, rx_filter_idle)
+    }
+
+    /// Observe the original generated-TX completion list and its status
+    /// pump timer idle, independently of the incoming command retry list.
+    /// This does not account for untracked TX, submission before tracking,
+    /// or detached completion callbacks. Require actual downstream drain.
+    ///
+    /// # Errors
+    /// A checked physical register read failed.
+    pub fn observe_generated_tx_idle<E>(
+        self,
+        mut read: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<GateObservation, E> {
+        self.observe_owner_idle(&mut read, generated_tx_idle)
+    }
+
+    fn observe_owner_idle<E, R: FnMut(u32) -> Result<u32, E>>(
+        self,
+        read: &mut R,
+        mut sample: impl FnMut(&mut R, bool) -> Result<GateObservation, E>,
+    ) -> Result<GateObservation, E> {
+        if let Some(fault) = self.traffic_identity(read)? {
             return Ok(fault);
         }
-        let timer_before = timer_idle(&mut read)?;
-        let before = wow_idle(&mut read, false)?;
-        let after = wow_idle(&mut read, true)?;
-        let timer_after = timer_idle(&mut read)?;
-        if let Some(fault) = self.traffic_identity(&mut read)? {
+        let timer_before = timer_idle(read)?;
+        let before = sample(read, false)?;
+        let after = sample(read, true)?;
+        let timer_after = timer_idle(read)?;
+        if let Some(fault) = self.traffic_identity(read)? {
             return Ok(fault);
         }
         Ok(combine([timer_before, before, after, timer_after]))

@@ -142,6 +142,8 @@ enum PowerState {
 #[derive(Clone, Copy)]
 enum HifObservation {
     NonWowIdle,
+    RxFilterIdle,
+    GeneratedTxIdle,
     ResultSource,
     Gate { suspended: bool },
 }
@@ -359,6 +361,8 @@ impl Context {
         // retention path. Check it before altering ordinary HIF state.
         Self::observe_hif(&self.control, layout, HifObservation::NonWowIdle)
             .map_err(Failure::Kernel)?;
+        Self::observe_hif(&self.control, layout, HifObservation::RxFilterIdle)
+            .map_err(Failure::Kernel)?;
         Self::observe_hif(&self.control, layout, HifObservation::ResultSource)
             .map_err(Failure::Kernel)?;
         if let Err(error) = engine.suspend_hif(&mut self.hif, &mut self.sleep_policy) {
@@ -371,6 +375,8 @@ impl Context {
         // intact. If physical qualification fails here, resume can undo
         // the HIF override on the original transport. Keep admission closed.
         self.power = PowerState::HifResumePending;
+        Self::observe_hif(&self.control, layout, HifObservation::GeneratedTxIdle)
+            .map_err(Failure::Kernel)?;
         Self::observe_hif(
             &self.control,
             layout,
@@ -378,6 +384,10 @@ impl Context {
         )
         .map_err(Failure::Kernel)?;
         Self::observe_hif(&self.control, layout, HifObservation::NonWowIdle)
+            .map_err(Failure::Kernel)?;
+        Self::observe_hif(&self.control, layout, HifObservation::RxFilterIdle)
+            .map_err(Failure::Kernel)?;
+        Self::observe_hif(&self.control, layout, HifObservation::GeneratedTxIdle)
             .map_err(Failure::Kernel)?;
         // Once IRQ/DMA mutation starts, a partial failure is not known to
         // be reversible without independently qualifying the hardware.
@@ -468,7 +478,8 @@ impl Context {
                 )?;
                 // Reopen ordinary publication only after the distinct
                 // retained RX owner is still unconfigured and idle.
-                Self::observe_hif(&self.control, layout, HifObservation::NonWowIdle)
+                Self::observe_hif(&self.control, layout, HifObservation::NonWowIdle)?;
+                Self::observe_hif(&self.control, layout, HifObservation::RxFilterIdle)
             },
         );
         match result {
@@ -525,6 +536,8 @@ impl Context {
                     };
                     match kind {
                         HifObservation::NonWowIdle => layout.observe_non_wow_idle(read),
+                        HifObservation::RxFilterIdle => layout.observe_rx_filter_idle(read),
+                        HifObservation::GeneratedTxIdle => layout.observe_generated_tx_idle(read),
                         HifObservation::ResultSource => layout.observe_result_source(read),
                         HifObservation::Gate { suspended: true } => {
                             layout.observe_suspended_idle(read)

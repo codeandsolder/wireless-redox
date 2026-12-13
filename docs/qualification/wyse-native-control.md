@@ -2934,3 +2934,38 @@ Both original radios, stock driver and wired management restored; both
 leases released. Evidence directory
 `/home/jan/analysis/mt7925-station-fence-20261210/wow-associated-20261213-80d5548b/`,
 raw run SHA256 13034863b4cbd93e521abd8f4acdb56af5003d32483679bcf3c15dc3d0259915.
+
+
+### Independent programmable RX and generated TX owners
+
+Original unified CID 0x60 handler e0037634 can install an RX interpreter
+whose normal and suspended RX entry paths call e00371ea. e004d3f2 may
+allocate and submit a fresh TX object using the original RX object's
+station and BSS. Local BSS PM disable does not clear the global program.
+Native generic publication therefore reserves CID 0x60 along with CID5
+until those independent RX owners have actual native implementations.
+The original live command identity, program configuration/extent,
+four BSS flags and temporary packet scratch are independently observed
+in both directions with HIF/SER and WM timer guards.
+
+The original HIF context +0x64/68/6c completion list is distinct from
+its +0x54/58/5c incoming retry list. TX submission precedes tracking
+(e009c256..2de); completion removes the object before callbacks execute
+(e00875f2/e008751a). The status pump timer at context+0x38 has callback
+e008693c. Require its original identity, inactive links and marker,
+self-linked completion list and count zero. Stale timer expiry and
+interval are not queued work. The native suspend path checks this owner
+before and after its existing complete physical transport drain; native
+RX-filter configuration is checked before suspend and before reopening
+ordinary publication on resume. This is a prerequisite, not exclusion
+of a detached callback or all TX producers, or proof of host receipt.
+
+Original archived idle SRAM 02200000.bin SHA256
+83879f4f7ecc02ba1ffe3747f64126a56b51acfa9c3af25d966208db485d85b5
+supplies the exact original state for the modeled replay. Independent
+mutation tests exercise each owner and read/recovery failure. A new
+stock read-only observation is being qualified; no positive generated
+TX list occupancy or fresh physical idle result is claimed here yet.
+Evidence: `/home/jan/analysis/mt7925-station-fence-20261210/`
+`rx-offload-owner-20261213/`, `firmware-tx-dispatch-20261213/` and
+`generated-tx-idle-20261213-80d5548b/`.

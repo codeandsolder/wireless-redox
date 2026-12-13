@@ -17,6 +17,7 @@ mod traffic;
 pub const EVENT: u8 = 3;
 const CID: u8 = 7;
 const WOW_CID: u8 = 5;
+const RX_FILTER_CID: u8 = 0x60;
 pub(crate) const REQUEST_LEN: usize = 16;
 
 /// Unified host-interface control command.
@@ -29,10 +30,16 @@ pub(crate) const fn is_command(command: Command) -> bool {
     matches!(command, Command::Unified { id: CID, .. })
 }
 
-// Unified SUSPEND (CID 5) owns separate wake configuration, packet
-// retention and callback state. Non-WoW HIF control is CID 7 only.
-pub(crate) const fn is_wow_command(command: Command) -> bool {
-    matches!(command, Command::Unified { id: WOW_CID, .. })
+// These commands enable independent firmware RX producers. Native HIF
+// owns neither wake packet retention nor programmable RX-generated TX.
+pub(crate) const fn requires_rx_owner(command: Command) -> bool {
+    matches!(
+        command,
+        Command::Unified {
+            id: WOW_CID | RX_FILTER_CID,
+            ..
+        }
+    )
 }
 
 /// Physical host-interface selector.

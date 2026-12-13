@@ -1925,7 +1925,7 @@ fn register_batch_requires_postpublication_response_even_with_matching_addresses
 }
 
 #[test]
-fn unowned_wake_commands_cannot_publish_or_consume_the_session() -> Result<(), Error<u8>> {
+fn unowned_rx_commands_cannot_publish_or_consume_the_session() -> Result<(), Error<u8>> {
     use wireless_mt7925::{mcu::Operation, session::Reply};
     let mut link = Mock::default();
     let mut session = Session::new(EPOCH);
@@ -1937,8 +1937,11 @@ fn unowned_wake_commands_cannot_publish_or_consume_the_session() -> Result<(), E
     ];
     {
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
-        for operation in [Operation::Set, Operation::Query] {
-            let command = Command::Unified { id: 5, operation };
+        for (id, operation) in [5, 0x60]
+            .into_iter()
+            .flat_map(|id| [Operation::Set, Operation::Query].map(|operation| (id, operation)))
+        {
+            let command = Command::Unified { id, operation };
             assert_eq!(
                 transport.send(command, &request),
                 Err(Error::Session(session::Error::UnsupportedCommand))
