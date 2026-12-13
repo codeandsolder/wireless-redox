@@ -1033,10 +1033,14 @@ serial-14 ACKs were observed, with the first reobserved before software
 park. DMAC gates held at 0x20, both PMAC words initially held at 0x1c00,
 and both WSIB pause writes reached 0x80. The pre-OFF verification then
 found member 1 PMAC at 0xc00 rather than 0x1c00. Member 0 PMAC/WSIB
-still held. The diagnostic returned Backend(EBUSY), retained the
-original epoch and did not proceed to OFF or aggregate-idle testing.
-This is direct evidence that the paired suspend ACK and WSIB pause do
-not establish persistent PMAC exclusion. The WSI recovery producer
+still held. The exact source's sequential stop loop reaches member 1
+only after the correlated member 0 WLAN OFF receipt succeeds. Member 1
+lost its gate before its own OFF; the diagnostic returned Backend(EBUSY)
+and retained the original epoch without paired OFF or aggregate idle.
+There was no immediate pair-wide pre-first-OFF check, so the trace does
+not establish that member 0 OFF caused the loss. This is direct evidence
+that the paired suspend ACK and WSIB pause do not establish persistent
+PMAC exclusion. The WSI recovery producer
 remains the #354 investigation; do not retry insertion or reassert a
 lost gate in this exposed epoch. No encrypted traffic claim follows
 from these observations.
@@ -1068,3 +1072,23 @@ rechecked after cleanup. All restoration and cleanup seals verified;
 recovery hold and exclusive lease released at 07:57 UTC, 2026-12-13.
 The sealed final recovery evidence is beside the trial at
 `stock-recovery/recovery.sha256`. The staged FIT is no longer present.
+
+### Next distinct powered diagnostic
+
+The fourth-ABI successor 8193241d0efc86b4fc21deb3ab06c0237c9a1b1d
+adds the stock-derived paired MLO teardown before suspend and a pair-wide
+held-gate preflight before the first WLAN OFF, with explicit per-member
+OFF receipts. Exact linked module SHA256
+`dd03d8ea2d660c364ece8d066f014c736a07351ec649873fa3a4160fd05f74b7`,
+linked note SHA256
+`02fc21d98ae83e21937637e06e254eeff01f079d15d300e964d2ed79b4412a48`.
+The retained module contains 3513 recorded frames, maximum 2048 bytes.
+The original fourth FIT and development-pins verify; a fresh leased
+stock observation reproduces the complete prior stock identity and
+boot d391ad56-eccf-41d9-82af-19bac1fc083e. The exact previous flash_erase
+recovery binary is still available. Evidence under
+`admissions/wave7-mlo-teardown-preflight-20261213-34f9/`. This is a new
+powered diagnostic, not an AP-capable coldboot replacement. Stage/arm
+only with an available physical operator and the canonical hold/lease;
+obtain a new cold power witness before exposure, then independently
+cold-restore stock. No new physical exposure has occurred.
