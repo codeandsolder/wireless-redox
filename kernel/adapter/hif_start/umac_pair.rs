@@ -435,6 +435,17 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         group_ready_ns: u64,
     ) -> Result<HostProgress<()>>;
 
+    /// Read back both independently held physical producer exclusions
+    /// under the original powered group ownership. No stop, retry or
+    /// reacquisition is allowed here. The proof must remain valid across
+    /// asynchronous packet retirement and host-ring reconstruction.
+    fn verify_excluded(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+        group_ready_ns: u64,
+    ) -> Result;
+
     /// Join original upper terminal accounting, packet and link
     /// references after both native TX pools have transferred all old
     /// owners. Do not seal the original frontend or destroy peer state.
@@ -618,6 +629,11 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
 
     fn exclude(&mut self, permit: &StagePermit, ready: u64) -> Result<HostProgress<()>> {
         self.host.exclude(permit, self.members, ready)
+    }
+
+    fn verify_excluded(&mut self, permit: &StagePermit, ready: u64) -> Result {
+        self.members.stage(permit)?;
+        self.host.verify_excluded(permit, self.members, ready)
     }
 
     #[inline(never)]

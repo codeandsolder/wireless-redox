@@ -112,6 +112,20 @@ pub trait Operations {
         group_ready_ns: u64,
     ) -> Result<Progress<()>, Self::Error>;
 
+    /// Reobserve the exact held physical exclusion for both members.
+    /// This is a readback of the independently established fence, not
+    /// another stop operation and not a replacement for continuous
+    /// producer exclusion. External and firmware producers must remain
+    /// excluded even after the host rings are reconstructed.
+    ///
+    /// # Errors
+    /// Either original exclusion is lost, uncertain or unavailable.
+    fn verify_excluded(
+        &mut self,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+    ) -> Result<(), Self::Error>;
+
     /// Transfer the remaining original TX owners after both physical
     /// exclusions, retaining rejected handoffs and the live cookie epoch.
     ///
@@ -313,6 +327,19 @@ impl Sequence {
         Ok((value, self.clock(permit, ops)?))
     }
 
+    fn excluded_operation<O: Operations, T>(
+        &mut self,
+        permit: &StagePermit,
+        ops: &mut O,
+        ready: u64,
+        action: impl FnOnce(&mut O) -> Result<T, O::Error>,
+    ) -> Result<(T, u64), Error<O::Error>> {
+        self.operation(permit, ops, |ops| ops.verify_excluded(permit, ready))?;
+        let (value, _) = self.operation(permit, ops, action)?;
+        let ((), now) = self.operation(permit, ops, |ops| ops.verify_excluded(permit, ready))?;
+        Ok((value, now))
+    }
+
     fn member<E>(&mut self, permit: &StagePermit, idle: bool) -> Result<usize, Error<E>> {
         if idle {
             if permit.stage() != Stage::PreReset {
@@ -449,7 +476,7 @@ impl Sequence {
         }
         if !reset.published[index] {
             let (progress, now) =
-                self.operation(permit, ops, |ops| ops.retire_published(permit))?;
+                self.excluded_operation(permit, ops, ready, |ops| ops.retire_published(permit))?;
             reset.published[index] = out.record(progress, now).is_some();
         }
         if reset.published != [true; 2] {
@@ -457,14 +484,15 @@ impl Sequence {
         }
         if !reset.reconciled[index] {
             let (progress, now) =
-                self.operation(permit, ops, |ops| ops.reconcile(permit, ready))?;
+                self.excluded_operation(permit, ops, ready, |ops| ops.reconcile(permit, ready))?;
             reset.reconciled[index] = out.record(progress, now).is_some();
         }
         if reset.reconciled != [true; 2] {
             return Ok(Phase::Reset(reset));
         }
         if !reset.local[index] {
-            let ((), now) = self.operation(permit, ops, |ops| ops.reconcile_local(permit))?;
+            let ((), now) =
+                self.excluded_operation(permit, ops, ready, |ops| ops.reconcile_local(permit))?;
             reset.local[index] = true;
             out.wake(now);
         }
@@ -472,31 +500,41 @@ impl Sequence {
             return Ok(Phase::Reset(reset));
         }
         if !reset.restored[index] {
-            let (progress, now) = self.operation(permit, ops, |ops| ops.restore(permit, ready))?;
+            let (progress, now) =
+                self.excluded_operation(permit, ops, ready, |ops| ops.restore(permit, ready))?;
             reset.restored[index] = out.record(progress, now).is_some();
         }
         if reset.restored != [true; 2] {
             return Ok(Phase::Reset(reset));
         }
         if !reset.repopulated[index] {
-            let (progress, now) = self.operation(permit, ops, |ops| ops.repopulate(permit))?;
+            let (progress, now) =
+                self.excluded_operation(permit, ops, ready, |ops| ops.repopulate(permit))?;
             reset.repopulated[index] = out.record(progress, now).is_some();
         }
         if reset.repopulated != [true; 2] {
             return Ok(Phase::Reset(reset));
         }
         if !reset.reo[index] {
-            let (progress, now) = self.operation(permit, ops, |ops| ops.reconcile_reo(permit))?;
+            let (progress, now) =
+                self.excluded_operation(permit, ops, ready, |ops| ops.reconcile_reo(permit))?;
             reset.reo[index] = out.record(progress, now).is_some();
         }
         if reset.reo != [true; 2] {
             return Ok(Phase::Reset(reset));
         }
         if !reset.peers[index] {
-            let (progress, now) = self.operation(permit, ops, |ops| ops.restore_peers(permit))?;
+            let (progress, now) =
+                self.excluded_operation(permit, ops, ready, |ops| ops.restore_peers(permit))?;
             reset.peers[index] = out.record(progress, now).is_some();
         }
         out.complete = reset.peers == [true; 2];
+        if out.complete {
+            // The partner may already have completed its last operation
+            // on an earlier pass. Both held fences must still exist
+            // before either firmware ACK can be issued.
+            self.operation(permit, ops, |ops| ops.verify_excluded(permit, ready))?;
+        }
         Ok(Phase::Reset(reset))
     }
 
