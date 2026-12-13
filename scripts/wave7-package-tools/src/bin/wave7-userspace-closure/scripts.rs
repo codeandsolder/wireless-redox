@@ -9,7 +9,7 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -58,7 +58,6 @@ fn entrypoints(root: &Path, selected: &Names) -> Result<(Names, Names)> {
                 // Only a shebang is relevant. Limit the read to the first
                 // 4096 bytes, so an arbitrary executable is not read as text.
                 let mut bytes = Vec::new();
-                use std::io::Read;
                 BufReader::new(fs::File::open(&path)?)
                     .take(4096)
                     .read_until(b'\n', &mut bytes)?;
@@ -220,17 +219,15 @@ fn requirements(
     };
     for module in required {
         let path = provider(&module);
-        if !contained(root, Path::new(&path)) {
-            failures.push(json!({"file":record.file,"reason":"unqualified runtime ucode require","detail":format!("unadmitted runtime ucode module: {module}")}));
-        } else {
+        if contained(root, Path::new(&path)) {
             record.runtime_modules.insert(path);
+        } else {
+            failures.push(json!({"file":record.file,"reason":"unqualified runtime ucode require","detail":format!("unadmitted runtime ucode module: {module}")}));
         }
     }
     for (module, keys) in imports {
         let provider = provider(&module);
-        if !record.dynamic_modules.contains(&provider) {
-            failures.push(json!({"file":record.file,"reason":"native import resolution differs from compiler","module":provider}));
-        } else {
+        if record.dynamic_modules.contains(&provider) {
             if !exports.contains_key(&provider) {
                 let before = failures.len();
                 let actual = loader::exports(root, &provider, failures)?;
@@ -244,10 +241,53 @@ fn requirements(
                     failures.push(json!({"file":record.file,"reason":"missing named native ucode exports","module":provider,"missing":missing}));
                 }
             }
+        } else {
+            failures.push(json!({"file":record.file,"reason":"native import resolution differs from compiler","module":provider}));
         }
         record.named_native_imports.insert(provider, keys);
     }
     Ok(())
+}
+
+fn compile(
+    root: &Path,
+    relative: &str,
+    module: bool,
+    work_path: &Path,
+    output_path: &Path,
+    trace_path: &Path,
+) -> Result<std::process::Output> {
+    let original = target(root)?;
+    output(
+        Command::new("timeout")
+            .args([
+                "30s",
+                "strace",
+                "-qq",
+                "-y",
+                "-s",
+                "4096",
+                "-e",
+                "trace=open,openat,openat2,readlink,readlinkat",
+                "-o",
+            ])
+            .arg(trace_path)
+            .args(original.get_args().skip(1))
+            .arg(root.join(UCODE))
+            .arg("-L")
+            .arg(root.join("usr/share/ucode"))
+            .arg("-L")
+            .arg(root.join(MODULES))
+            .arg(if module {
+                "-c,no-interp,module"
+            } else {
+                "-c,no-interp"
+            })
+            .args(["-s", "-o"])
+            .arg(output_path)
+            .arg(root.join(relative))
+            .current_dir(work_path),
+    )
 }
 
 pub fn closure(
@@ -299,36 +339,13 @@ pub fn closure(
         if trace_path.exists() {
             fs::remove_file(&trace_path)?;
         }
-        let original = target(root)?;
-        let result = output(
-            Command::new("timeout")
-                .args([
-                    "30s",
-                    "strace",
-                    "-qq",
-                    "-y",
-                    "-s",
-                    "4096",
-                    "-e",
-                    "trace=open,openat,openat2,readlink,readlinkat",
-                    "-o",
-                ])
-                .arg(&trace_path)
-                .args(original.get_args().skip(1))
-                .arg(root.join(UCODE))
-                .arg("-L")
-                .arg(root.join("usr/share/ucode"))
-                .arg("-L")
-                .arg(root.join(MODULES))
-                .arg(if module {
-                    "-c,no-interp,module"
-                } else {
-                    "-c,no-interp"
-                })
-                .args(["-s", "-o"])
-                .arg(&output_path)
-                .arg(root.join(relative))
-                .current_dir(&work_path),
+        let result = compile(
+            root,
+            relative,
+            module,
+            &work_path,
+            &output_path,
+            &trace_path,
         )?;
         if !result.status.success()
             || !result.stderr.is_empty()

@@ -600,15 +600,6 @@ impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> Core<P, F, G> {
         Ok(result)
     }
 
-    pub(crate) fn close(&self, id: WiphyId) -> dispatch::Result<()> {
-        let mut state = self.state.lock();
-        let State {
-            inventory, router, ..
-        } = &mut *state;
-        router.close::<P, genl::RequestBuffer>(&mut inventory.registry(), id)
-    }
-
-
     fn begin_pause(&self, id: WiphyId) -> dispatch::Result<native::Pause> {
         let mut state = self.state.lock();
         let State {

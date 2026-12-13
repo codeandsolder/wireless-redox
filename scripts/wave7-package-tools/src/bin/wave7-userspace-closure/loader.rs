@@ -135,12 +135,13 @@ pub fn exports(root: &Path, relative: &str, failures: &mut Failures) -> Result<N
             .arg(expression),
     )?;
     let parsed = serde_json::from_slice::<Vec<String>>(&result.stdout);
-    if result.status.success() && result.stderr.is_empty() {
-        if let Ok(names) = parsed {
-            let unique: Names = names.iter().cloned().collect();
-            if unique.len() == names.len() {
-                return Ok(unique);
-            }
+    if result.status.success()
+        && result.stderr.is_empty()
+        && let Ok(names) = parsed
+    {
+        let unique: Names = names.iter().cloned().collect();
+        if unique.len() == names.len() {
+            return Ok(unique);
         }
     }
     failures.push(failure(
@@ -158,10 +159,9 @@ pub fn plugins(root: &Path, required: &Names, failures: &mut Failures) -> Result
     for path in &paths {
         if path.parent() == Some(&root.join(MODULES))
             && path.extension().is_some_and(|ext| ext == "so")
+            && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
         {
-            if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
-                present.insert(stem.to_owned());
-            }
+            present.insert(stem.to_owned());
         }
     }
     for missing in required.difference(&present) {

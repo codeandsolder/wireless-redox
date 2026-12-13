@@ -181,20 +181,7 @@ struct Report {
     failures: Failures,
 }
 
-fn audit(root: &Path, selected: &Names, scratch: &Path) -> Result<Report> {
-    let _ = target(root)?;
-    let required = required(selected)?;
-    let mut report = Report {
-        linux_elf_objects: 0,
-        firmware_elf_objects: 0,
-        dynamic_executables: Vec::new(),
-        runtime_plugins: Vec::new(),
-        wireless_scripts: Vec::new(),
-        embedded_ucode_scopes: Vec::new(),
-        required_ucode_modules: required.clone(),
-        unexercised_shared_objects: Names::new(),
-        failures: Vec::new(),
-    };
+fn elf_inventory(root: &Path, report: &mut Report) -> Result<Names> {
     let mut shared = Names::new();
     for path in files(root, Path::new(""))? {
         if path.is_symlink() || !path.is_file() {
@@ -266,6 +253,24 @@ fn audit(root: &Path, selected: &Names, scratch: &Path) -> Result<Report> {
             .failures
             .push(json!({"reason":"no dynamic target executables"}));
     }
+    Ok(shared)
+}
+
+fn audit(root: &Path, selected: &Names, scratch: &Path) -> Result<Report> {
+    let _ = target(root)?;
+    let required = required(selected)?;
+    let mut report = Report {
+        linux_elf_objects: 0,
+        firmware_elf_objects: 0,
+        dynamic_executables: Vec::new(),
+        runtime_plugins: Vec::new(),
+        wireless_scripts: Vec::new(),
+        embedded_ucode_scopes: Vec::new(),
+        required_ucode_modules: required.clone(),
+        unexercised_shared_objects: Names::new(),
+        failures: Vec::new(),
+    };
+    let mut shared = elf_inventory(root, &mut report)?;
     report.runtime_plugins = loader::plugins(root, &required, &mut report.failures)?;
     let exports = report
         .runtime_plugins
@@ -377,7 +382,7 @@ fn run() -> Result<bool> {
         }
         [root, packages, dest] => {
             let path = Path::new(dest);
-            let scratch = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+            let scratch = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).canonicalize()?;
             let selected = fs::read_to_string(packages)?.lines().map(str::to_owned).collect();
             let report = audit(&Path::new(root).canonicalize()?, &selected, &scratch)?;
             write_report(path, &report)?;
