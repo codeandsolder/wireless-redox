@@ -331,12 +331,6 @@ impl<C, T> ApLink<C, T> {
         Ok(())
     }
 
-    /// Identity of the acknowledged AP start, unchanged by beacon updates.
-    #[must_use = "qualify the original running AP incarnation"]
-    pub fn beacon_identity(&self) -> Option<BeaconIdentity> {
-        self.clock.as_ref().map(BeaconClock::identity)
-    }
-
     /// Borrow the beacon clock to reserve, publish or retire actual beacons.
     /// The lifecycle closes admission during switch, stop and recovery;
     /// already-published receipts may still retire while admission is closed.
