@@ -807,17 +807,49 @@ fn station_response_is_qualified_against_the_original_band_request() -> Result<(
         }
     }
 
-    // The original empty station response has no RF identity to compare.
-    // It may be accepted for any station selector, but never means a peer
-    // or a physical band has been established.
-    let empty = include_bytes!("fixtures/hminfo-stock-idle-20261210/station-0.bin");
-    let sequence = Sequence::new(13).ok_or(Error::Sequence)?;
-    for band in [ProbeBand::Zero, ProbeBand::One, ProbeBand::Two] {
-        let record = Probe::Station(band).decode_response(&empty[4..], sequence)?;
-        assert!(matches!(
-            record.snapshot(Selector::Station)?,
-            Snapshot::EmptyStation
-        ));
+    // Empty declared text is still tied to the band by the in-place
+    // tokenized request. These are original stock packets, not generated
+    // response shapes. The raw syntax-only decoder retains empty data.
+    for (raw, seq, expected) in [
+        (
+            include_bytes!("fixtures/hminfo-stock-idle-20261210/station-0.bin"),
+            13,
+            ProbeBand::Zero,
+        ),
+        (
+            include_bytes!("fixtures/hminfo-stock-idle-20261210/station-1.bin"),
+            14,
+            ProbeBand::One,
+        ),
+        (
+            include_bytes!("fixtures/hminfo-stock-idle-20261210/station-2.bin"),
+            15,
+            ProbeBand::Two,
+        ),
+    ] {
+        let sequence = Sequence::new(seq).ok_or(Error::Sequence)?;
+        for band in [ProbeBand::Zero, ProbeBand::One, ProbeBand::Two] {
+            let result = Probe::Station(band).decode_response(&raw[4..], sequence);
+            if band == expected {
+                assert_eq!(
+                    result?.snapshot(Selector::Station),
+                    Ok(Snapshot::EmptyStation)
+                );
+            } else {
+                assert_eq!(result, Err(Error::Band));
+            }
+        }
+        let mut malformed = raw[4..].to_vec();
+        let data = malformed.len() - hminfo::DATA_CAPACITY;
+        malformed[data..].fill(0);
+        assert_eq!(
+            hminfo::captured_response(&malformed, sequence)?.snapshot(Selector::Station),
+            Ok(Snapshot::EmptyStation)
+        );
+        assert_eq!(
+            Probe::Station(expected).decode_response(&malformed, sequence),
+            Err(Error::Band)
+        );
     }
     Ok(())
 }
@@ -1118,6 +1150,11 @@ fn original_tx_and_complete_ingress_stream_match_across_three_sequence_wraps() -
             assert_eq!(original_payload, payload);
             assert_eq!(ingress.packet, parser.packet);
             let record = probe.decode_response(ingress.packet, sequence)?;
+            for other in probes {
+                if other != probe {
+                    assert!(other.decode_response(ingress.packet, sequence).is_err());
+                }
+            }
             if matches!(probe, Probe::Station(_)) {
                 assert_eq!(record.station_label()?, None);
             }
