@@ -108,7 +108,7 @@ fn group<E>(
     )
 }
 
-const fn recovery_fault(fault: firmware::RecoveryFault) -> BssObservation {
+pub(super) const fn recovery_fault(fault: firmware::RecoveryFault) -> BssObservation {
     match fault {
         firmware::RecoveryFault::LayoutMismatch => BssObservation::LayoutMismatch,
         firmware::RecoveryFault::Unavailable => BssObservation::Unavailable,

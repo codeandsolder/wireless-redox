@@ -5,6 +5,9 @@ use wireless_mt7925::{
     station::retirement::{BssObservation, Layout},
 };
 
+#[path = "support/recovery_guard.rs"]
+mod recovery_guard;
+
 type Registers = BTreeMap<u32, u32>;
 
 fn sample(name: &str) -> Result<Registers, ()> {
@@ -27,8 +30,18 @@ fn registers(capture: &str, name: &str) -> Result<Registers, ()> {
         .collect()
 }
 
+// The independently captured recovery guard supplements the older CNM
+// samples. Its presence does not make the samples one atomic capture.
+fn read(registers: &Registers, address: u32) -> Result<u32, ()> {
+    registers
+        .get(&address)
+        .copied()
+        .or_else(|| recovery_guard::read(address))
+        .ok_or(())
+}
+
 fn observe(layout: Layout, bss: u8, registers: &Registers) -> Result<BssObservation, ()> {
-    layout.observe_cnm_scheduler(bss, |address| registers.get(&address).copied().ok_or(()))
+    layout.observe_cnm_scheduler(bss, |address| read(registers, address))
 }
 
 #[test]
@@ -129,7 +142,7 @@ fn unavailable_layout_changed_or_incomplete_observations_never_report_clean() ->
                     return Ok(0x0225_e0cc);
                 }
             }
-            original.get(&address).copied().ok_or(())
+            read(&original, address)
         })?,
         BssObservation::Pending
     );
@@ -166,5 +179,49 @@ fn observed_scan_requests_are_independent_of_scheduler_membership() -> Result<()
             "{phase}: independent request ownership",
         );
     }
+    Ok(())
+}
+
+#[test]
+fn scheduler_cleanup_cannot_cross_firmware_recovery() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    let original = sample("DOWN")?;
+    assert_eq!(observe(layout, 0, &original)?, BssObservation::Clean);
+    for (address, value, expected) in [
+        (0x0223_009c, 1, BssObservation::Recovery),
+        (0x0223_00c8, 2, BssObservation::Recovery),
+        (0x0221_bfc0, 0, BssObservation::LayoutMismatch),
+        (0x0223_009c, u32::MAX, BssObservation::Unavailable),
+    ] {
+        // Inject either before the observation or while reading the
+        // retained scheduler state. The original clean list samples stay
+        // unchanged; only the real recovery authority is invalidated.
+        for transition in [false, true] {
+            let mut observed_scheduler = !transition;
+            assert_eq!(
+                layout.observe_cnm_scheduler(0, |a| {
+                    if a == 0x0225_e30c {
+                        observed_scheduler = true;
+                    }
+                    if observed_scheduler && a == address {
+                        Ok(value)
+                    } else {
+                        read(&original, a)
+                    }
+                })?,
+                expected
+            );
+        }
+    }
+    assert_eq!(
+        layout.observe_cnm_scheduler(0, |a| {
+            if a == 0x0223_00c8 {
+                Err(())
+            } else {
+                read(&original, a)
+            }
+        }),
+        Err(())
+    );
     Ok(())
 }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Qualified CNM scheduler membership observations, not an event fence.
 
-use super::{BssObservation, Layout};
-use crate::station::BSS_COUNT;
+use super::{BssObservation, Layout, bss::recovery_fault};
+use crate::{firmware, station::BSS_COUNT};
 
 const GUARDS: [(u32, u32); 10] = [
     (0x0221_bf44, 2),
@@ -159,8 +159,9 @@ impl Layout {
     /// three fixed selectors and five fixed active rows. The caller retains
     /// the original BSS and prevents reuse.
     ///
-    /// The two complete observations check known firmware-owned reference
-    /// positions only. They are not a firmware stop, exhaustive inventory
+    /// The two complete recovery-bracketed observations check known
+    /// firmware-owned reference positions only. They are not a firmware
+    /// stop, exhaustive inventory
     /// of deferred callbacks, DMA publication guarantee or host event join.
     ///
     /// # Errors
@@ -173,28 +174,42 @@ impl Layout {
         if bss >= BSS_COUNT {
             return Ok(BssObservation::InvalidBss);
         }
+        if let Some(fault) = firmware::observe_recovery(&mut read)? {
+            return Ok(recovery_fault(fault));
+        }
+        let result = Self::observe_cnm_scheduler_inner(bss, &mut read)?;
+        if let Some(fault) = firmware::observe_recovery(&mut read)? {
+            return Ok(recovery_fault(fault));
+        }
+        Ok(result)
+    }
+
+    fn observe_cnm_scheduler_inner<E>(
+        bss: u8,
+        read: &mut impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<BssObservation, E> {
         for _ in 0..2 {
-            let observation = guards(&mut read)?;
+            let observation = guards(read)?;
             if observation != BssObservation::Clean {
                 return Ok(observation);
             }
             for root in RADIO_ROOTS {
-                let observation = list(&mut read, bss, root + RADIO_LIST, Some(root))?;
+                let observation = list(read, bss, root + RADIO_LIST, Some(root))?;
                 if observation != BssObservation::Clean {
                     return Ok(observation);
                 }
             }
-            let observation = fixed(&mut read, bss)?;
+            let observation = fixed(read, bss)?;
             if observation != BssObservation::Clean {
                 return Ok(observation);
             }
             for sentinel in REQUEST_LISTS {
-                let observation = list(&mut read, bss, sentinel, None)?;
+                let observation = list(read, bss, sentinel, None)?;
                 if observation != BssObservation::Clean {
                     return Ok(observation);
                 }
             }
         }
-        guards(&mut read)
+        guards(read)
     }
 }
