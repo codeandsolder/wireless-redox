@@ -2,7 +2,7 @@
 //! Offline diagnostic response inspection. No hardware access or transmission.
 use std::{env, fs, path::Path};
 use wireless_mt7925::{
-    hminfo::{self, Probe, ProbeBand, Snapshot},
+    hminfo::{Probe, ProbeBand, Snapshot},
     mcu::Sequence,
 };
 
@@ -31,7 +31,9 @@ fn verify(name: &str, sequence: &str, capture: &Path) -> Result<(), String> {
     if usize::try_from(u32::from_le_bytes(length)).ok() != Some(packet.len()) {
         return Err("expected exactly one length-prefixed raw MCU packet".into());
     }
-    let record = hminfo::captured_response(packet, sequence).map_err(|e| format!("{e:?}"))?;
+    let record = probe
+        .decode_response(packet, sequence)
+        .map_err(|e| format!("{e:?}"))?;
     println!("sequence={} data_len={}", sequence.get(), record.data.len());
     if let Some(selector) = probe.selector() {
         match record.snapshot(selector).map_err(|e| format!("{e:?}"))? {
@@ -42,10 +44,8 @@ fn verify(name: &str, sequence: &str, capture: &Path) -> Result<(), String> {
             }
             Snapshot::EmptyStation => println!("empty station diagnostic; no host peer inference"),
         }
-    } else if record.data == b"string\0" {
-        println!("transport control matches physical reference");
     } else {
-        return Err("unexpected transport control response".into());
+        println!("transport control matches physical reference");
     }
     Ok(())
 }

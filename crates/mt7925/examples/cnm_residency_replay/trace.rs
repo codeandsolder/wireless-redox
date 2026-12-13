@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::{check, trace_time};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Context {
     actor: Box<str>,
     cpu: u16,
@@ -34,6 +34,23 @@ impl<'a> Event<'a> {
             time: trace_time(prefix)?,
             message,
         })
+    }
+
+    /// Original threaded NAPI actor has the wiphy label followed by the
+    /// NAPI ID and ftrace's task PID (e.g. napi/phy1-0-1167). This is
+    /// corroborating trace provenance, not a hardware identity.
+    pub fn napi_phy(self) -> Result<&'a str, String> {
+        let (thread, pid) = self.actor.rsplit_once('-').ok_or("missing NAPI PID")?;
+        let (label, napi_id) = thread.rsplit_once('-').ok_or("missing NAPI ID")?;
+        let phy = label
+            .strip_prefix("napi/")
+            .filter(|label| !label.is_empty())
+            .ok_or("raw receipt has no named NAPI PHY")?;
+        if check(pid.parse::<u32>())? == 0 {
+            return Err("invalid NAPI PID".into());
+        }
+        check(napi_id.parse::<u32>())?;
+        Ok(phy)
     }
 
     pub fn context(self) -> Context {
