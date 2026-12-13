@@ -2678,7 +2678,15 @@ fn retained_tx_reconciliation_requires_fresh_fence_for_each_prefix() -> Result<(
         }
         Ok(true)
     })?;
-    check(owner.drain_tx(DrainMode::Restart, |packet| retired.push(packet.owner)))?;
+    assert_eq!(
+        owner.drain_tx(DrainMode::Restart, |_| panic!(
+            "incomplete recovery cannot restart"
+        )),
+        Err(wireless_ath12k::cookie_pool::Error::Inactive)
+    );
+    let recovery = check(quiescence::fenced_group(&[BOOT, PARTNER]))?;
+    let proof = recovery.quiesced().ok_or("group proof")?;
+    check(owner.drain_tx(DrainMode::Reset(proof), |packet| retired.push(packet.owner)))?;
     assert_eq!(retired, ["first", "second"]);
     assert!(
         !trace
@@ -2738,7 +2746,15 @@ fn rejected_retained_tx_owner_stays_in_original_cookie_slot() -> Result<(), Stri
         }
         Ok(true)
     })?;
-    check(owner.drain_tx(DrainMode::Restart, |packet| retired.push(packet.owner)))?;
+    assert_eq!(
+        owner.drain_tx(DrainMode::Restart, |_| panic!(
+            "incomplete recovery cannot restart"
+        )),
+        Err(wireless_ath12k::cookie_pool::Error::Inactive)
+    );
+    let recovery = check(quiescence::fenced_group(&[BOOT, PARTNER]))?;
+    let proof = recovery.quiesced().ok_or("group proof")?;
+    check(owner.drain_tx(DrainMode::Reset(proof), |packet| retired.push(packet.owner)))?;
     assert_eq!(retired, ["accepted", "rejected"]);
     assert!(
         !trace
