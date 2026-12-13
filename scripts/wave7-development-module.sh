@@ -121,6 +121,7 @@ check_kbuild_stack "$work/module" "$module" > "$evidence/stack.log"
 # Retain a smaller uncompressed ELF suitable for tmpfs insmod, preserving
 # the exact linked build ID. No package or boot policy is changed.
 llvm-objcopy --strip-debug "$work/module/$module.ko" "$work/$module.ko"
+check_packaged_stack "$work/module/$module.ko" "$work/$module.ko" > "$evidence/packaged-stack.log"
 check_kbuild_module "$work/module" "$module" "$work/$module.ko" "$work"
 test "$(modinfo -F vermagic "$work/$module.ko")" = "$vermagic"
 llvm-readelf -h "$work/$module.ko" > "$evidence/module.elf"

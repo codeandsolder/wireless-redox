@@ -866,6 +866,24 @@ check_kbuild_stack() (
         "$directory/$module.ko"
 )
 
+# The installed or tmpfs artifact must retain the complete linked frame
+# inventory after stripping. Local symbols can legitimately disappear;
+# compare the per-entry size multiset, not symbol names or just maxima.
+check_packaged_stack() (
+    local linked=$1 packaged=$2 checker
+    checker="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../kernel/probe/check-stack.sh"
+    "$checker" 2048 "$packaged" || return 1
+    local expected actual
+    expected=$(llvm-readelf --stack-sizes "$linked" |
+        awk '$1 ~ /^[0-9]+$/ {print $1}' | LC_ALL=C sort -n) || return 1
+    actual=$(llvm-readelf --stack-sizes "$packaged" |
+        awk '$1 ~ /^[0-9]+$/ {print $1}' | LC_ALL=C sort -n) || return 1
+    [[ -n "$expected" && "$actual" == "$expected" ]] ||
+        fail 'packaged module frame inventory differs from linked Kbuild ELF'
+    printf 'Packaged frame inventory matches linked ELF: %s entries, SHA256 %s\n' \
+        "$(printf '%s\n' "$actual" | wc -l)" "$(printf '%s\n' "$actual" | sha256sum | cut -d' ' -f1)"
+)
+
 # Reproduce the actual selected package's stripping policy, with its own
 # cross-toolchain and Kconfig. A copied build ID alone does not establish
 # that the remaining ELF bytes originated from Kbuild.
@@ -1046,6 +1064,8 @@ main() (
     check_kbuild_module "$image_base/wireless-redox-$source_revision/kernel/production/ath12k" "$module" "$binary" "$work"
     check_kbuild_packaging "$tree" "$image_base/wireless-redox-$source_revision/kernel/production/ath12k/$module.ko" "$binary" "$work"
     check_kbuild_stack "$image_base/wireless-redox-$source_revision/kernel/production/ath12k" "$module" > "$work/stack.log"
+    check_packaged_stack "$image_base/wireless-redox-$source_revision/kernel/production/ath12k/$module.ko" \
+        "$binary" > "$work/packaged-stack.log"
     llvm-readelf -h "$binary" > "$work/elf"
     rg -q 'Machine:[[:space:]]+AArch64' "$work/elf"
     modinfo -F alias "$binary" > "$work/aliases"
@@ -1162,7 +1182,7 @@ main() (
     check_clean_tree "$tree"
     check_published_source "$repo" "$source_revision"
     persist_package_root_receipt "$root" "$work" "$evidence" "$work/root-replay.json"
-    cp "$work/"{inputs.sha256,root-replay.json,closure.json,metadata,elf,dtb-replay.log,kbuild-rstrip.log,stack.log,dfs-inputs.sha256,dfs-source.log,dfs-rstrip.log,dfs-build-paths.txt,dfs-cargo-metadata.json} "$evidence/"
+    cp "$work/"{inputs.sha256,root-replay.json,closure.json,metadata,elf,dtb-replay.log,kbuild-rstrip.log,stack.log,packaged-stack.log,dfs-inputs.sha256,dfs-source.log,dfs-rstrip.log,dfs-build-paths.txt,dfs-cargo-metadata.json} "$evidence/"
     printf '%s\n' "$owrt_revision" > "$evidence/openwrt-revision"
     printf '%s\n' "$source_revision" > "$evidence/wireless-revision"
     printf '%s %s\n' "$module" "$layout" > "$evidence/module-policy"

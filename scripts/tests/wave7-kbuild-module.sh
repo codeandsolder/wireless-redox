@@ -72,6 +72,37 @@ rg -q 'packaged module differs from actual stripped Kbuild module' "$work/reject
 # Rust units must independently contribute it. Exercise the real linked
 # artifact, not synthetic stack-size records.
 check_kbuild_stack "$fixture_dir" "$fixture_module"
+check_packaged_stack "$fixture_dir/$fixture_module.ko" "$packaged_module"
+check_packaged_stack "$fixture_dir/$fixture_module.ko" "$work/packaged.ko"
+llvm-objcopy --remove-section=.stack_sizes --remove-section=.rela.stack_sizes \
+    "$packaged_module" "$work/no-packaged-stack.ko"
+if (check_packaged_stack "$fixture_dir/$fixture_module.ko" "$work/no-packaged-stack.ko") > "$work/rejected" 2>&1; then
+    echo 'packaged module without compiler frame metadata accepted' >&2
+    exit 1
+fi
+rg -q 'missing compiler stack-size metadata' "$work/rejected"
+# Alter one ULEB128-encoded frame size without changing the table extent,
+# leaving a valid under-limit ELF with the same build ID. Compare the
+# complete inventory rather than merely the frame count and maximum.
+llvm-objcopy --dump-section ".stack_sizes=$work/frames" "$packaged_module" /dev/null
+uv run --offline --no-project python -B - "$work/frames" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+data = bytearray(p.read_bytes())
+# AArch64: first 8 bytes are relocated function address; next is ULEB128.
+# Change its low bit, leaving the encoded width and other entries intact.
+assert len(data) > 8
+data[8] ^= 1
+p.write_bytes(data)
+PY
+llvm-objcopy --update-section ".stack_sizes=$work/frames" "$packaged_module" "$work/changed-frame.ko"
+check_kbuild_module "$fixture_dir" "$fixture_module" "$work/changed-frame.ko" "$work"
+if (check_packaged_stack "$fixture_dir/$fixture_module.ko" "$work/changed-frame.ko") > "$work/rejected" 2>&1; then
+    echo 'different packaged frame inventory accepted' >&2
+    exit 1
+fi
+rg -Fq 'packaged module frame inventory differs' "$work/rejected"
 mkdir "$work/stack"
 for object in module wireless_ieee80211 wireless_mac80211 wireless_cfg80211 wireless_ath12k; do
     ln -s "$fixture_dir/$object.o" "$work/stack/$object.o"

@@ -32,6 +32,14 @@ modular GPL exports supply the native direct-switch owner. Do not rely on
 the Wave7 board default to imply this APK dependency. Both the package
 build and independent admission check the five Rust objects and unstripped
 linked module against the 2048-byte stack limit.
+Independent admission also verifies the actual installed or RAM-staged
+stripped module's 2048-byte threshold and complete frame-size inventory
+against the original linked ELF. Stripping can remove local symbol names,
+but it cannot remove or change frame entries. The retained fourth module
+preserves all 2868 entries (maximum 2032 bytes) and exact sorted frame
+sizes, including the actual OpenWrt RSTRIP transform and debug-only
+strip. A modified ULEB128 frame size with the original build ID, and
+missing packaged frame metadata, are both rejected by the real regression.
 
 The external RF path is an explicit 5/6 GHz Kconfig choice.
 5 GHz uses board ID 0x53 and GPIO49 high/GPIO50 low; 6 GHz uses
