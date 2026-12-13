@@ -6,6 +6,9 @@ use wireless_mt7925::{
     mcu::Sequence,
 };
 
+#[path = "hminfo_probe/stream.rs"]
+mod stream;
+
 fn probe(name: &str) -> Option<Probe> {
     Some(match name {
         "control" => Probe::Control,
@@ -53,9 +56,10 @@ fn verify(name: &str, sequence: &str, capture: &Path) -> Result<(), String> {
 fn main() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
+        [mode, directory] if mode == "stream" => stream::analyze(Path::new(directory)),
         [name, seq, capture] => verify(name, seq, Path::new(capture)),
         _ => Err(
-            "usage: hminfo_probe SELECTOR ORIGINAL_REQUEST_SEQUENCE LENGTH_PREFIXED_CAPTURE".into(),
+            "usage: hminfo_probe SELECTOR ORIGINAL_REQUEST_SEQUENCE LENGTH_PREFIXED_CAPTURE | stream TRIAL_DIRECTORY".into(),
         ),
     }
 }

@@ -127,7 +127,8 @@ of peer identity or live metric ownership.
 The recovered read-only firmware contract is independently reproduced with:
 
 ```sh
-scripts/reference/mt7925-hminfo-contract.sh /home/jan/analysis/mt7925-ftm-20261207
+sccache-runtime --host-toolchain --leased-intermediates -- \
+  cargo run --locked -p wireless-fw-diagnostics -- hmlo contract /home/jan/analysis/mt7925-ftm-20261207
 ```
 
 This verifies all three original capture hashes, the 80-entry dispatch table
@@ -163,8 +164,16 @@ station; a disconnected band can retain its prior estimate. Neither the
 raw label nor an equal forward/reverse observation proves fresh metric
 ownership. See the fixture READMEs and scripts/reference/mt7925-hmlo-observer/README.md.
 
-Reference tests (uv, offline): six response-stream analyzer and ten HMLO
-provenance analyzer tests passed on this scoped extraction; all six fixture
-SHA256SUMS inventories verified. The stock capture modules are reference-only
+The reference analyzers are Rust commands using the same production codec
+and original capture inventory. Their evidence output is versioned TSV.
+All six fixture SHA256SUMS inventories were independently verified.
+The Rust extraction passed 42 focused MT7925 tests (5 CNM decoder/owner,
+14 complete-trace replay, 18 hminfo codec and 5 original stream correlation)
+and 16 firmware diagnostic tests (10 HMLO, 6 existing). Strict all-target,
+all-feature Clippy passed for both crates. The original three-region
+firmware contract reproduced all expected tables and list observations.
+The Rust HMLO trial analyzer reproduced every phase count, bracket statistic,
+generation set and state transition from the archived analyzer across
+300 pairs in four original stock trials. The stock capture modules are reference-only
 and their previous original physical results are not a new hardware trial.
 The original #215 implementation branch remains preserved for reconciliation.

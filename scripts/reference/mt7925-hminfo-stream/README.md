@@ -51,10 +51,12 @@ lease. No AP or association changes are performed. The staging
 directory must not be used by any other worker.
 
 Collect run.log, capture.log and stream.bin (verify their hashes after
-transfer). Analyze using uv in the reference source directory:
+transfer). Analyze from the Rust workspace with the managed compiler:
 
-    uv run --offline --no-project python -B -m unittest -v test_analyze
-    uv run --offline --no-project python -B analyze.py /path/to/collected-trial
+    sccache-runtime --host-toolchain --leased-intermediates -- \
+        cargo test --locked -p wireless-mt7925 --example hminfo_probe
+    sccache-runtime --host-toolchain --leased-intermediates -- \
+        cargo run --locked -p wireless-mt7925 --example hminfo_probe -- stream /path/to/collected-trial
 
 The analyzer orders independent records by their original monotonic
 timestamps, demands exactly three matching records per command and
