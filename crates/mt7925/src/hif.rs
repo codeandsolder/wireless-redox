@@ -241,6 +241,15 @@ fn read_words<const N: usize, E>(
     Ok(words)
 }
 
+fn timer_idle<E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<GateObservation, E> {
+    Ok(match firmware::observe_timer_dispatch(read)? {
+        firmware::TimerDispatch::Idle => GateObservation::Confirmed,
+        firmware::TimerDispatch::Active => GateObservation::Pending,
+        firmware::TimerDispatch::LayoutMismatch => GateObservation::LayoutMismatch,
+        firmware::TimerDispatch::Unavailable => GateObservation::Unavailable,
+    })
+}
+
 const HIF_HANDLER: [u32; 2] = [7, 0xe003_08c4];
 // Live ARB operation table entries for the per-band HIF allow/inhibit
 // handlers. Their effective enable bytes are derived from all reasons.

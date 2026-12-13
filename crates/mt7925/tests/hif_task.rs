@@ -49,12 +49,20 @@ fn captures() -> Result<Vec<View>, String> {
                 let (words, stack) = values.split_at(state.len());
                 registers.extend(state.iter().copied().zip(words.iter().copied()));
                 let (&sp, context) = stack.split_first().ok_or("stack pointer")?;
-                registers.extend(
-                    offsets
-                        .iter()
-                        .map(|offset| sp + offset)
-                        .zip(context.iter().copied()),
-                );
+                // The probe marks out-of-stack reads unavailable. An
+                // executing task may have a different SP; never project
+                // those words into a different live object.
+                let task = registers[&0x0220_9ee0];
+                let bottom = registers[&(task + 0x30)];
+                let top = registers[&(task + 0x44)];
+                if (bottom..=top - 0xfc).contains(&sp) && sp.is_multiple_of(16) {
+                    registers.extend(
+                        offsets
+                            .iter()
+                            .map(|offset| sp + offset)
+                            .zip(context.iter().copied()),
+                    );
+                }
                 views.push(View {
                     phase: (*phase).into(),
                     pair: pair.parse::<usize>().map_err(|e| e.to_string())?,
@@ -118,23 +126,23 @@ fn actual_hif_cycles_reach_the_original_top_level_receive() -> Result<(), String
     assert_eq!(
         confirmed,
         BTreeMap::from([
-            ("BASELINE", 13),
-            ("HELD_0", 29),
-            ("RESUMED_0", 19),
+            ("BASELINE", 14),
+            ("HELD_0", 28),
+            ("RESUMED_0", 17),
             ("HELD_1", 27),
-            ("RESUMED_1", 17),
-            ("HELD_2", 26),
-            ("RESUMED_2", 17),
+            ("RESUMED_1", 18),
+            ("HELD_2", 24),
+            ("RESUMED_2", 18),
             ("HELD_3", 9),
             ("RESUMED_3", 19),
-            ("HELD_4", 9),
+            ("HELD_4", 6),
             ("RESUMED_4", 19),
             ("HELD_5", 9),
             ("RESUMED_5", 19),
             ("RESTORED", 7),
         ])
     );
-    assert!(incomplete < 330 - 239);
+    assert!(incomplete < 330 - 234);
     Ok(())
 }
 
@@ -152,11 +160,21 @@ fn empty_mailbox_or_stale_saved_pc_cannot_qualify_an_executing_task() -> Result<
         .ok_or("actual held wait")?;
     let map = &idle.registers;
     let sp = map[&0x0220_22d0];
+    assert_eq!(map[&0x0220_8524], 2);
     for (address, value, expected) in [
         (0x0220_0378, 1, GateObservation::Pending), // executing IRQ
         (0x0220_82fc, 0x0220_22d0, GateObservation::Pending), // executing WIFI
         (0x0220_898c, 0x0220_22d0, GateObservation::Pending), // stale trap
         (0x0220_22e4, 0x0220_8600, GateObservation::Pending), // runnable
+        (0x0220_22d8, 0x0220_22d4, GateObservation::Pending), // self cycle
+        (0x0220_22dc, 0, GateObservation::Pending), // lost predecessor
+        (0x0220_8524, 0, GateObservation::Pending), // no state-list members
+        (0x0220_8530, 0xffff_fffc, GateObservation::Pending), // invalid list node
+        (0x0220_8534, 0x0220_852c, GateObservation::Pending), // invalid tail
+        (0x0220_3830, 0, GateObservation::Pending), // another member's owner
+        (0x0221_43c0, 0, GateObservation::LayoutMismatch), // original WM dispatch
+        (0x0220_9ee0, 0x0226_fffc, GateObservation::LayoutMismatch), // invalid TCB extent
+        (0x0220_2314, 0x0220_22a0, GateObservation::LayoutMismatch), // stack geometry
         (0x0220_22f8, 0, GateObservation::Pending), // detached waiter
         (0x0220_23c4, 0, GateObservation::Pending),
         (0x0220_23d0, 0x0220_23cc, GateObservation::Pending),
@@ -214,6 +232,113 @@ fn empty_mailbox_or_stale_saved_pc_cannot_qualify_an_executing_task() -> Result<
             }
             Ok(word)
         }),
+        Ok(GateObservation::Confirmed)
+    );
+    Ok(())
+}
+
+#[test]
+fn allocated_task_geometry_is_not_a_fixed_heap_address() -> Result<(), String> {
+    let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("layout")?;
+    let views = captures()?;
+    let original = views
+        .iter()
+        .filter(|view| view.phase.starts_with("HELD"))
+        .find(|view| {
+            layout.observe_wifi_receive_wait(true, |a| read(&view.registers, a))
+                == Ok(GateObservation::Confirmed)
+        })
+        .ok_or("actual held wait")?;
+    // A modeled allocator relocation of the captured task, stack and
+    // queue. The original descriptor, reciprocal list ownership and
+    // saved context remain the same; the allocated addresses do not.
+    let moves = [
+        (0x0220_22d0, 0x68, 0x0226_8000),
+        (0x0220_12c0, 0x1000, 0x0226_6000),
+        (0x0220_23a0, 0x150, 0x0226_8100),
+    ];
+    let relocate = |value: u32| {
+        moves
+            .iter()
+            .find_map(|&(base, len, target)| {
+                (base..=base + len)
+                    .contains(&value)
+                    .then(|| target + value - base)
+            })
+            .unwrap_or(value)
+    };
+    let relocated = original
+        .registers
+        .iter()
+        .map(|(&address, &value)| (relocate(address), relocate(value)))
+        .collect::<Registers>();
+    assert_eq!(
+        layout.observe_wifi_receive_wait(true, |a| read(&relocated, a)),
+        Ok(GateObservation::Confirmed)
+    );
+    // A later descriptor may name valid allocations, but this
+    // observation must not dereference the new owner or qualify it
+    // using the original owner's saved context.
+    let mut visits = 0;
+    assert_eq!(
+        layout.observe_wifi_receive_wait(true, |a| {
+            if a == 0x0220_9ee0 {
+                visits += 1;
+                if visits == 2 {
+                    return Ok(0x0226_8000);
+                }
+            }
+            read(&original.registers, a)
+        }),
+        Ok(GateObservation::Pending)
+    );
+    Ok(())
+}
+
+#[test]
+fn actual_waiter_must_belong_to_the_scheduler_list() -> Result<(), String> {
+    let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("layout")?;
+    let views = captures()?;
+    let original = views
+        .iter()
+        .filter(|view| view.phase.starts_with("HELD"))
+        .find(|view| {
+            layout.observe_wifi_receive_wait(true, |a| read(&view.registers, a))
+                == Ok(GateObservation::Confirmed)
+        })
+        .ok_or("actual held wait")?;
+    let mut detached = original.registers.clone();
+    // Model a stale WIFI state container and event item after the
+    // actual scheduler list has detached it. The saved frame and
+    // queue still look idle. Only the timer waiter is now linked.
+    detached.extend([
+        (0x0220_8524, 1),
+        (0x0220_8530, 0x0220_3824),
+        (0x0220_8534, 0x0220_3824),
+        (0x0220_3828, 0x0220_852c),
+        (0x0220_382c, 0x0220_852c),
+    ]);
+    assert_eq!(
+        layout.observe_wifi_receive_wait(true, |a| read(&detached, a)),
+        Ok(GateObservation::Pending)
+    );
+    // Another legitimate blocked task is not a reason to reject the
+    // original WIFI waiter. Extend the captured reciprocal chain.
+    let mut extra = original.registers.clone();
+    let tail = extra[&0x0220_8534];
+    let new = 0x0226_9004;
+    extra.extend([
+        (0x0220_82ec, 4),
+        (0x0220_8524, 3),
+        (0x0220_8534, new),
+        (tail + 4, new),
+        (new + 4, 0x0220_852c),
+        (new + 8, tail),
+        (new + 0xc, new - 4),
+        (new + 0x10, 0x0220_8524),
+    ]);
+    assert_eq!(
+        layout.observe_wifi_receive_wait(true, |a| read(&extra, a)),
         Ok(GateObservation::Confirmed)
     );
     Ok(())

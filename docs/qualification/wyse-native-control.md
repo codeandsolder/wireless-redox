@@ -3068,11 +3068,23 @@ mstatus +0x74). The two original caller frames put return PCs
 0x00820402 at saved SP+0xcc and 0x0090d830 at +0xfc. The latter is
 the top-level WIFI receive call, not a nested queue wait.
 
-Require original task and queue geometry, both scheduler-current
-and trap-owner TCBs agreeing and not WIFI, zero IRQ nesting,
-reciprocal receive waiter links and empty queue, original state
-container, bounded saved SP and exact saved register/return frame
-in forward/reverse order. A stale saved PC or a detached/ready
+Derive the allocated TCB and queue from the original live task
+descriptor (name/queue-name, priority 6, geometry 64 x 4 and 4096-byte
+stack). ROM 0x0080ab8a allocates the stack and 0x68-byte TCB,
+0x00808be4 allocates the 0x50-byte queue header plus inline items.
+Validate the original stack bounds/aligned top and non-overlapping
+SRAM extents, queue capacity/item size and storage extent; do not
+assume fixed heap addresses across valid boots. Require both
+scheduler-current and trap-owner TCBs agreeing and not WIFI, zero
+IRQ nesting, reciprocal receive waiter links and empty queue.
+Walk the actual original indefinite scheduler state list from
+both endpoints, bounded by the live task count and physical TCB
+extent. Validate reciprocal links, item owner/container, count
+and membership of the WIFI item. ROM 0x0080897a/90 attaches links;
+0x008089be detaches before clearing the container. A stale
+container field is insufficient. Verify exact saved SP/frame,
+original WM dispatcher identity/idle through the shared observer,
+and stable allocated geometry in forward/reverse order. A stale saved PC or a detached/ready
 task cannot qualify. Original recovery guards and latched recovery
 authority remain required.
 
@@ -3099,3 +3111,34 @@ producer exclusion proof. The MCU can wake the task after the
 observation; retained DMA and independently executing/deferred
 producers still need their own retirement authority. Native system
 sleep admission is not enabled by this change.
+
+
+Further physical qualification (six stock HIF cycles, three full
+power and three original sleep policy): all 660 views matched
+the original dynamic task/queue geometry, live ROM timer
+dispatcher 0x02208864 = 0x0080f12e, shared WM backing timer owner
+0x02230e9c = 0x022038c0, callback 0xe0028c66 and original WM message1
+dispatch identity. Of 330 pairs, 234 confirmed the stronger
+allocated-geometry and reciprocal state-list predicate
+(held 103/180, resumed 110/120, baseline/restored 21/30).
+All twelve HIF results followed by confirmation (2.800–7.617 ms);
+maximum bracket 2.852 ms. Raw SHA256
+ebe494c23ffe84ca87156ba86d7a7e5f9e116f3bc77bc4bb8f1f21e9054347c1,
+evidence `/home/jan/analysis/mt7925-station-fence-20261210/rom-timer-owner-20261213-80d5548b/`.
+Stock policy/driver/management restored and lease released.
+
+The independent ROM delta-timer list at 0x02209fd4 contained the
+original singleton WM backing object in 370 coherent armed views;
+191 canceled, 48 expired detached, 51 changing. All 103 qualifying
+held pairs had that shared timer armed in both views. It is
+legitimate while HIF is held; do not require global ROM timer
+emptiness. Original dispatcher 0x0080f12e sets its own executing
+flag byte 0x0220876c, detaches the expired object before invoking
+its callback, and clears the flag only after callbacks. Callback
+0xe0028c66 posts original WM message 1 through 0x0090e15e and
+0x0082031c, which uses ordinary or ISR queue-send according to
+context. The ROM execution flag was zero throughout the physical
+capture; the WM flag was active in six views. No independent
+peer-specific callback or permanent exclusion is inferred from
+this observation. Per-peer cleanup and downstream joins remain
+separate.
