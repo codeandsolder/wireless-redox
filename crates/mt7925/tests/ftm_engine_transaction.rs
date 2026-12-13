@@ -2901,14 +2901,14 @@ mod physical_route {
             })
         }
 
-        fn stamp(&self, ticks: u64) -> Stamp {
+        const fn stamp(&self, ticks: u64) -> Stamp {
             Stamp {
                 clock: self.expected.started.clock,
                 ticks,
             }
         }
 
-        fn id(&self, measurement: NonZeroU64) -> ExchangeId {
+        const fn id(&self, measurement: NonZeroU64) -> ExchangeId {
             ExchangeId {
                 measurement,
                 ..self.expected.id
@@ -2965,7 +2965,7 @@ mod physical_route {
         // same slot number for an unrelated vector after ACK cannot erase
         // dialog 11's original frame or its already received follow-up.
         let (mut rx, frame) = host_frame(3)?;
-        rx.raw[3] = (rx.raw[3] & !255) | 11;
+        rx.raw[3] = (rx.raw[3] & !0xff) | 0x0b;
         let id = f.id(NonZeroU64::MIN.saturating_add(2));
         let stamp = f.stamp(121);
         let _ = f.table.frame(EPOCH, id, stamp, &rx, frame);
