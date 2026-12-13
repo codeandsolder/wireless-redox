@@ -44,6 +44,7 @@ pub trait RecoveryBackend: Backend {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EpochStatus {
     Reconciling,
+    Joined,
     Consumed,
     Completed,
 }
@@ -79,34 +80,28 @@ impl RecoveryEpoch {
         self.same_pair(next)
             && match self.status {
                 EpochStatus::Reconciling => self.serial == next.serial,
-                EpochStatus::Consumed => false,
+                EpochStatus::Joined | EpochStatus::Consumed => false,
                 EpochStatus::Completed => self.serial < next.serial,
             }
     }
 }
 
 impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
-    /// Reconcile one bounded prefix of the original dedicated TX pool,
-    /// then reconstruct the original stopped node at paired post-reset-start.
-    /// The caller has joined shared RX reconciliation and every detached
-    /// completion. Fresh bilateral fence observations precede each transfer
-    /// and the final rebase. No old cookie epoch or VP identity is recreated.
-    /// A clean partial scan returns false; uncertainty retains the suffix
-    /// and permanently faults this recovery.
+    /// Reconcile a bounded prefix of the original dedicated TX pool.
+    /// Both physical producer exclusions must be held. This never rebases
+    /// a ring: the paired coordinator must first join shared RX ownership.
+    /// No old cookie epoch or VP identity is recreated.
     ///
     /// # Errors
     /// Wrong phase, foreign/stale permit, outstanding detached owners,
-    /// incomplete exclusion, rejected retirement or failed restore.
-    pub fn recover(
+    /// incomplete exclusion or rejected retirement.
+    pub fn reconcile_recovery_tx(
         &mut self,
         context: &mut B::Context<'_>,
         permit: &StagePermit,
         slots_per_pass: usize,
         retire: impl FnMut(TxBuffer<T>) -> Result<(), TxBuffer<T>>,
-    ) -> Result<bool, OperationError<B::Error>>
-    where
-        B: RecoveryBackend,
-    {
+    ) -> Result<bool, OperationError<B::Error>> {
         if self.phase != Phase::Fenced
             || self.cleaning != 0
             || self.rx_uncertain
@@ -138,14 +133,45 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             .pool
             .reconcile_tx(permit, slots_per_pass, retire)
             .map_err(OperationError::Ownership)?;
-        if !joined {
-            self.recovery.as_mut().ok_or(Error::Missing)?.status = EpochStatus::Reconciling;
-            self.phase = Phase::Fenced;
-            return Ok(false);
-        }
-        if !self.packets_joined() {
+        self.verify_recovery_fence(context)?;
+        if joined && !self.packets_joined() {
             return Err(Error::Phase.into());
         }
+        self.recovery.as_mut().ok_or(Error::Missing)?.status = if joined {
+            EpochStatus::Joined
+        } else {
+            EpochStatus::Reconciling
+        };
+        self.phase = Phase::Fenced;
+        Ok(joined)
+    }
+
+    /// Reconstruct the stopped node after BOTH members have reconciled
+    /// their old TX, shared RX and detached completion owners. The caller
+    /// holds the original physical exclusions throughout this operation.
+    ///
+    /// # Errors
+    /// Missing exact TX join, foreign permit, lost fence or failed restore.
+    pub fn restore_recovery(
+        &mut self,
+        context: &mut B::Context<'_>,
+        permit: &StagePermit,
+    ) -> Result<(), OperationError<B::Error>>
+    where
+        B: RecoveryBackend,
+    {
+        if self.phase != Phase::Fenced || !self.packets_joined() {
+            return Err(Error::Phase.into());
+        }
+        if permit.stage() != Stage::PostResetStart
+            || !self
+                .recovery
+                .is_some_and(|epoch| epoch.status == EpochStatus::Joined && epoch.matches(permit))
+        {
+            return Err(Error::Identity.into());
+        }
+        self.recovery.as_mut().ok_or(Error::Missing)?.status = EpochStatus::Consumed;
+        self.phase = Phase::Faulted;
         self.verify_recovery_fence(context)?;
         // Every old route projection and AST transaction is invalidated,
         // including an installed AP port with no search slot.
@@ -180,7 +206,7 @@ impl<B: Backend, T, S: Storage<TxBuffer<T>>, P: PortStorage> Owner<B, T, S, P> {
             self.rings.reo.words(reply.reo_tail)?,
         ));
         self.phase = Phase::Recovering;
-        Ok(true)
+        Ok(())
     }
 
     fn verify_recovery_fence(
