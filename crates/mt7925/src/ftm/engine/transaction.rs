@@ -435,7 +435,9 @@ impl Wait {
 }
 
 /// Exclusive access to the recovered coefficient selector and busy-poll
-/// status. This narrow interface does not confer ownership: its backend
+/// status.
+///
+/// This narrow interface does not confer ownership: its backend
 /// must independently exclude other PHY writers for the entire program,
 /// including between calls, and guard against reset or revocation on
 /// every access. A successful write may still require physical readback.
@@ -494,8 +496,9 @@ enum UploadPhase {
 }
 
 /// Original bounded coefficient programming sequence, separate from the
-/// report-specific gain/noise/gate setup and estimator. No ownership or
-/// coefficient-RAM retention certificate is implied by its completion.
+/// report-specific gain/noise/gate setup and estimator.
+///
+/// No ownership or coefficient-RAM retention certificate is implied by its completion.
 ///
 /// The caller must retain the original exclusive access across every
 /// step, and handle physical cleanup/recovery on interruption. This
