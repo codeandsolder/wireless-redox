@@ -4,6 +4,115 @@
 set -euo pipefail
 # shellcheck source=../wave7-production-package.sh
 source "$(dirname "$(realpath "$0")")/../wave7-production-package.sh"
+if [[ ${1:-} == --dfs-vendor-rebuild && $# == 6 ]]; then
+    # Reproduce the pinned archive with the actual OpenWrt generator.
+    # A different retained toolchain tree is allowed only if its generator
+    # is byte-identical to the pin tree's. No existing source is overwritten.
+    tools=$(realpath -e "$2")
+    pin_tree=$(realpath -e "$3")
+    downloads=$(realpath -e "$4")
+    scratch=$(realpath -e "$5")
+    evidence=$(realpath -m "$6")
+    [[ "$evidence" == "$scratch/"* &&
+       "$scratch" != "$tools" && "$scratch" != "$tools/"* &&
+       "$scratch" != "$pin_tree" && "$scratch" != "$pin_tree/"* ]] ||
+        fail 'private external vendor rebuild scratch required'
+    test ! -e "$evidence" && test ! -L "$evidence" || fail 'new vendor rebuild receipt required'
+    check_clean_tree "$tools"
+    check_clean_tree "$pin_tree"
+    scripts=$(dirname "$(realpath "$0")")/..
+    repo=$(git -C "$scripts" rev-parse --show-toplevel)
+    pin="$pin_tree/package/kernel/wireless-redox/source.mk"
+    generator="$tools/scripts/gen-cargo-vendor-tarball.sh"
+    cmp -s "$generator" "$pin_tree/scripts/gen-cargo-vendor-tarball.sh" ||
+        fail 'vendor generators differ'
+    revision=$(sed -n 's/^WIRELESS_REDOX_SOURCE_VERSION:=//p' "$pin")
+    version=$(sed -n 's/^WIRELESS_REDOX_VERSION:=//p' "$pin")
+    source_hash=$(sed -n 's/^WIRELESS_REDOX_SOURCE_HASH:=//p' "$pin")
+    vendor_hash=$(sed -n 's/^WIRELESS_REDOX_DFS_VENDOR_HASH:=//p' "$pin")
+    [[ "$revision" =~ ^[0-9a-f]{40}$ && "$version" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+~-]*$ &&
+       "$source_hash" =~ ^[0-9a-f]{64}$ && "$vendor_hash" =~ ^[0-9a-f]{64}$ ]] ||
+        fail 'invalid shared source pin'
+    source_archive="$downloads/wireless-redox-$revision.tar.gz"
+    vendor_archive="$downloads/wireless-dfs-store-$version-vendor.tar.zst"
+    for input in "$source_archive" "$vendor_archive"; do
+        test -f "$input" && test ! -L "$input" || fail "missing pinned archive: $input"
+    done
+    printf '%s  %s\n' "$source_hash" "$source_archive" "$vendor_hash" "$vendor_archive" |
+        sha256sum -c - || fail 'pinned source archive digest differs'
+    mkdir -m 700 "$evidence"
+    printf '%s\n' incomplete > "$evidence/status"
+    work=$(mktemp -d "$scratch/dfs-vendor-rebuild.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    sha256sum "$pin" "$generator" "$pin_tree/scripts/gen-cargo-vendor-tarball.sh" \
+        "$tools/staging_dir/host/bin/cargo" "$tools/staging_dir/host/bin/zstd" \
+        "$tools/staging_dir/host/bin/mkhash" "$source_archive" "$vendor_archive" > "$evidence/inputs.sha256"
+    "$tools/staging_dir/host/bin/cargo" --version > "$evidence/cargo-version"
+    git -C "$tools" rev-parse HEAD > "$evidence/toolchain-revision"
+    git -C "$pin_tree" rev-parse HEAD > "$evidence/openwrt-revision"
+    printf '%s\n' "$revision" > "$evidence/wireless-revision"
+    rebuilt="$work/${vendor_archive##*/}"
+    "$generator" archive wireless-dfs-store "$version" --cached-source "$source_archive" \
+        --output "$rebuilt" --subdir scripts/dfs-store --hash "$vendor_hash" --quiet \
+        > "$evidence/generator.log" 2>&1 || { cat "$evidence/generator.log" >&2; fail 'vendor generation failed'; }
+    cmp -s "$vendor_archive" "$rebuilt" || fail 'independent vendor archive differs'
+    printf '%s\n' "$vendor_hash" > "$evidence/reproduced-vendor-sha256"
+    mkdir "$work/pinned" "$work/rebuilt"
+    git -C "$repo" archive "$revision" | tar -xf - -C "$work/pinned"
+    tar --zstd -xf "$rebuilt" -C "$work/rebuilt"
+    archived="$work/rebuilt/wireless-dfs-store-$version"
+    arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$tools/.config")
+    cache="$tools/staging_dir/hostpkg/cargo/registry/cache"
+    uv run --offline --no-project python -B "$scripts/wave7-source-inventory.py" \
+        dfs "$work/pinned" "$archived" "$archived" "$arch" > "$evidence/vendor-source.log"
+    uv run --offline --no-project python -B "$scripts/wave7-source-inventory.py" \
+        dfs-registry "$archived" "$cache" "$evidence/registry-archives.json" >> "$evidence/vendor-source.log"
+    # Show that an internally consistent altered vendor tree is rejected
+    # against the original locked .crate, even when both generated copies
+    # and their self-reported file checksums agree.
+    uv run --offline --no-project python -B - "$scripts/wave7-source-inventory.py" \
+        "$work/pinned" "$archived" "$cache" "$work" "$arch" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import sys
+
+implementation, pinned, archived, cache, work = map(Path, sys.argv[1:6])
+arch = sys.argv[6]
+audit = runpy.run_path(str(implementation))
+checksum = next((archived / "vendor").glob("*/.cargo-checksum.json"))
+original_checksum = checksum.read_bytes()
+record = json.loads(original_checksum)
+source = checksum.parent / next(name for name in record["files"] if name.endswith(".rs"))
+original = source.read_bytes()
+try:
+    altered = original + b"\n// changed registry source\n"
+    source.write_bytes(altered)
+    record["files"][str(source.relative_to(checksum.parent))] = hashlib.sha256(altered).hexdigest()
+    checksum.write_text(json.dumps(record))
+    audit["verify_dfs"](pinned, archived, archived, arch)
+    try:
+        audit["verify_registry_vendor"](archived, cache, work / "wrong-registry.json")
+    except ValueError as error:
+        assert "vendor file differs from locked registry archive" in str(error), error
+    else:
+        raise AssertionError("altered self-consistent vendor accepted")
+finally:
+    source.write_bytes(original)
+    checksum.write_bytes(original_checksum)
+print("WAVE7_LOCKED_REGISTRY_PAYLOAD_NEGATIVE_PASS")
+PY
+    sha256sum -c "$evidence/inputs.sha256"
+    check_clean_tree "$tools"
+    check_clean_tree "$pin_tree"
+    printf '%s\n' verified-rebuilt-dfs-vendor > "$evidence/status"
+    (cd "$evidence"; find . -maxdepth 1 -type f ! -name receipt.sha256 -printf '%f\0' |
+        sort -z | xargs -0 sha256sum) > "$evidence/receipt.sha256"
+    echo WAVE7_DFS_VENDOR_ARCHIVE_REPRODUCTION_PASS
+    exit 0
+fi
 if [[ ${1:-} == --dfs-rebuild && $# == 7 ]]; then
     # Recompile the daemon in private scratch using the actual OpenWrt
     # package recipe and its configured managed cache. Never clean or

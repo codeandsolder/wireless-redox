@@ -296,6 +296,34 @@ or production firmware rebuild. The evidence receipt contains original
 input digests, actual compile and strip logs and final executable
 digests; scratch is removed.
 
+### Independent vendor archive reproduction
+
+Use `scripts/tests/wave7-source-inventory.sh --dfs-vendor-rebuild
+TOOLCHAIN_TREE PIN_TREE DOWNLOADS SCRATCH NEW_RECEIPT` to independently
+reproduce the pinned vendor archive before clean executable qualification.
+The original OpenWrt generator, pinned source archive and host Cargo/zstd
+are used; a different retained toolchain tree is allowed only with an
+identical generator. Rebuilt archive bytes must match the pinned original.
+The extracted rebuilt workspace is compared against the exact Git tree.
+Every retained vendored registry file is independently matched against
+its original Cargo.lock-checksummed .crate archive, including file kind
+and executable bit. Omitted archive files are reported; the original
+Cargo generator replay proves the selected inventory. The original
+normal offline package admission does not require the registry cache;
+this separate independent reproduction test does.
+
+Both actual archives passed with Cargo 1.99.1: retained 8078400f,
+SHA256 59f1d0471674f4c05ee82841a6e90d667bf13d16592302f2f82ac041ff908d0e,
+libc 0.2.191 all 452 retained files; normal 78c2679,
+SHA256 d9bf994cded6a8eb307c12bfceda5813ac52cef35d38cff4959f4176efea34a9,
+libc 0.2.186 all 359 retained files (only .gitignore omitted by vendor).
+Both independent negative cases alter a real Rust source file and update
+its internal vendor checksum: the self-consistent workspace test still
+passes, but the original locked registry archive comparison rejects it.
+Evidence: admissions/wave7-dfs-vendor-reproduction-20261213-55152fa1/;
+retained-receipt and normal-receipt each have a sealed receipt.sha256.
+All temporary archive and extracted trees removed.
+
 ## Retained kernel module development
 
 The development build consumes the complete `kernel-payload.expected`

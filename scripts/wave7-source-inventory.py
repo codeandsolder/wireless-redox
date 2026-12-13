@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+import tarfile
 import tomllib
 
 
@@ -171,6 +172,96 @@ def verify_dfs(pinned, archived, prepared, arch):
           f"{verified_files} vendor files, {prepared_count} prepared paths; generated outputs isolated")
 
 
+def verify_registry_vendor(archived, cache, report):
+    """Independently match retained vendor files to locked registry archives.
+
+    Cargo vendor normalizes its checksum metadata and can omit packaging
+    files. Report the omissions rather than guessing Cargo's version-specific
+    selection rules. The independent original generator replay establishes
+    the exact selected inventory and archive bytes.
+    """
+    lock = tomllib.loads((archived / "Cargo.lock").read_text())
+    packages = {}
+    for item in lock["package"]:
+        if "source" not in item:
+            continue
+        require(item["source"].startswith("registry+") and
+                re.fullmatch(r"[a-f0-9]{64}", item.get("checksum", "")),
+                "independent replay requires locked registry archives")
+        require(re.fullmatch(r"[a-zA-Z0-9_-]+", item["name"]) and
+                re.fullmatch(r"[a-zA-Z0-9.+-]+", item["version"]),
+                "invalid registry package identity")
+        key = (item["name"], item["version"], item["checksum"])
+        require(key not in packages, "ambiguous locked registry package")
+        packages[key] = item["source"]
+    results = []
+    remaining = set(packages)
+    for crate in sorted((archived / "vendor").iterdir()):
+        require(crate.is_dir() and not crate.is_symlink(),
+                f"invalid vendor crate: {crate.name}")
+        package = tomllib.loads((crate / "Cargo.toml").read_text())["package"]
+        checksum = json.loads((crate / ".cargo-checksum.json").read_text())
+        key = (package["name"], package["version"], checksum["package"])
+        require(key in remaining, f"unlocked or duplicate vendor crate: {crate.name}")
+        remaining.remove(key)
+        name, version, digest = key
+        basename = f"{name}-{version}"
+        archives = [candidate for candidate in sorted(cache.glob(f"*/{basename}.crate"))
+                    if candidate.is_file() and not candidate.is_symlink()
+                    and file_digest(candidate).hex() == digest]
+        require(archives, f"missing exact locked registry archive: {basename}")
+        archive = archives[0]
+        original = {}
+        with tarfile.open(archive, "r:*") as stream:
+            seen = set()
+            for item in stream:
+                path = Path(item.name)
+                require(not path.is_absolute() and ".." not in path.parts
+                        and path.parts and path.parts[0] == basename,
+                        f"unexpected registry archive path: {item.name}")
+                relative = path.relative_to(basename)
+                require(relative not in seen, f"duplicate registry archive path: {item.name}")
+                seen.add(relative)
+                if item.isdir():
+                    continue
+                require(relative != Path("."), "invalid registry archive root")
+                if item.isfile():
+                    with stream.extractfile(item) as data:
+                        original[relative] = ("file", hashlib.file_digest(data, "sha256").hexdigest(),
+                                              bool(item.mode & 0o111))
+                elif item.issym():
+                    original[relative] = ("symlink", item.linkname)
+                else:
+                    raise ValueError(f"unsupported registry archive inode: {item.name}")
+        retained = set()
+        for relative, mode in sorted(source_entries(crate).items()):
+            if relative == Path(".cargo-checksum.json") or stat.S_ISDIR(mode):
+                continue
+            path = crate / relative
+            if stat.S_ISREG(mode):
+                record = ("file", file_digest(path).hex(), bool(mode & 0o111))
+            elif stat.S_ISLNK(mode):
+                record = ("symlink", str(path.readlink()))
+            else:
+                raise ValueError(f"unsupported vendor inode: {relative}")
+            require(original.get(relative) == record,
+                    f"vendor file differs from locked registry archive: {basename}/{relative}")
+            retained.add(relative)
+        require(retained, f"empty registry vendor crate: {basename}")
+        require(file_digest(archive).hex() == digest,
+                f"registry archive changed during verification: {basename}")
+        results.append({
+            "name": name, "version": version, "source": packages[key],
+            "archive_sha256": digest, "archive": str(archive),
+            "retained_files": len(retained), "archive_files": len(original),
+            "omitted_files": sorted(str(path) for path in original.keys() - retained),
+        })
+    require(not remaining, "missing locked registry vendor crates")
+    report.write_text(json.dumps(results, indent=2, sort_keys=True) + "\n")
+    print(f"Locked registry archive payloads: {len(results)} crates, "
+          f"{sum(p['retained_files'] for p in results)} exact retained files")
+
+
 def verify_cargo_metadata(archived, cargo, report):
     # Use Cargo's actual locked source resolution rather than reconstruct
     # replacement/source ID semantics from config strings.
@@ -206,14 +297,16 @@ def verify_cargo_metadata(archived, cargo, report):
 
 def main():
     try:
-        if len(sys.argv) == 5 and sys.argv[1] == "dfs-metadata":
+        if len(sys.argv) == 5 and sys.argv[1] == "dfs-registry":
+            verify_registry_vendor(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]))
+        elif len(sys.argv) == 5 and sys.argv[1] == "dfs-metadata":
             verify_cargo_metadata(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]))
         elif len(sys.argv) == 6 and sys.argv[1] == "dfs":
             verify_dfs(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
         elif len(sys.argv) == 5:
             verify(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4])
         else:
-            raise SystemExit(f"usage: {sys.argv[0]} PINNED PREPARED MODULE ARCH | dfs PINNED ARCHIVED PREPARED ARCH | dfs-metadata ARCHIVED CARGO REPORT")
+            raise SystemExit(f"usage: {sys.argv[0]} PINNED PREPARED MODULE ARCH | dfs PINNED ARCHIVED PREPARED ARCH | dfs-metadata ARCHIVED CARGO REPORT | dfs-registry ARCHIVED CACHE REPORT")
     except (ValueError, OSError) as error:
         raise SystemExit(f"Wave7 source inventory: {error}") from error
 
