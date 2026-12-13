@@ -1162,7 +1162,7 @@ fn native_install_and_removal_events_are_raw_without_a_qualified_link() -> Resul
     Ok(())
 }
 
-fn test_channel(
+const fn test_channel(
     band: wireless_ieee80211::channel::Band,
 ) -> wireless_mt7925::control::ChannelContext {
     use wireless_ieee80211::channel::{Band, Channel};

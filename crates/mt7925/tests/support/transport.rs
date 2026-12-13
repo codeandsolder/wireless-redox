@@ -10,16 +10,16 @@ use wireless_mt7925::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Frame {
-    pub(super) epoch: Epoch,
-    pub(super) ring: RingKind,
-    pub(super) origin: Option<wireless_mt7925::mcu_rx::Origin>,
-    pub(super) data: Vec<u8>,
-    pub(super) delay: u64,
+pub struct Frame {
+    pub epoch: Epoch,
+    pub ring: RingKind,
+    pub origin: Option<wireless_mt7925::mcu_rx::Origin>,
+    pub data: Vec<u8>,
+    pub delay: u64,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) enum Fault {
+pub enum Fault {
     #[default]
     None,
     Flush,
@@ -29,18 +29,18 @@ pub(super) enum Fault {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Mock {
-    pub(super) ingress: mcu_rx::Fixture,
-    pub(super) clock: u64,
-    pub(super) queue: VecDeque<Frame>,
-    pub(super) writes: Vec<(RingKind, Vec<u8>, Vec<u8>)>,
-    pub(super) events: Vec<u8>,
-    pub(super) origins: Vec<wireless_mt7925::mcu_rx::Origin>,
-    pub(super) deadlines: Vec<u64>,
-    pub(super) publication: Option<Publication<u8>>,
-    pub(super) publication_boundary: Option<wireless_mt7925::mcu_rx::Boundary>,
-    pub(super) script: VecDeque<Option<Publication<u8>>>,
-    pub(super) fault: Fault,
+pub struct Mock {
+    pub ingress: mcu_rx::Fixture,
+    pub clock: u64,
+    pub queue: VecDeque<Frame>,
+    pub writes: Vec<(RingKind, Vec<u8>, Vec<u8>)>,
+    pub events: Vec<u8>,
+    pub origins: Vec<wireless_mt7925::mcu_rx::Origin>,
+    pub deadlines: Vec<u64>,
+    pub publication: Option<Publication<u8>>,
+    pub publication_boundary: Option<wireless_mt7925::mcu_rx::Boundary>,
+    pub script: VecDeque<Option<Publication<u8>>>,
+    pub fault: Fault,
 }
 
 impl Link for Mock {
