@@ -2975,3 +2975,9 @@ a86372f69537603ea3bdc73e41100346d64c86d43980d815c14467578dd4af74.
 Evidence: `/home/jan/analysis/mt7925-station-fence-20261210/`
 `rx-offload-owner-20261213/`, `firmware-tx-dispatch-20261213/` and
 `generated-tx-idle-20261213-80d5548b/`.
+
+### WM execution boundary (investigation, not a retirement fence)
+
+The stock firmware dispatch clears PSE interrupt bits before calling command/status pumps, and drains shared CNM work after command handling. Neither an empty queue nor successive ACKs proves the enclosing dispatcher returned. The original WM trace ring has 64 20-byte records: event 0xe02 precedes dispatch and 0xe03 follows a normal return, with matching message ID, argument and original enqueue tick. Its cursor advances before record stores. A separate 200-entry command trace logs event 0x5002 (CID/sequence) and 0x5003 (CID/length, not sequence), with a different tick clock and cursor publication order. Command-handler return precedes shared queue drain. Archival SRAM contains five matched outer pairs and an unmatched 0x64 entry, but no command entry/return pair in the retained command window. Live correlation, coherent record reads, bounded wrap, and recovery epoch validation are required before using this as an execution witness. Even a qualified return is not downstream DMA retirement or future producer exclusion.
+
+Evidence: `/home/jan/analysis/mt7925-station-fence-20261210/wm-execution-boundary-20261213-80d5548b` (manifest SHA256 `f563383528215330905d36a7884a7733bb719363d34088a17fa22a91cfa4dbcd`).

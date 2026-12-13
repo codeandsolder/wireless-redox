@@ -139,7 +139,7 @@ fn actual_stock_idle_owner_pairs_include_inactive_timer_with_stale_expiry() -> R
     let layout = PcieGateLayout::qualify(Digests::WYSE).ok_or("layout")?;
     let captured = captures(include_str!("fixtures/hif-generated-tx-live-wyse.txt"))?;
     assert_eq!(captured.len(), 80);
-    for pair in captured.chunks_exact(2) {
+    for pair in captured.as_chunks::<2>().0 {
         for generated_tx in [false, true] {
             let mut visits = BTreeMap::new();
             let observe = |a| {
