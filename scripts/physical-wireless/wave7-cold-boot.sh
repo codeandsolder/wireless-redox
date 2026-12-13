@@ -13,6 +13,8 @@ usage() {
 wave7-cold-boot.sh stock CAMPAIGN WORKER LEASE NEW_RECEIPT
 wave7-cold-boot.sh nand-stage CAMPAIGN WORKER LEASE PINS_RECEIPT FIT FLASH_ERASE NEW_RECEIPT [DIAGNOSTIC_BOOTS]
 wave7-cold-boot.sh nand-arm CAMPAIGN WORKER LEASE STAGE_RECEIPT NEW_RECEIPT [RESTORATION_RECEIPT]
+wave7-cold-boot.sh nand-rearm-prepare CAMPAIGN WORKER LEASE STAGE_RECEIPT UNEXPOSED_RECEIPT NEW_RECEIPT
+wave7-cold-boot.sh nand-rearm CAMPAIGN WORKER LEASE STAGE_RECEIPT UNEXPOSED_RECEIPT REARM_PREPARE_RECEIPT NEW_RECEIPT
 wave7-cold-boot.sh nand-arm-verify CAMPAIGN WORKER LEASE STAGE_RECEIPT INTERRUPTED_ARM_RECEIPT NEW_RECEIPT [RESTORATION_RECEIPT]
 wave7-cold-boot.sh nand-cleanup CAMPAIGN WORKER LEASE STAGE_RECEIPT RESTORATION_RECEIPT NEW_RECEIPT
 wave7-cold-boot.sh nand-batch-state CAMPAIGN WORKER LEASE PINS_RECEIPT STAGE_RECEIPT UNEXPOSED_RECEIPT COMPLETED_BOOTS NEW_RECEIPT
@@ -1171,14 +1173,14 @@ root=${10}
 fail() { printf 'Wave7 NAND: %s\n' "$*" >&2; exit 1; }
 file_hash() { local result; result=$(sha256sum "$1") || return 1; printf '%s\n' "${result%% *}"; }
 guard() {
-    [ "$(cat "$root/proc/sys/kernel/random/boot_id")" = "$expected_boot" ] || fail 'stock boot changed'
+    [ "$(cat "$root/proc/sys/kernel/random/boot_id")" = "$expected_boot" ] || fail 'admitted boot changed'
     [ "$(file_hash "$root/dev/mtd13")" = "$env_hash" ] || fail 'boot environment changed'
-    [ "$(fw_printenv -n bootfail)" = 0 ] || fail 'stock bootfail not committed'
+    [ "$(fw_printenv -n bootfail)" = 0 ] || fail 'original bootfail not committed'
     # For arm verification, env_hash comes from an independently
     # captured and fully decoded exact trial environment, not the
     # original stock command. This action never reaches mutation.
     if [ "$action" != verify-arm ]; then
-        [ "$(fw_printenv -n bootcmd)" = bootipq ] || fail 'stock boot command not restored'
+        [ "$(fw_printenv -n bootcmd)" = bootipq ] || fail 'original boot command not restored'
     fi
     [ "$(cat "$root/sys/class/mtd/mtd26/name")" = acerdata ] &&
         [ "$(cat "$root/sys/class/mtd/mtd26/size")" = 265027584 ] &&
@@ -1416,7 +1418,12 @@ nand_recovery_inputs() {
 }
 nand_execute() {
     local action=$1 campaign=$2 worker=$3 lease=$4 stage=$5 boot=$6 input=$7 out=$8
-    local metadata="$stage/nand-plan/stage.txt" rc=0 input_hash
+    local metadata="$stage/nand-plan/stage.txt" rc=0 input_hash env_hash
+    env_hash=$(digest "$stage/original-env/appsblenv.bin") || die 'original environment missing'
+    if [[ -n ${9:-} ]]; then
+        [[ $action == arm ]] && hash_value "$9" || die 'only an exact arm preimage may differ'
+        env_hash=$9
+    fi
     input_hash=$(digest "$input") || die 'cannot checksum NAND input'
     case "$action" in
         stage) [[ $input_hash == "$(field "$metadata" fit_sha256)" ]] || die 'FIT changed before write' ;;
@@ -1425,7 +1432,7 @@ nand_execute() {
         *) die 'invalid NAND operation' ;;
     esac
     nand_remote "$campaign" "$worker" "$lease" "$action" "$boot" \
-        "$(digest "$stage/original-env/appsblenv.bin")" "$(field "$metadata" original_partition_sha256)" \
+        "$env_hash" "$(field "$metadata" original_partition_sha256)" \
         "$(field "$metadata" staged_partition_sha256)" "$input_hash" \
         "$(field "$metadata" fit_bytes)" "$(field "$metadata" erase_blocks)" "$(field "$metadata" erased_tail_sha256)" \
         <"$input" >"$out/operation.stdout" 2>"$out/operation.stderr" || rc=$?
@@ -1492,15 +1499,111 @@ nand_arm_boot() {
 nand_arm_binding() {
     if [[ -n ${1:-} ]]; then digest "$1/restoration.sha256"; else printf 'none\n'; fi
 }
+# The only arm mutation: verify the entire staged image before and after,
+# then decode the exact trial variable set on the same live boot.
+nand_apply_arm() {
+    local campaign=$1 worker=$2 lease=$3 stage=$4 boot=$5 out=$6 hold=$7 env_hash=${8:-} staged
+    staged=$(field "$stage/nand-plan/stage.txt" staged_partition_sha256)
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    nand_execute arm "$campaign" "$worker" "$lease" "$stage" "$boot" "$stage/nand-plan/trial.setenv" "$out" "$env_hash"
+    nand_operation_result "$out" arm "$boot" "$staged" "$staged"
+    "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/armed-env"
+    [[ $(cat "$out/armed-env/boot-id.before") == "$boot" && $(cat "$out/armed-env/boot-id.after") == "$boot" ]] ||
+        die 'boot changed during arm'
+    "$here/wave7-bootenv.sh" verify trial "$out/armed-env/appsblenv.bin" "$out/armed-env/fw_printenv.txt" "$stage/nand-plan"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    date -u -Is >"$out/armed-at"
+}
+
+# U-Boot may serialize an identical environment in another order. Only
+# accept a fresh, fully decoded exact original variable set, with the
+# same configuration and bootloader geometry, on the admitted RAM boot.
+nand_rearm_preimage() {
+    local stage=$1 capture=$2 boot=$3
+    [[ $(cat "$capture/status") == captured &&
+       $(cat "$capture/boot-id.before") == "$boot" &&
+       $(cat "$capture/boot-id.after") == "$boot" ]] || die 'rearm environment boot changed'
+    (cd "$capture"; sha256sum -c --status capture.sha256) || die 'rearm environment capture changed'
+    cmp -s "$stage/original-env/fw_env.config" "$capture/fw_env.config" || die 'rearm environment geometry differs'
+    "$here/wave7-bootenv.sh" verify restored "$capture/appsblenv.bin" "$capture/fw_printenv.txt" "$stage/nand-plan" >/dev/null
+    digest "$capture/appsblenv.bin"
+}
+nand_rearm_seal() (
+    cd "$1"
+    sha256sum admission.sha256 stage-operation.sha256 unexposed.sha256 boot-id lease.txt hold.json harness-revision diagnostic/diagnostic.sha256 pre-env/capture.sha256
+)
+nand_rearm_inputs() {
+    local stage=$1 obs=$2 prepared=$3 hold=$4 boot
+    [[ $(cat "$stage/status") == nand-staged ]] || die 'complete staged NAND receipt required'
+    nand_stage_inputs "$stage" "$hold"
+    boot=$(verify_unexposed "$stage" "$stage/stock" "$hold" "$obs") || die 'original diagnostic boot required'
+    archived_receipt nand_rearm_seal "$prepared" rearm.sha256 nand-rearm-prepared || die 'exact rearm preparation required'
+    [[ $(cat "$prepared/hold.json") == "$hold" &&
+       $(cat "$prepared/admission.sha256") == "$(digest "$stage/admission.sha256")" &&
+       $(cat "$prepared/stage-operation.sha256") == "$(digest "$stage/operation.sha256")" &&
+       $(cat "$prepared/unexposed.sha256") == "$(digest "$obs/observation.sha256")" &&
+       $(cat "$prepared/boot-id") == "$boot" ]] || die 'rearm preparation changed'
+    archived_receipt diagnostic_seal "$prepared/diagnostic" diagnostic.sha256 diagnostic-captured || die 'fresh same-boot diagnostic missing'
+    bound_inputs "$stage" "$stage/stock" "$hold" "$prepared/diagnostic"
+    [[ $(cat "$prepared/diagnostic/unexposed.sha256") == "$(digest "$obs/observation.sha256")" ]] || die 'rearm diagnostic observation changed'
+    diagnostic_result "$prepared/diagnostic" "$boot" || die 'diagnostic boot changed'
+    nand_rearm_preimage "$stage" "$prepared/pre-env" "$boot" >/dev/null
+    printf '%s\n' "$boot"
+}
+nand_rearm_prepare() (
+    [[ $# == 6 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stage=$4 obs=$5 out=$6 hold boot
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    [[ $(cat "$stage/status") == nand-staged ]] || die 'complete staged NAND receipt required'
+    nand_stage_inputs "$stage" "$hold"
+    boot=$(verify_unexposed "$stage" "$stage/stock" "$hold" "$obs") || die 'original diagnostic boot required'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    digest "$stage/admission.sha256" >"$out/admission.sha256"
+    digest "$stage/operation.sha256" >"$out/stage-operation.sha256"
+    digest "$obs/observation.sha256" >"$out/unexposed.sha256"
+    printf '%s\n' "$boot" >"$out/boot-id"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    diagnose "$campaign" "$worker" "$lease" "$stage" "$stage/stock" "$obs" 60 "$out/diagnostic"
+    "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/pre-env"
+    nand_rearm_preimage "$stage" "$out/pre-env" "$boot" >/dev/null
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    nand_rearm_seal "$out" >"$out/rearm.sha256"
+    printf 'nand-rearm-prepared\n' >"$out/status"
+    printf 'WAVE7 EXACT DIAGNOSTIC REARM PREPARATION: %s (read-only)\n' "$out"
+)
+nand_rearm() (
+    [[ $# == 7 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 stage=$4 obs=$5 prepared=$6 out=$7 hold boot env_hash
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    boot=$(nand_rearm_inputs "$stage" "$obs" "$prepared" "$hold") || die 'invalid rearm preparation'
+    env_hash=$(nand_rearm_preimage "$stage" "$prepared/pre-env" "$boot") || die 'invalid rearm preimage'
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    digest "$stage/admission.sha256" >"$out/admission.sha256"
+    digest "$stage/operation.sha256" >"$out/stage-operation.sha256"
+    digest "$prepared/rearm.sha256" >"$out/rearm-preparation.sha256"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    nand_apply_arm "$campaign" "$worker" "$lease" "$stage" "$boot" "$out" "$hold" "$env_hash"
+    (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 rearm-preparation.sha256 lease.txt hold.json harness-revision operation.sha256 armed-env/capture.sha256 armed-at) >"$out/arm.sha256"
+    printf 'nand-armed-diagnostic\n' >"$out/status"
+    printf 'WAVE7 EXACT DIAGNOSTIC REARM: %s (operator cold cycle required)\n' "$out"
+)
+
 nand_arm() (
     [[ $# == 5 || $# == 6 ]] || usage
-    local campaign=$1 worker=$2 lease=$3 stage=$4 out=$5 restored=${6:-} hold boot staged
+    local campaign=$1 worker=$2 lease=$3 stage=$4 out=$5 restored=${6:-} hold boot
     lease_check "$worker" "$lease"
     hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
     [[ $(cat "$stage/status") == nand-staged ]] || die 'complete staged NAND receipt required'
     nand_stage_inputs "$stage" "$hold"
     boot=$(nand_arm_boot "$stage" "$hold" "$restored") || die 'invalid arm boot'
-    staged=$(field "$stage/nand-plan/stage.txt" staged_partition_sha256)
     mkdir -- "$out"
     printf 'incomplete\n' >"$out/status"
     digest "$stage/admission.sha256" >"$out/admission.sha256"
@@ -1509,14 +1612,7 @@ nand_arm() (
     cp "$lease" "$out/lease.txt"
     printf '%s\n' "$hold" >"$out/hold.json"
     git -C "$here" rev-parse HEAD >"$out/harness-revision"
-    nand_execute arm "$campaign" "$worker" "$lease" "$stage" "$boot" "$stage/nand-plan/trial.setenv" "$out"
-    nand_operation_result "$out" arm "$boot" "$staged" "$staged"
-    "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/armed-env"
-    [[ $(cat "$out/armed-env/boot-id.before") == "$boot" && $(cat "$out/armed-env/boot-id.after") == "$boot" ]] ||
-        die 'boot changed during arm'
-    "$here/wave7-bootenv.sh" verify trial "$out/armed-env/appsblenv.bin" "$out/armed-env/fw_printenv.txt" "$stage/nand-plan"
-    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
-    date -u -Is >"$out/armed-at"
+    nand_apply_arm "$campaign" "$worker" "$lease" "$stage" "$boot" "$out" "$hold"
     (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 restoration.sha256 lease.txt hold.json harness-revision operation.sha256 armed-env/capture.sha256 armed-at) >"$out/arm.sha256"
     printf 'nand-armed\n' >"$out/status"
     printf 'WAVE7 EXACT NAND ARM: %s (operator cold cycle required)\n' "$out"
@@ -2919,6 +3015,8 @@ case "${1:-}" in
     prepare) shift; prepare "$@" ;;
     nand-stage) shift; nand_stage "$@" ;;
     nand-arm) shift; nand_arm "$@" ;;
+    nand-rearm-prepare) shift; nand_rearm_prepare "$@" ;;
+    nand-rearm) shift; nand_rearm "$@" ;;
     nand-arm-verify) shift; nand_arm_verify "$@" ;;
     nand-cleanup) shift; nand_cleanup "$@" ;;
     nand-batch-state) shift; nand_batch_state "$@" ;;
