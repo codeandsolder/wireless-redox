@@ -535,3 +535,35 @@ fn invalid_or_changing_group_queue_cannot_certify_retirement() -> Result<(), ()>
     assert_eq!(observe(layout, 0, &partial_init)?, BssObservation::Pending);
     Ok(())
 }
+
+// The matching MLO snapshots include both group queue headers and the
+// live dispatcher, along with the actual lists and member timers.
+// Deferred/recovery state and the other firmware guards remain an
+// independently captured model, not an atomic producer fence.
+#[test]
+fn observed_mlo_scheduler_references() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    for (phase, pending) in [
+        ("INITIAL", [true, false, false, false]),
+        ("BUSY 1 3", [true, true, false, false]),
+        ("SCAN 2 13", [true, true, false, false]),
+        ("SETTLED 3", [true, true, false, false]),
+        ("DISCONNECTED", [true, false, false, false]),
+    ] {
+        let captured = registers(include_str!("fixtures/cnm-group-mlo-wyse.txt"), phase)?;
+        let mut modeled = sample("DOWN")?;
+        modeled.extend(captured);
+        for (bss, retained) in (0..4).zip(pending) {
+            assert_eq!(
+                observe(layout, bss, &modeled)?,
+                if retained {
+                    BssObservation::Pending
+                } else {
+                    BssObservation::Clean
+                },
+                "{phase}: BSS {bss}",
+            );
+        }
+    }
+    Ok(())
+}
