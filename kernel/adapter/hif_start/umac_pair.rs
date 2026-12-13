@@ -440,6 +440,30 @@ impl DatapathPause {
 
 pub(crate) use wireless_ath12k::htt::umac_host::Progress as HostProgress;
 
+/// Recovery operations of the actual protocol retained by the original
+/// HIF. Peer and REO ownership must not be delegated to an arbitrary
+/// external physical-service implementation.
+pub(crate) trait RecoveryProtocol: htc::Protocol + Sized {
+    /// Reconcile the exact original upper command owner synchronously.
+    fn reconcile_reo(
+        &self,
+        permit: &StagePermit,
+        receipt: &wireless_ath12k::reo::RecoveryAbort<wireless_ath12k::reo::Ticket>,
+    ) -> Result;
+
+    /// Restore a bounded portion of the original peer/TID inventory.
+    ///
+    /// # Safety
+    /// Both physical producer exclusions and upper command admission
+    /// remain held; both original REO namespaces are reconciled. The
+    /// caller holds the powered original HIF runtime, not Core.
+    unsafe fn restore_peers(
+        &self,
+        runtime: &super::Runtime<'_, Self>,
+        permit: &StagePermit,
+    ) -> Result<bool>;
+}
+
 /// The retained physical and external producer owners, not a notification
 /// handler. The pair itself owns software exclusion, NAPI join, the shared
 /// ring-disable barrier and service readmission.
@@ -512,27 +536,6 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         pause: &DatapathPause,
     ) -> Result<HostProgress<()>>;
 
-    /// Reconcile one actual upper REO owner after both physical command
-    /// namespaces have been reconstructed. A successful return means
-    /// this exact ticket was handled synchronously. The pair, not this
-    /// callback, acknowledges the original command slot.
-    fn reconcile_reo(
-        &mut self,
-        permit: &StagePermit,
-        members: &Members<'_, P>,
-        pause: &DatapathPause,
-        receipt: &wireless_ath12k::reo::RecoveryAbort<wireless_ath12k::reo::Ticket>,
-    ) -> Result;
-
-    /// Restore original peer/TID state after old REO receipts have been
-    /// reconciled, but before either post-reset-start acknowledgement.
-    fn restore_peers(
-        &mut self,
-        permit: &StagePermit,
-        members: &Members<'_, P>,
-        pause: &DatapathPause,
-    ) -> Result<HostProgress<()>>;
-
     /// Finish restoring the external host services. Both members' rings
     /// have been restored; ordinary runtime and packet admission remain
     /// closed until both operations finish.
@@ -563,7 +566,7 @@ struct HostState {
 
 impl HostState {
     #[inline(never)]
-    fn advance<P: htc::Protocol>(
+    fn advance<P: RecoveryProtocol>(
         &mut self,
         host: &mut dyn HostStages<P>,
         permit: &StagePermit,
@@ -616,7 +619,7 @@ struct HostBackend<'a, 'b, P: htc::Protocol> {
     members: &'a mut Members<'b, P>,
 }
 
-impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
+impl<P: RecoveryProtocol> Operations for HostBackend<'_, '_, P> {
     type Error = Error;
 
     fn now_ns(&mut self) -> Result<u64> {
@@ -785,8 +788,16 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
             let Some(receipt) = command.next()? else {
                 break;
             };
-            self.host
-                .reconcile_reo(permit, self.members, pause, &receipt)?;
+            let hif = self.members.stage(permit)?[0];
+            // No completion-ring lock remains held after next(). Route
+            // to the protocol already bound to this exact HIF, not an
+            // external stage callback or a separately looked-up member.
+            hif.with_runtime(|runtime| {
+                runtime
+                    .controller
+                    .protocol()
+                    .reconcile_reo(permit, &receipt)
+            })?;
             command.acknowledge(&receipt)?;
         }
         if command.reconciled()? {
@@ -799,7 +810,24 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
     fn restore_peers(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
         let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
         pause.check(self.members, permit, Stage::PostResetStart)?;
-        self.host.restore_peers(permit, self.members, pause)
+        let hif = self.members.stage(permit)?[0];
+        let done = self.members.powered(|| {
+            hif.with_runtime(|runtime| {
+                // SAFETY: the sequence holds both exact physical and
+                // upper exclusions, and both REO reconciliation receipts.
+                unsafe {
+                    runtime
+                        .controller
+                        .protocol()
+                        .restore_peers(&runtime, permit)
+                }
+            })
+        })?;
+        Ok(if done {
+            HostProgress::Complete(())
+        } else {
+            HostProgress::WakeAt(now_ns()?)
+        })
     }
 
     fn verify_retained(&mut self, permit: &StagePermit) -> Result {
@@ -838,7 +866,7 @@ struct Ops<'a, P: htc::Protocol> {
     host_wake: Option<u64>,
 }
 
-impl<P: htc::Protocol> PairOps for Ops<'_, P> {
+impl<P: RecoveryProtocol> PairOps for Ops<'_, P> {
     type Error = OperationError;
 
     fn now_ns(&mut self) -> core::result::Result<u64, OperationError> {
@@ -1086,7 +1114,10 @@ impl<P: htc::Protocol> Owner<P> {
         &mut self,
         firmware: [&UserPd; 2],
         host: &mut dyn HostStages<P>,
-    ) -> core::result::Result<Progress, Failure> {
+    ) -> core::result::Result<Progress, Failure>
+    where
+        P: RecoveryProtocol,
+    {
         let group = self.group.clone();
         let result = group
             .recovery_runtime(self.hifs[0].boot(), |gate| {
@@ -1112,7 +1143,10 @@ impl<P: htc::Protocol> Owner<P> {
         firmware: [&UserPd; 2],
         host: &mut dyn HostStages<P>,
         gate: &mut RuntimeRecovery,
-    ) -> core::result::Result<Progress, Failure> {
+    ) -> core::result::Result<Progress, Failure>
+    where
+        P: RecoveryProtocol,
+    {
         match &mut self.phase {
             Phase::Publishing {
                 deadline_ns,
@@ -1170,7 +1204,10 @@ impl<P: htc::Protocol> Owner<P> {
         pair: &mut Pair,
         mut ops: Ops<'_, P>,
         resample_ns: NonZeroU64,
-    ) -> core::result::Result<Progress, Failure> {
+    ) -> core::result::Result<Progress, Failure>
+    where
+        P: RecoveryProtocol,
+    {
         let event = pair.advance(&mut ops).map_err(Failure::Protocol)?;
         let host_wake = ops.host_wake;
         if let PairProgress::Recovered(completed) = event {

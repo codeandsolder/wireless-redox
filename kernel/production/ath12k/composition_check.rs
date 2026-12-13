@@ -445,6 +445,6 @@ static RECOVERY_NATIVE_REO_ABORT: fn(&NativeMember, &RecoveryPermit, &ReoAbort) 
 #[used]
 static RECOVERY_NATIVE_REO_RESTORE: unsafe fn(
     &NativeMember,
-    &hif_start::Owner<Protocol>,
+    &hif_start::Runtime<'_, Protocol>,
     &RecoveryPermit,
 ) -> Result<bool> = NativeMember::restore_reo_for_recovery;
