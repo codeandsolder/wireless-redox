@@ -1,0 +1,81 @@
+--- a/capture.c
++++ b/capture.c
+@@ -87,6 +87,8 @@
+ module_param(route_value, uint, 0400);
+ static unsigned int frame_count = 8;
+ static unsigned int min_delta = 100;
++static unsigned int diagnostic_format = 9;
++module_param(diagnostic_format, uint, 0400);
+ module_param(frame_count, uint, 0400);
+ module_param(min_delta, uint, 0400);
+ #include "native_probe.h"
+@@ -546,7 +548,7 @@
+     int rc, length;
+     char command[80];
+     length = scnprintf(command, sizeof(command),
+-                       "ftm 0 08:5b:d6:35:2e:2e 2 1 9 1 %u %u", frames, min_delta);
++                       "ftm 0 08:5b:d6:35:2e:2e 2 1 %u 1 %u %u", diagnostic_format, frames, min_delta);
+     req.config.data_size = cpu_to_le16(length + 1);
+     reinit_completion(&sample_done);
+     sample_error = 0;
+@@ -588,6 +590,8 @@
+ {
+     int rc;
+     bool warm = native_repeat >= 5 && !native_route_owner;
++    if (diagnostic_format != 9 && (diagnostic_format != 11 || !native_idle_preload))
++        return -EINVAL;
+     if (native_idle_preload &&
+         (native_idle_preload > 2 || !native_measure || native_route_owner ||
+          native_repeat != 1 || frame_count != 1 || native_event_admission ||
+--- a/native_probe.h
++++ b/native_probe.h
+@@ -388,6 +388,7 @@
+  * general producer-exclusion certificate. Any divergence stops the
+  * trial before another command or report can be issued. */
+ extern size_t ftm_preload_size(void);
++extern u32 ftm_geometry_image(u32 width_config);
+ extern int ftm_preload_start(void *state, u32 image);
+ extern int ftm_preload_step(void *state, void *ctx, u32 units, u32 *polls);
+
+@@ -1318,12 +1319,20 @@
+ static int native_run(void)
+ {
+     int rc;
++    u32 proposed_image = 0;
+     if (native_repeat > 7)
+         return -EINVAL;
+     /* The first result is prospective only. Always reload the real
+      * geometry on the same held latch before physical retirement.
+      * Mode 2 is the explicitly labelled mismatched-image control. */
+-    rc = native_execute(native_idle_preload ? 1 :
++    if (native_idle_preload) {
++        proposed_image = ftm_geometry_image(native_cap.phy[7]);
++        if (!proposed_image)
++            return -EINVAL;
++        pr_info("ftm_active: preload control width_config=%08x programmed=%u proposed=%u\n",
++                native_cap.phy[7], native_idle_preload, proposed_image);
++    }
++    rc = native_execute(native_idle_preload ? proposed_image :
+         (!counter_control_active() && native_repeated &&
+          (native_repeat == 3 || native_repeat == 5 || native_burst_active) ?
+          repeat_resident_image : 0));
+--- a/native.rs
++++ b/native.rs
+@@ -499,3 +499,17 @@
+     }
+     0
+ }
++
++// Lab only: choose the hypothesized certificate from the actual latched
++// geometry. This is not a residency assertion; the provisional result
++// must be followed by the full original reload of that same latch.
++#[unsafe(no_mangle)]
++extern "C" fn ftm_geometry_image(width_config: u32) -> u32 {
++    let width = ((width_config >> 24) & 15) as u8;
++    let primary = ((width_config >> 20) & 15) as u8;
++    match CoefficientProgram::new(width, primary).map(|p| p.image()) {
++        Some(CoefficientImage::Normal) => 1,
++        Some(CoefficientImage::Inverted) => 2,
++        None => 0,
++    }
++}

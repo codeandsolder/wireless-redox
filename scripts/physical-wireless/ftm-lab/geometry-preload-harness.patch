@@ -1,0 +1,96 @@
+--- a/test-leased-native-engine.sh
++++ b/test-leased-native-engine.sh
+@@ -17,6 +17,8 @@
+ [[ "$event" == 0 || "$event" == 1 ]]
+ limit=${12:-1}
+ preload=${13:?preload image 1 or 2}
++format=${14:?FTM format 9 or 11}
++[[ "$format" =~ ^(9|11)$ ]]
+ [[ "$preload" =~ ^[12]$ && "$limit" == 1 && "$shadow" == 0 && "$event" == 0 &&
+    "$repeat" == 1 && "$frames" == 1 && "$units" == 32 && "$profile" == 0 ]]
+
+@@ -25,10 +27,17 @@
+ [[ "$frames" =~ ^[0-9]+$ && "$delta" =~ ^[0-9]+$ ]]
+ (( frames >= 1 && frames <= 31 && delta >= 1 && delta <= 255 ))
+ case "$channel" in 1) freq=2412;; 6) freq=2437;; 11) freq=2462;; *) exit 2;; esac
++# Use only the hostapd/driver's normal regulatory and OBSS checks.
++# For HT40 use a legal upper primary (11, secondary 7); no forced channel.
++[[ "$format" == 9 || "$channel" == 11 ]]
+ out=$(runuser -u jan -- mktemp -d "/home/jan/analysis/mt7925-ftm-20261207/hostapd-preparation/ap-test-XXXXXX")
+ echo "results: $out"; echo "$mode" >"$out/mode.txt"; printf "%s %s\n" "$mask" "$value" >"$out/route-parameters.txt"; printf "%s %s
+ " "$frames" "$delta" >"$out/ftm-parameters.txt"
+ sed "s/^channel=.*/channel=$channel/" hostapd.conf >"$out/hostapd.conf"
++if [[ "$format" == 11 ]]; then
++ printf '\nht_capab=[HT40-]\n' >>"$out/hostapd.conf"
++fi
++printf '%s\n' "$format" >"$out/diagnostic-format.txt"
+ pid=""
+ remote=""
+ source ./trace-helper.sh
+@@ -86,6 +95,9 @@
+ mcsi_enable
+ sleep 2
+ iw dev wlan0 info | tee "$out/ap-info.txt"
++if [[ "$format" == 11 ]]; then
++ rg -q 'width: 40 MHz' "$out/ap-info.txt" || { echo 'HT40 not permitted by normal hostapd negotiation'; exit 2; }
++fi
+ for n in 1 2 3; do
+  if wyse "sudo -n iw dev wlp2s0 scan freq $freq flush" >"$out/wyse-scan-$n.txt" 2>"$out/wyse-scan-$n.err"; then
+    if rg -qi 'MT7925-FTM-Lab' "$out/wyse-scan-$n.txt"; then break; fi
+@@ -107,7 +119,7 @@
+ iw dev wlan0 ftm get_stats | tee "$out/responder-before.txt"
+ remote=$(wyse 'mktemp -d /home/jan/analysis/mt7925-ftm-active-XXXXXX')
+ [[ $remote =~ ^/home/jan/analysis/mt7925-ftm-active-[A-Za-z0-9]+$ ]]
+-module=/home/jan/build/wireless-redox/quality/wr-ftm-preinit-20261213-7c31/stock-idle-preload/ftm_active_fast.ko
++module=/home/jan/build/wireless-redox/quality/wr-ftm-preinit-20261213-7c31/stock-geometry-preload/ftm_active_fast.ko
+ runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm_active_fast.ko'" <"$module"
+ expected=$(sha256sum "$module" | cut -d' ' -f1)
+ [[ "$expected" == "$(cat "$PWD/qualified-module.sha256")" ]]
+@@ -121,7 +133,7 @@
+ wyse 'set -o pipefail; zstd -dc /usr/lib/firmware/mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin.zst | sha256sum; zstd -dc /usr/lib/firmware/mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin.zst | sha256sum' >"$out/firmware-sha256.txt"
+ [[ $(cat "$out/firmware-sha256.txt") == $'23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120  -\n8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1  -' ]]
+
+-runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm-rxd.bpf.o'" </home/jan/analysis/mt7925-ftm-20261207/timing-handoff/rxd-clock-bridge-20261210/ax200-phc/native-idle-preload-20261213/tmr-classified.bpf.o
++runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm-rxd.bpf.o'" </home/jan/analysis/mt7925-ftm-20261207/timing-handoff/rxd-clock-bridge-20261210/ax200-phc/native-geometry-preload-20261213/tmr-classified.bpf.o
+ if [[ "$mode" == monitor ]]; then
+ wyse "test ! -e /sys/class/net/ftmhost && sudo -n iw phy $phy interface add ftmhost type monitor"
+ hostmon=1
+@@ -147,7 +159,7 @@
+ done
+ [[ -e "$out/peer-gp2/ready" ]]
+ set +e
+-wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat lean_admission=1 native_event_admission=$event native_route_owner=0 native_idle_preload=$preload native_route_limit=$limit" 2>&1 | tee "$out/insmod.txt"
++wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta route_mask=$mask route_value=$value native_measure=1 native_batch_units=$units native_profiling=$profile native_selector_shadow=$shadow native_repeat=$repeat lean_admission=1 native_event_admission=$event native_route_owner=0 native_idle_preload=$preload diagnostic_format=$format native_route_limit=$limit" 2>&1 | tee "$out/insmod.txt"
+ rc=${PIPESTATUS[0]}
+ set -e
+ echo "insmod result: $rc"
+--- a/run-preload.py
++++ b/run-preload.py
+@@ -15,6 +15,7 @@
+     parser.add_argument("harness", type=Path)
+     parser.add_argument("image", type=int, choices=(1, 2))
+     parser.add_argument("--attempt", type=int, default=1)
++    parser.add_argument("--format", type=int, choices=(9, 11), default=11)
+     args = parser.parse_args()
+     if args.attempt < 1:
+         parser.error("attempt must be positive")
+@@ -23,7 +24,7 @@
+     for sig in (signal.SIGTERM, signal.SIGINT):
+         signal.signal(sig, link["interrupted"])
+     harness = args.harness.resolve()
+-    name = f"preload-{args.image}" + (f"-attempt-{args.attempt}" if args.attempt != 1 else "")
++    name = f"preload-{args.image}-format-{args.format}" + (f"-attempt-{args.attempt}" if args.attempt != 1 else "")
+     for dependency in ("trace.py", "trace-helper.sh", "hostapd.conf", "tmr-classified.bpf.o",
+                        "qualified-module.sha256", "test-leased-native-engine.sh"):
+         if not (harness/dependency).is_file():
+@@ -46,8 +47,8 @@
+         log = harness/(name + ".log")
+         with log.open("x") as out:
+             result = sp.run(["bash", str(harness/"test-leased-native-engine.sh"),
+-                             "monitor", "6", "1", "255", "0x3802", "0x1000",
+-                             "32", "0", "0", "1", "0", "1", str(args.image)],
++                             "monitor", "11" if args.format == 11 else "6", "1", "255", "0x3802", "0x1000",
++                             "32", "0", "0", "1", "0", "1", str(args.image), str(args.format)],
+                             cwd=harness, stdout=out, stderr=sp.STDOUT)
+         match = re.search(r"^results: (.+)$", log.read_text(), re.M)
+         if not match:
