@@ -597,11 +597,7 @@ mod bound {
         let inv = check(inventory(A, B))?;
         let log = Log::default();
         let mut owner = group(inv, &log)?;
-        assert!(
-            owner
-                .with_live(|_, _, _| panic!("private runtime exposed"))
-                .is_err()
-        );
+        assert!(owner.with_live(|_, _, _| ()).is_err());
         owner
             .retain_until_power_loss()
             .map_err(|error| format!("{error:?}"))?;
@@ -622,11 +618,7 @@ mod bound {
             assert_eq!(current, original);
         }
         let _ = check(owner.advance())?;
-        assert!(
-            owner
-                .with_live(|_, _, _| panic!("closing runtime exposed"))
-                .is_err()
-        );
+        assert!(owner.with_live(|_, _, _| ()).is_err());
         Ok(())
     }
 
