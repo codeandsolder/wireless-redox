@@ -12,6 +12,8 @@ import json
 import re
 from pathlib import Path
 import struct
+from collections import defaultdict
+import statistics
 
 RAM_BASE = 0x02200000
 RAM_SHA = "83879f4f7ecc02ba1ffe3747f64126a56b51acfa9c3af25d966208db485d85b5"
@@ -214,7 +216,9 @@ def paired(text: str) -> dict:
     if (comparison == "equal") != (first == second):
         raise ValueError("sample comparison mismatch")
     return {
-        "source": "paired_observation", "bracket_ns": int(after)-int(before),
+        "source": "paired_observation",
+        "before_ns": int(before), "after_ns": int(after),
+        "bracket_ns": int(after)-int(before),
         "inventory_words_equal": (
             {i: row[:2] for i, row in first.stations.items()} ==
             {i: row[:2] for i, row in second.stations.items()}
@@ -230,14 +234,121 @@ def paired(text: str) -> dict:
     }
 
 
+
+def trial_samples(text: str) -> list[dict]:
+    """Parse original bracketed samples from one uninterrupted stock trial.
+
+    Unrelated command/traffic logs remain outside the sample boundaries.
+    Phase/index and monotonic clock ordering are validated; no missing or
+    incomplete pair is silently accepted as a shorter observation.
+    """
+    samples = []
+    current = None
+    body = []
+    seen = set()
+    for line in text.splitlines():
+        if line.startswith("PHASE "):
+            if current is not None:
+                raise ValueError("new phase before previous sample ended")
+            fields = line.split()
+            if len(fields) != 3 or not fields[2].isdecimal() or int(fields[2]) < 1:
+                raise ValueError("invalid trial phase marker")
+            current = (fields[1], int(fields[2]))
+            if current in seen:
+                raise ValueError("duplicate trial sample")
+            seen.add(current)
+            body = []
+        elif line == "END_SAMPLE":
+            if current is None:
+                raise ValueError("end marker outside trial sample")
+            sample = paired("\n".join(body))
+            if samples and sample["before_ns"] < samples[-1]["after_ns"]:
+                raise ValueError("backward or overlapping trial sample brackets")
+            samples.append({"phase": current[0], "index": current[1], **sample})
+            current = None
+        elif current is not None:
+            body.append(line)
+    if current is not None or not samples:
+        raise ValueError("truncated or empty trial")
+    return samples
+
+
+def summarize_trial(samples: list[dict]) -> dict:
+    """Summarize bounded observations without treating phase labels as causality."""
+    groups = defaultdict(list)
+    transitions = []
+    previous = None
+    first = samples[0]["before_ns"]
+    for row in samples:
+        groups[row["phase"]].append(row)
+        for side, view in enumerate(row["views"]):
+            state = {
+                "generation": view["collection_generation"],
+                "mode": view["collection_mode"],
+                "timer": view["timer_enabled"],
+                "schedule_gate": view["schedule_gate"],
+                "rate_gate": view["post_collection_rate_scan_gate"],
+                "stamps": [band["generation_stamp"] for band in view["bands"]],
+                "candidates": [
+                    [
+                        [c["slot"], c["wlan"], c["bss"], c["raw_rf"], c["group_gate"]]
+                        for c in band["visible_candidates"]
+                    ]
+                    for band in view["bands"]
+                ],
+                "unresolved": view["unresolved_active_bss_pointers"],
+            }
+            if state != previous:
+                transitions.append({
+                    "phase": row["phase"], "index": row["index"],
+                    "view": ("forward", "reverse")[side],
+                    # The exact read time of each field is not observed.
+                    "observation_bracket_ns": [
+                        row["before_ns"] - first, row["after_ns"] - first
+                    ],
+                    "state": state,
+                })
+                previous = state
+    phases = {}
+    for phase, rows in groups.items():
+        widths = [r["bracket_ns"] for r in rows]
+        views = [v for r in rows for v in r["views"]]
+        phases[phase] = {
+            "pairs": len(rows),
+            "first_before_ns": rows[0]["before_ns"],
+            "last_after_ns": rows[-1]["after_ns"],
+            "bracket_ns_min_median_max": [min(widths), statistics.median(widths), max(widths)],
+            "identity_equal": sum(r["inventory_words_equal"] for r in rows),
+            "rate_inputs_equal": sum(r["rate_input_words_equal"] for r in rows),
+            "metrics_equal": sum(r["metric_words_equal"] for r in rows),
+            "fully_equal": sum(all(r[k] for k in (
+                "inventory_words_equal", "rate_input_words_equal", "metric_words_equal"
+            )) for r in rows),
+            "generation": sorted({v["collection_generation"] for v in views}),
+            "unresolved_views": sum(bool(v["unresolved_active_bss_pointers"]) for v in views),
+        }
+    return {
+        "source": "original_trial_log",
+        "pairs": len(samples),
+        "phases": phases,
+        "observed_state_transitions": transitions,
+        "ownership_qualified": False,
+    }
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--archive", type=Path)
     source.add_argument("--samples", type=Path, nargs="+")
+    source.add_argument("--trial", type=Path)
     args = p.parse_args()
     if args.archive:
         print(json.dumps({"source": "original_archive", "view": from_archive(args.archive).describe()}, indent=2))
+    elif args.trial:
+        raw = args.trial.read_bytes()
+        result = summarize_trial(trial_samples(raw.decode()))
+        result["source_sha256"] = hashlib.sha256(raw).hexdigest()
+        print(json.dumps(result, indent=2))
     else:
         print(json.dumps([{"file": str(f), **paired(f.read_text())} for f in args.samples], indent=2))
 

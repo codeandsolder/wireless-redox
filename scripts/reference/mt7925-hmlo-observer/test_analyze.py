@@ -154,5 +154,37 @@ class OriginalPhysicalProvenance(unittest.TestCase):
             self.assertFalse(view["ownership_qualified"])
 
 
+    def test_trial_retains_original_timing_and_rejects_truncation_or_reordering(self):
+        from pathlib import Path
+        from analyze import trial_samples, summarize_trial
+        fixtures = Path(__file__).with_name("fixtures")
+        traffic = (fixtures / "mlo-changing-rate-input.txt").read_text()
+        settled = (fixtures / "mlo-settled.txt").read_text()
+        disconnected = (fixtures / "mlo-disconnected.txt").read_text()
+        def block(phase, index, sample):
+            return f"PHASE {phase} {index}\n{sample.rstrip()}\nEND_SAMPLE\n"
+        text = (
+            block("TRAFFIC", 9, traffic)
+            + "actual command completion outside sample boundaries\n"
+            + block("SETTLED", 1, settled)
+            + block("DISCONNECTED", 1, disconnected)
+        )
+        samples = trial_samples(text)
+        summary = summarize_trial(samples)
+        self.assertEqual(summary["pairs"], 3)
+        self.assertEqual(summary["phases"]["TRAFFIC"]["rate_inputs_equal"], 0)
+        transitions = summary["observed_state_transitions"]
+        self.assertEqual(transitions[0]["state"]["generation"], 0)
+        self.assertEqual(transitions[-1]["state"]["generation"], 14)
+        self.assertEqual(transitions[-1]["state"]["candidates"], [[], [], []])
+        self.assertFalse(summary["ownership_qualified"])
+        with self.assertRaises(ValueError):
+            trial_samples(text.rsplit("END_SAMPLE", 1)[0])
+        with self.assertRaises(ValueError):
+            trial_samples(block("SETTLED", 1, settled) + block("TRAFFIC", 9, traffic))
+        with self.assertRaises(ValueError):
+            trial_samples(text + block("DISCONNECTED", 1, disconnected))
+
+
 if __name__ == "__main__":
     unittest.main()

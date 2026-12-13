@@ -63,8 +63,12 @@ With uv:
     uv run --offline --no-project python -B -m unittest -v test_analyze
     uv run --offline --no-project python -B analyze.py --archive /path/to/02200000.bin
     uv run --offline --no-project python -B analyze.py --samples sample-*.txt
+    uv run --offline --no-project python -B analyze.py --trial run.log
 
-Archive mode verifies the exact original RAM hash and does not
+Trial mode retains exact monotonic brackets, phase/index markers, per-phase
+observational counts and observed state transitions; it rejects incomplete,
+duplicate or backward pairs. Phase labels do not establish causal ordering
+of unsampled firmware changes. Archive mode verifies the exact original RAM hash and does not
 manufacture a live pair. Test scenarios are explicitly hypothetical.
 
 ## Physical trial
