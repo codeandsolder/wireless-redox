@@ -15,9 +15,10 @@ const EPOCH: Epoch = Epoch {
 };
 
 use wireless_mt7925::ftm::engine::{
-    Banks, CoefficientImage, EngineFailure, EngineFault, EngineHistory, EngineInput, EngineIo,
-    EngineOwner, EngineProgress, EngineTransaction, ReportInput, ReportIo, ReportProgress,
-    ReportTransaction, RetirementError, SelectorReadback, measure,
+    Banks, CoefficientImage, CoefficientIo, CoefficientProgram, EngineFailure, EngineFault,
+    EngineHistory, EngineInput, EngineIo, EngineOwner, EngineProgress, EngineTransaction,
+    ReportInput, ReportIo, ReportProgress, ReportTransaction, RetirementError, SelectorReadback,
+    measure,
 };
 
 const STATUS: u32 = 0x830a_5e88;
@@ -287,6 +288,109 @@ impl EngineIo for Device {
     fn delay_us(&mut self, microseconds: u32) {
         self.waits.push(microseconds);
     }
+}
+
+impl CoefficientIo for Device {
+    type Error = BusFault;
+
+    fn selector(&mut self) -> Result<u32, EngineFault<BusFault>> {
+        self.read(SELECTOR).map_err(EngineFault::Io)
+    }
+
+    fn write_selector(&mut self, value: u32) -> Result<(), EngineFault<BusFault>> {
+        self.write(SELECTOR, value).map_err(EngineFault::Io)
+    }
+
+    fn busy(&mut self) -> Result<bool, EngineFault<BusFault>> {
+        Ok(self.read(STATUS).map_err(EngineFault::Io)? & 0x1ff != 0)
+    }
+
+    fn delay(&mut self, microseconds: u32) {
+        self.delay_us(microseconds);
+    }
+}
+
+#[test]
+fn coefficient_program_does_not_depend_on_report_specific_setup() -> Result<(), String> {
+    let mut device = Device::new();
+    let mut program = CoefficientProgram::new(0, 0).ok_or("geometry")?;
+    let mut polls = 20_000;
+    let image = loop {
+        if let Some(image) = program
+            .step(&mut device, &mut polls)
+            .map_err(|error| format!("{error:?}"))?
+        {
+            break image;
+        }
+    };
+    assert_eq!(image, CoefficientImage::Normal);
+    assert_eq!(device.uploads, 1344);
+    assert_eq!(device.write_log.len(), 4032);
+    assert_eq!(
+        device.write_log[..3],
+        [
+            (SELECTOR, 0x0800_0014),
+            (SELECTOR, 0x0800_0005),
+            (SELECTOR, 0x0800_0004),
+        ]
+    );
+    assert!(
+        device
+            .write_log
+            .iter()
+            .all(|(address, _)| *address == SELECTOR)
+    );
+    assert_eq!(device.waits.len(), 4032);
+    assert!(device.waits.iter().all(|&us| us == 2));
+    assert_eq!(polls, 20_000 - 4032);
+    assert_eq!(device.stages, 0);
+    assert_eq!(device.reset_pulses, 0);
+    assert!(device.retired.is_empty());
+    assert_eq!(device.resident, None);
+    device.idle();
+    let writes = device.writes;
+    assert_eq!(
+        program.step(&mut device, &mut polls),
+        Err(EngineFault::Terminated)
+    );
+    assert_eq!(device.writes, writes);
+    Ok(())
+}
+
+#[test]
+fn interrupted_coefficient_program_cannot_resume_or_certify_image() -> Result<(), String> {
+    for fail_write in [None, Some(1), Some(2), Some(3000)] {
+        let mut device = Device::new();
+        device.fail_write = fail_write;
+        device.stuck = fail_write.is_none();
+        let mut polls = 10_000;
+        let mut program = CoefficientProgram::new(0, 0).ok_or("geometry")?;
+        let error = loop {
+            match program.step(&mut device, &mut polls) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err("interrupted upload completed".into()),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(
+            error,
+            if fail_write.is_some() {
+                EngineFault::Io(BusFault::Failed)
+            } else {
+                EngineFault::Timeout
+            }
+        );
+        assert!(device.uploads < 1344);
+        assert!(device.retired.is_empty());
+        assert_eq!(device.resident, None);
+        let writes = device.writes;
+        assert_eq!(
+            program.step(&mut device, &mut polls),
+            Err(EngineFault::Terminated)
+        );
+        assert_eq!(device.writes, writes);
+    }
+    Ok(())
 }
 
 impl ReportIo for Device {

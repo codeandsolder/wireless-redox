@@ -390,8 +390,6 @@ impl<I: EngineIo> Transaction<'_, I> {
 enum Phase {
     Prepare,
     Coefficient,
-    CoefficientSet,
-    CoefficientClear,
     Pass,
     InitialPower,
     StageSelect,
@@ -407,6 +405,189 @@ enum Phase {
 struct Wait {
     remaining: u32,
     interval: u32,
+}
+
+impl Wait {
+    const fn new(interval: u32) -> Self {
+        Self {
+            remaining: MAX_OPERATION_POLLS,
+            interval,
+        }
+    }
+
+    fn poll<I: CoefficientIo>(
+        &mut self,
+        io: &mut I,
+        polls: &mut u32,
+    ) -> Result<bool, EngineFault<I::Error>> {
+        *polls = polls.checked_sub(1).ok_or(EngineFault::Timeout)?;
+        self.remaining = self.remaining.checked_sub(1).ok_or(EngineFault::Timeout)?;
+        let busy = io.busy()?;
+        io.delay(self.interval);
+        if !busy {
+            Ok(true)
+        } else if self.remaining == 0 {
+            Err(EngineFault::Timeout)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+/// Exclusive access to the recovered coefficient selector and busy-poll
+/// status. This narrow interface does not confer ownership: its backend
+/// must independently exclude other PHY writers for the entire program,
+/// including between calls, and guard against reset or revocation on
+/// every access. A successful write may still require physical readback.
+pub trait CoefficientIo {
+    /// Underlying physical access error.
+    type Error;
+
+    /// Read the indexed selector using the qualified readback semantics.
+    ///
+    /// # Errors
+    /// Ownership or physical access failed.
+    fn selector(&mut self) -> Result<u32, EngineFault<Self::Error>>;
+
+    /// Write one original indexed selector command.
+    ///
+    /// # Errors
+    /// Ownership or physical access failed; a failed write may have arrived.
+    fn write_selector(&mut self, value: u32) -> Result<(), EngineFault<Self::Error>>;
+
+    /// Sample the recovered nine-bit busy field.
+    ///
+    /// # Errors
+    /// Ownership or physical access failed.
+    fn busy(&mut self) -> Result<bool, EngineFault<Self::Error>>;
+
+    /// Wait the recovered poll interval.
+    fn delay(&mut self, microseconds: u32);
+}
+
+impl<I: EngineIo> CoefficientIo for Transaction<'_, I> {
+    type Error = I::Error;
+
+    fn selector(&mut self) -> ResultOf<I, u32> {
+        self.read(self.banks.indexed_ports()[0])
+    }
+
+    fn write_selector(&mut self, value: u32) -> ResultOf<I, ()> {
+        self.write(self.banks.indexed_ports()[0], value)
+    }
+
+    fn busy(&mut self) -> ResultOf<I, bool> {
+        Ok(self.read(Banks::BUSY_STATUS)? & BUSY_MASK != 0)
+    }
+
+    fn delay(&mut self, microseconds: u32) {
+        self.io.delay_us(microseconds);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UploadPhase {
+    Select,
+    Set,
+    Clear,
+    Done,
+}
+
+/// Original bounded coefficient programming sequence, separate from the
+/// report-specific gain/noise/gate setup and estimator. No ownership or
+/// coefficient-RAM retention certificate is implied by its completion.
+///
+/// The caller must retain the original exclusive access across every
+/// step, and handle physical cleanup/recovery on interruption. This
+/// program neither changes the report route nor acknowledges a latch.
+#[derive(Debug)]
+#[must_use = "retain the original coefficient program until completion or recovery"]
+pub struct CoefficientProgram {
+    upload: CoefficientUpload,
+    phase: UploadPhase,
+    wait: Option<Wait>,
+}
+
+impl CoefficientProgram {
+    /// Construct a full program from the recovered width/primary geometry.
+    #[must_use = "program the exact geometry of the owned engine"]
+    pub fn new(width: u8, primary: u8) -> Option<Self> {
+        CoefficientUpload::new(width, primary).map(Self::from_upload)
+    }
+
+    const fn from_upload(upload: CoefficientUpload) -> Self {
+        Self {
+            upload,
+            phase: UploadPhase::Select,
+            wait: None,
+        }
+    }
+
+    /// The intended full image, not a physical residency witness.
+    #[must_use = "distinguish the requested image from proven residency"]
+    pub const fn image(&self) -> CoefficientImage {
+        self.upload.image()
+    }
+
+    /// Execute one bounded original operation or one busy poll.
+    ///
+    /// The caller shares its total remaining poll budget across this
+    /// program and any other operations in its owned transaction.
+    /// Completion is returned once, only after the final clear poll.
+    /// On any failure the program is terminal; never resume a partial
+    /// upload or infer RAM content from its intended image.
+    ///
+    /// # Errors
+    /// Physical access, ownership, exhausted polls, or terminated program.
+    pub fn step<I: CoefficientIo>(
+        &mut self,
+        io: &mut I,
+        polls: &mut u32,
+    ) -> Result<Option<CoefficientImage>, EngineFault<I::Error>> {
+        let result = self.step_inner(io, polls);
+        if result.is_err() {
+            self.phase = UploadPhase::Done;
+            self.wait = None;
+        }
+        result
+    }
+
+    fn step_inner<I: CoefficientIo>(
+        &mut self,
+        io: &mut I,
+        polls: &mut u32,
+    ) -> Result<Option<CoefficientImage>, EngineFault<I::Error>> {
+        if let Some(wait) = &mut self.wait {
+            if wait.poll(io, polls)? {
+                self.wait = None;
+            }
+            return Ok(None);
+        }
+        match self.phase {
+            UploadPhase::Select => {
+                let Some(coefficient) = self.upload.next() else {
+                    self.phase = UploadPhase::Done;
+                    return Ok(Some(self.image()));
+                };
+                let previous = io.selector()?;
+                io.write_selector(coefficient.selector_word(previous))?;
+                self.phase = UploadPhase::Set;
+            }
+            UploadPhase::Set | UploadPhase::Clear => {
+                let set = self.phase == UploadPhase::Set;
+                let previous = io.selector()?;
+                io.write_selector((previous & !1) | u32::from(set))?;
+                self.wait = Some(Wait::new(2));
+                self.phase = if set {
+                    UploadPhase::Clear
+                } else {
+                    UploadPhase::Select
+                };
+            }
+            UploadPhase::Done => return Err(EngineFault::Terminated),
+        }
+        Ok(None)
+    }
 }
 
 /// Progress of an exclusive measurement transaction.
@@ -437,7 +618,7 @@ pub struct EngineTransaction {
     phase: Phase,
     wait: Option<Wait>,
     polls: u32,
-    coefficients: CoefficientUpload,
+    coefficients: CoefficientProgram,
     pass: u8,
     stage: u8,
     candidate: u8,
@@ -488,7 +669,7 @@ impl EngineTransaction {
             phase: Phase::Prepare,
             wait: None,
             polls: poll_budget,
-            coefficients,
+            coefficients: CoefficientProgram::from_upload(coefficients),
             pass: 0,
             stage: 0,
             candidate: 0,
@@ -502,23 +683,14 @@ impl EngineTransaction {
     }
 
     const fn wait(&mut self, interval: u32, next: Phase) {
-        self.wait = Some(Wait {
-            remaining: MAX_OPERATION_POLLS,
-            interval,
-        });
+        self.wait = Some(Wait::new(interval));
         self.phase = next;
     }
 
     fn step<I: EngineIo>(&mut self, tx: &mut Transaction<'_, I>) -> ResultOf<I, ()> {
         if let Some(wait) = &mut self.wait {
-            self.polls = self.polls.checked_sub(1).ok_or(EngineFault::Timeout)?;
-            wait.remaining = wait.remaining.checked_sub(1).ok_or(EngineFault::Timeout)?;
-            let busy = tx.read(Banks::BUSY_STATUS)? & BUSY_MASK != 0;
-            tx.io.delay_us(wait.interval);
-            if !busy {
+            if wait.poll(tx, &mut self.polls)? {
                 self.wait = None;
-            } else if wait.remaining == 0 {
-                return Err(EngineFault::Timeout);
             }
             return Ok(());
         }
@@ -538,21 +710,9 @@ impl EngineTransaction {
                 };
             }
             Phase::Coefficient => {
-                if let Some(coefficient) = self.coefficients.next() {
-                    let previous = tx.read(selector)?;
-                    tx.write(selector, coefficient.selector_word(previous))?;
-                    self.phase = Phase::CoefficientSet;
-                } else {
+                if self.coefficients.step(tx, &mut self.polls)?.is_some() {
                     self.phase = Phase::Pass;
                 }
-            }
-            Phase::CoefficientSet => {
-                tx.bit(selector, 1, true)?;
-                self.wait(2, Phase::CoefficientClear);
-            }
-            Phase::CoefficientClear => {
-                tx.bit(selector, 1, false)?;
-                self.wait(2, Phase::Coefficient);
             }
             Phase::Pass => {
                 tx.changes(
