@@ -1064,6 +1064,92 @@ coldboot_diagnose() (
     printf 'COLD_BOOT_DIAGNOSTIC_CAPTURE_PASS\n'
 )
 
+# This is a read-only prerequisite for an ordinary 20 MHz single-link
+# AP trial, not a regulatory grant. Do not select a DFS/no-IR channel
+# or infer AP capability from a generic interface combination.
+coldboot_ap_channel() {
+    local info="$1" phy="$2" index="$3" freq="$4"
+    awk -v phy="$phy" -v idx="$index" -v freq="$freq" '
+        $1=="Wiphy" {nw++; if (NF!=2 || $2!=phy) bad=1}
+        $1=="wiphy" && $2=="index:" {ni++; if (NF!=3 || $3!=idx) bad=1}
+        /^[[:space:]]*Supported interface modes:[[:space:]]*$/ {modes=1; nm++; next}
+        modes && $1=="*" {if (NF==2 && $2=="AP") nap++; next}
+        {modes=0}
+        $1=="*" && $2 ~ /^[0-9]+([.]0+)?$/ && $3=="MHz" && $2+0==freq+0 {
+            nc++; line=$0
+            if ($4 !~ /^\[[0-9]+\]$/ || $0 !~ /\(-?[0-9]+([.][0-9]+)? dBm\)/ ||
+                tolower($0) ~ /disabled|no ir|passive scan|radar detection|no 20[[:space:]]*mhz/) bad=1
+        }
+        END {
+            if (bad || nw!=1 || ni!=1 || nm!=1 || nap!=1 || nc!=1) exit 1;
+            sub(/^[[:space:]]*/, "", line); print line
+        }' "$info"
+}
+# The selected wiphy is self-managed: the global regulatory report
+# alone cannot attest its actual country.
+coldboot_ap_country() {
+    local report="$1" index="$2" country="$3"
+    awk -v target="phy#$index" -v country="$country:" '
+        /^global[[:space:]]*$/ {selected=0}
+        /^phy#/ {
+            selected=($1==target);
+            if (selected) {n++; if (NF!=2 || $2!="(self-managed)") bad=1}
+        }
+        selected && $1=="country" {nc++; if ($2!=country) bad=1}
+        END {exit (bad || n!=1 || nc!=1)}' "$report"
+}
+coldboot_ap_preflight() (
+    local stock="$1" id="$2" release="$3" knote="$4" module="$5"
+    local modhash="$6" mnote="$7" config="$8" payload="$9"
+    shift 9
+    local phy freq country replacement_hash="" replacement_note="" info reg index parent ipq qcn channel changes
+    case "$#" in
+        3) phy="$1"; freq="$2"; country="$3" ;;
+        5) replacement_hash="$1"; replacement_note="$2"; phy="$3"; freq="$4"; country="$5" ;;
+        *) die 'invalid AP preflight arguments' ;;
+    esac
+    case "$phy" in ''|*[!a-zA-Z0-9_.-]*|[!a-zA-Z0-9]*) die 'invalid wiphy name' ;; esac
+    case "$freq" in ''|*[!0-9]*|0*) die 'invalid center frequency' ;; esac
+    case "$country" in [A-Z][A-Z]) ;; *) die 'explicit country required' ;; esac
+    coldboot_snapshot running "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" "$replacement_hash" "$replacement_note" >/dev/null ||
+        die 'diagnostic running observation rejected'
+    ipq=$(coldboot_platform /sys qcom,ipq5332-wifi) || return 1
+    qcn=$(coldboot_platform /sys qcom,qcn6432-wifi) || return 1
+    [ -L "/sys/class/ieee80211/$phy/device" ] || die 'selected wiphy lacks physical parent'
+    parent=$(readlink -f "/sys/class/ieee80211/$phy/device") || return 1
+    case "$parent" in "$ipq"|"$qcn") ;; *) die 'selected wiphy is foreign' ;; esac
+    index=$(cat "/sys/class/ieee80211/$phy/index") || return 1
+    case "$index" in ''|*[!0-9]*) die 'invalid wiphy index' ;; esac
+    [ "$(cat "/sys/class/ieee80211/$phy/name")" = "$phy" ] || die 'wiphy name mismatch'
+    info=$(iw phy "$phy" info) || return 1
+    reg=$(iw reg get) || return 1
+    printf '%s\n' '--- selected wiphy ---' "$info" '--- live regulatory report ---' "$reg"
+    channel=$(printf '%s\n' "$info" | coldboot_ap_channel /dev/stdin "$phy" "$index" "$freq") ||
+        die 'selected wiphy does not report AP capability and an available non-DFS 20 MHz channel'
+    printf '%s\n' "$reg" | coldboot_ap_country /dev/stdin "$index" "$country" ||
+        die 'selected self-managed regulatory country mismatch'
+    [ -x /usr/sbin/hostapd ] && [ -x /sbin/wifi ] && [ -x /usr/bin/ucode ] ||
+        die 'retained AP userspace missing'
+    [ "$(ubus list hostapd)" = hostapd ] && [ "$(ubus list network.wireless)" = network.wireless ] ||
+        die 'hostapd or netifd wireless service unavailable'
+    # Do not log wireless configuration (it can contain the SAE password).
+    changes=$(uci changes) || die 'cannot inspect pending UCI changes'
+    if printf '%s\n' "$changes" | grep -E '^[-]?wireless[.]' >/dev/null; then
+        die 'pending wireless configuration changes'
+    fi
+    if ! { [ "$(boot_id)" = "$id" ] &&
+        [ "$(digest /sys/kernel/notes)" = "$knote" ] &&
+        [ "$(readlink -f "/sys/class/ieee80211/$phy/device")" = "$parent" ] &&
+        [ "$(cat "/sys/class/ieee80211/$phy/index")" = "$index" ] &&
+        coldboot_loaded_artifact "" "$module" "$mnote" "$replacement_hash" "$replacement_note" &&
+        coldboot_mount_policy /proc/self/mountinfo; }; then
+        die 'diagnostic identity changed during AP preflight'
+    fi
+    printf 'ap_preflight_boot=%s\nwiphy_name=%s\nwiphy_index=%s\nphysical_parent=%s\nfrequency_mhz=%s\nwidth_mhz=20\ncountry=%s\nchannel_observation=%s\n' \
+        "$id" "$phy" "$index" "$parent" "$freq" "$country" "$channel"
+    printf 'COLD_BOOT_AP_PREFLIGHT_PASS\n'
+)
+
 # Reuse the complete diagnostic observation before attesting the original
 # AP owner. Only stable artifact and interface identities enter the
 # before/after comparison; iw traffic counters are not identity fields.
@@ -1144,6 +1230,21 @@ case "${1:-}" in
         [ "$#" -eq 8 ] || die 'coldboot-diagnose BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH CONFIG_HASH PAYLOAD_HASH'
         shift
         coldboot_diagnose "$@"
+        ;;
+    coldboot-ap-preflight)
+        { [ "$#" -eq 13 ] || [ "$#" -eq 15 ]; } || die 'coldboot-ap-preflight requires diagnostic identity, wiphy, frequency and country'
+        shift
+        coldboot_ap_preflight "$@"
+        ;;
+    coldboot-ap-channel-test)
+        [ "$#" -eq 5 ] || die 'coldboot-ap-channel-test INFO PHY INDEX FREQ'
+        shift
+        coldboot_ap_channel "$@"
+        ;;
+    coldboot-ap-country-test)
+        [ "$#" -eq 4 ] || die 'coldboot-ap-country-test REPORT INDEX COUNTRY'
+        shift
+        coldboot_ap_country "$@"
         ;;
     coldboot-ap-identity)
         { [ "$#" -eq 11 ] || [ "$#" -eq 13 ]; } || die 'coldboot-ap-identity requires diagnostic artifact and original AP'

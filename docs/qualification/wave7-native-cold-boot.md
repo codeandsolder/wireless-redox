@@ -224,6 +224,68 @@ shared implementation. Neither observation can write a production
 incomplete. Observation seals bind exact captured outputs and inputs, including
 the successful start receipt's seal for the running phase.
 
+### First single-link AP preparation
+
+After the exact successful non-powered running observation, select the
+physical wiphy from its `wiphy=` records (never assume a phy number).
+Request the approved country through the original native regulatory
+frontend and verify the resulting self-managed radio report. For the
+first ordinary non-DFS 20 MHz trial, run the read-only admission:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh ap-preflight \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$PINS" "$RUNNING" \
+    "$PHY" "$FREQ_MHZ" "$COUNTRY" "$OUT/ap-preflight"
+```
+
+This binds the original sealed running identity, actual loaded module,
+physical wiphy parent, exact AP interface mode, frequency, advertised
+20 MHz availability, self-managed regulatory country, and presence of
+hostapd/netifd services. The raw iw reports are kept; the command makes
+no RF, UCI, network, mount, module, or boot changes. It rejects missing
+or ambiguous channels, disabled/no-IR/radar/no-20MHz observations and
+foreign or global-only country reports. It does not establish a grant
+or replace the driver's board/firmware and regulatory authority.
+
+The 13 Dec stock reference is channel 1 / 2412 MHz / 20 MHz, country PL
+and reported channel power limit 20 dBm (actual stock AP 18 dBm).
+Use this straightforward integrated-radio baseline only if the new
+native wiphy independently advertises and admits it; the stock report
+is not transferable RF authority. Retained fourth image has ordinary
+OpenWrt `wpad-basic-mbedtls`, netifd, iw, hostapd-common and ucode
+nl80211/rtnl/ubus extensions. Exact retained ARM64 iw reports version 6.17;
+its wpad runs as hostapd v2.12 with the admitted musl loader and image
+only library paths (version invocation exits 1 normally). Its
+`/etc/config/wireless` is not present
+in the offline root; runtime config must come from the normal UCI
+path. The actual `mac80211.sh` netifd setup accepts explicit `phy`
+selection and uses nl80211/rtnl to configure the original interface;
+the audited setup scripts do not need writable sysfs. Preserve the seal.
+Avoid automatic radio
+selection and `wifi config` defaults that can enable additional BSSes.
+Configure exactly one ordinary `wifi-device` of type `mac80211` bound to
+the observed phy and one `wifi-iface` of mode `ap`, network `lan`, SAE
+and required PMF (`ieee80211w=2`); use the permitted channel and actual
+supported 20 MHz PHY mode. Preserve the wired `br-lan` management
+network and all immutable admission files. No hot removal or recovery
+shortcut is part of AP preparation. Use the actual AP BSSID for the
+stock peer, not the original MLD address by assumption.
+
+The existing Wyse lab profile UUID is recorded by `wave7-baseline.sh`;
+clone only a temporary profile, restrict BSSID and single-link band,
+use SAE and a matching test secret, and remove the temporary connection
+on completion. The peer must retain separate wired management. For run
+mode use a verified unused test IPv4 address in 192.168.76.0/24 and
+Asus wired server `enp4s0f4u2u4` / 192.168.76.2. The existing generic
+measure.sh enforces the route, negotiated security and both endpoint
+wireless byte counters. Do not copy secret-bearing UCI output to the
+receipt. A firewall allowance, if needed, must use the existing bounded
+lab procedure, not a global ruleset change. The read-only stock baseline
+found Wyse wlp2s0 idle, eno1 wired at 10.1.0.221, existing SAE profile
+with autoconnect=no, and iperf3 3.22 on both traffic endpoints. Evidence
+`admissions/wave7-ap-preflight-20261213-f51b` on Asus includes actual
+stock iw/regulatory reports and retained ARM64 BusyBox parser checks.
+
 The diagnostic AP proof uses #402's existing original AP/traffic
 identity logic and the shared negotiated-security, peer, route and
 counter measurements. The original boot and sealed pins must match the

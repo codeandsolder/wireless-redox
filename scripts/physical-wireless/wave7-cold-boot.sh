@@ -22,6 +22,7 @@ wave7-cold-boot.sh development-start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RE
 wave7-cold-boot.sh development-pins PINS_RECEIPT DEVELOPMENT_MODULE_RECEIPT
 wave7-cold-boot.sh diagnose CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT OBSERVATION_SECONDS NEW_RECEIPT
 wave7-cold-boot.sh restored CAMPAIGN WORKER LEASE STOCK_RECEIPT DIAGNOSTIC_RECEIPT_OR_none EXTERNAL_POWER_EVIDENCE NEW_RECEIPT
+wave7-cold-boot.sh ap-preflight CAMPAIGN WORKER LEASE PINS_RECEIPT RUNNING_RECEIPT PHY FREQ_MHZ COUNTRY NEW_RECEIPT
 wave7-cold-boot.sh measurement-pins PINS_RECEIPT RUNNING_RECEIPT
 wave7-cold-boot.sh measurement-chain PINS STOCK UNEXPOSED START RUNNING DIAGNOSE
 wave7-cold-boot.sh hold-check LEASE
@@ -741,6 +742,53 @@ measurement_pins() (
     local -a args=("$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload" "${replacement[@]}")
     printf '%s\n' "${args[*]}"
 )
+# Read-only readiness observation, separate from RF configuration or
+# encrypted traffic acceptance. The original boot is still held.
+ap_preflight() (
+    [[ $# == 9 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 pins=$4 running=$5 phy=$6 freq=$7 country=$8 out=$9
+    local hold values stock_boot boot
+    local -a args
+    if ! { [[ $country =~ ^[A-Z]{2}$ ]] && uint "$freq" && token "$phy"; }; then
+        die 'explicit wiphy, center frequency and country required'
+    fi
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    [[ $hold == "$(cat "$running/hold.json")" ]] || die 'running observation recovery hold changed'
+    values=$(measurement_pins "$pins" "$running") || die 'invalid running observation'
+    read -r -a args <<<"$values"
+    stock_boot=${args[0]}
+    boot=${args[1]}
+    if ! { boot_value "$stock_boot" && boot_value "$boot"; }; then
+        die 'invalid boot identity'
+    fi
+    args=(coldboot-ap-preflight "${args[@]}" "$phy" "$freq" "$country")
+    safe_args "${args[@]}"
+    mkdir -- "$out"
+    printf 'incomplete\n' >"$out/status"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    cp "$running/observation.sha256" "$out/running.sha256"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    "$campaign" hardware-run "$worker" "$lease" ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
+        "sh -s -- ${args[*]}" <"$remote" >"$out/preflight.txt" 2>"$out/preflight.stderr"
+    lease_check "$worker" "$lease"
+    if ! { [[ $(hold_check "$lease") == "$hold" &&
+       $(measurement_pins "$pins" "$running") == "$values" &&
+       $(field "$out/preflight.txt" ap_preflight_boot) == "$boot" &&
+       $(field "$out/preflight.txt" wiphy_name) == "$phy" &&
+       $(field "$out/preflight.txt" frequency_mhz) == "$freq" &&
+       $(field "$out/preflight.txt" width_mhz) == 20 &&
+       $(field "$out/preflight.txt" country) == "$country" &&
+       $(rg -Fxc COLD_BOOT_AP_PREFLIGHT_PASS "$out/preflight.txt") == 1 ]] &&
+        cmp -s "$running/observation.sha256" "$out/running.sha256"; }; then
+        die 'AP preflight identity or admission changed'
+    fi
+    (cd "$out"; sha256sum lease.txt hold.json running.sha256 harness-revision preflight.txt preflight.stderr) >"$out/preflight.sha256"
+    printf 'observed-ap-preflight\n' >"$out/status"
+    printf 'COLD BOOT AP PREFLIGHT: %s\n' "$out"
+)
+
 # Check the original issue-owned lease scope, not its present-day expiry.
 # Different workers may recover a held device; only the original campaign
 # and issue scope have to agree throughout the historical receipt chain.
@@ -2015,6 +2063,63 @@ FIXTURE
     observation_seal "$tmp/native-running" >"$tmp/native-running/observation.sha256"
     measurement_chain "${native_chain[@]}" >/dev/null
     printf '%s\n' 'WAVE7 NATIVE REPLACEMENT RUNNING/MEASUREMENT FIXTURE PASS'
+    cat >"$tmp/ap-phy-info" <<'PHY'
+Wiphy phy0
+    wiphy index: 0
+    Supported interface modes:
+         * managed
+         * AP
+    Band 1:
+        Frequencies:
+            * 2412.0 MHz [1] (20.0 dBm)
+            * 2417.0 MHz [2] (20.0 dBm) (no IR)
+            * 2422.0 MHz [3] (disabled)
+            * 2427.0 MHz [4] (20.0 dBm) (no 20MHz)
+            * 5260.0 MHz [52] (20.0 dBm) (radar detection)
+PHY
+    bash "$remote" coldboot-ap-channel-test "$tmp/ap-phy-info" phy0 0 2412
+    for x in 2417 2422 2427 5260 2432; do
+        reject bash "$remote" coldboot-ap-channel-test "$tmp/ap-phy-info" phy0 0 "$x"
+    done
+    reject bash "$remote" coldboot-ap-channel-test "$tmp/ap-phy-info" phy1 0 2412
+    reject bash "$remote" coldboot-ap-channel-test "$tmp/ap-phy-info" phy0 1 2412
+    sed 's/\* AP$/\* monitor/; /Band 1:/a\        * AP' "$tmp/ap-phy-info" >"$tmp/ap-phy-no-role"
+    reject bash "$remote" coldboot-ap-channel-test "$tmp/ap-phy-no-role" phy0 0 2412
+    sed '/2412.0 MHz/p' "$tmp/ap-phy-info" >"$tmp/ap-phy-duplicate"
+    reject bash "$remote" coldboot-ap-channel-test "$tmp/ap-phy-duplicate" phy0 0 2412
+    cat >"$tmp/ap-reg-info" <<'REG'
+global
+country PL: DFS-ETSI
+phy#0 (self-managed)
+country PL: DFS-ETSI
+phy#1 (self-managed)
+country 00: DFS-UNSET
+REG
+    bash "$remote" coldboot-ap-country-test "$tmp/ap-reg-info" 0 PL
+    reject bash "$remote" coldboot-ap-country-test "$tmp/ap-reg-info" 1 PL
+    reject bash "$remote" coldboot-ap-country-test "$tmp/ap-reg-info" 2 PL
+    sed 's/phy#0 (self-managed)/phy#0/' "$tmp/ap-reg-info" >"$tmp/ap-reg-unmanaged"
+    reject bash "$remote" coldboot-ap-country-test "$tmp/ap-reg-unmanaged" 0 PL
+    cat >"$tmp/ap-preflight-campaign" <<'FIXTURE'
+#!/bin/bash
+set -eu
+[ "$1" = hardware-run ] && [ "$4" = ssh ] || exit 99
+cat >/dev/null
+command=${!#}
+hash=$(sed -n 's/^module_sha256=//p' "${0%/*}/native-dev-pins")
+note=$(sed -n 's/^module_note_sha256=//p' "${0%/*}/native-dev-pins")
+[[ $command == *"coldboot-ap-preflight "* && $command == *" $hash $note phy0 2412 PL" ]] || exit 99
+cat "${0%/*}/ap-preflight-output"
+FIXTURE
+    chmod +x "$tmp/ap-preflight-campaign"
+    printf 'ap_preflight_boot=%s\nwiphy_name=phy0\nwiphy_index=0\nphysical_parent=/fixture/ipq\nfrequency_mhz=2412\nwidth_mhz=20\ncountry=PL\nCOLD_BOOT_AP_PREFLIGHT_PASS\n' "$fixture_boot" >"$tmp/ap-preflight-output"
+    ap_preflight "$tmp/ap-preflight-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" phy0 2412 PL "$tmp/ap-preflight"
+    [[ $(cat "$tmp/ap-preflight/status") == observed-ap-preflight ]] || die 'valid preflight rejected'
+    (cd "$tmp/ap-preflight"; sha256sum -c preflight.sha256 >/dev/null)
+    sed -i 's/^country=PL$/country=00/' "$tmp/ap-preflight-output"
+    reject ap_preflight "$tmp/ap-preflight-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" phy0 2412 PL "$tmp/ap-preflight-wrong"
+    [[ $(cat "$tmp/ap-preflight-wrong/status") == incomplete ]] || die 'foreign AP preflight admitted'
+    printf '%s\n' 'WAVE7 READ-ONLY AP PREFLIGHT FIXTURE PASS'
     # Restoration must retain the original hold and independent witness,
     # and compare the actual stock identity, not merely a changed boot ID.
     printf 'stock_kernel_slot_sha256=fixture\n' >>"$tmp/stock/stock.txt"
@@ -2313,6 +2418,7 @@ case "${1:-}" in
         [[ $# == 2 ]] || usage
         hold_check "$2"
         ;;
+    ap-preflight) shift; ap_preflight "$@" ;;
     measurement-chain) shift; measurement_chain "$@" ;;
     measurement-pins)
         [[ $# == 3 ]] || usage
