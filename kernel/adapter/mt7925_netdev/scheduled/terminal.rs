@@ -51,7 +51,7 @@ pub(crate) trait Sink: Send + Sync + 'static {
     /// A bounded batch released actual scheduler/physical credit. Wake
     /// the original radio pump, not an arbitrary endpoint. Runs outside
     /// the native locks and queue mutex; ignore a closed frontend.
-    fn wake(&self);
+    fn wake(&self, joined_terminal: bool);
 
     /// These two callbacks run on the native producer's stack. They may
     /// update CPU-only counters or schedule recovery, never enter Core,
@@ -211,6 +211,7 @@ impl<S: Sink> Deferred<S> {
         {
             let mut queue = this.queue.lock();
             queue.sealed = true;
+            queue.wake_requested = false;
             queue.failed = false;
             queue.status_requested = true;
             Self::arm(this, &mut queue);
@@ -266,8 +267,8 @@ impl<S: Sink> WorkItem for Deferred<S> {
             }
             progress = true;
         }
-        if progress || wake {
-            this.sink.wake();
+        if !fault && (progress || wake) {
+            this.sink.wake(progress);
         }
         let mut retry = false;
         let mut more = false;
@@ -322,6 +323,10 @@ impl<S: Sink> Delivery<Account> for Arc<Deferred<S>> {
 
     fn canceled(&self, packet: Packet<Account>) {
         Deferred::enqueue(self, Pending::fenced(packet));
+    }
+
+    fn credit(&self) {
+        Deferred::request_wake(self);
     }
 
     fn record(&self, epoch: Epoch, record: Record) {

@@ -639,7 +639,8 @@ where
         receipts: &mut KVVec<station::Publication>,
     ) -> Pass {
         let capacity = match live.netdev_capacity() {
-            Ok(0) => return Pass::Retry,
+            // A real descriptor or token return kicks this exact pump.
+            Ok(0) => return Pass::Idle,
             Ok(capacity) => capacity,
             Err(error) if error == EIO => return Pass::Fault,
             Err(_) => return Pass::Idle,

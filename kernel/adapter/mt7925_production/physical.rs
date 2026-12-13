@@ -232,6 +232,15 @@ fn wake<H: Host>(core: &FamilyCore<H>, id: WiphyId) {
     });
 }
 
+/// Called only by the original deferred capacity worker, not by native IRQ.
+fn wake_data<H: Host>(core: &FamilyCore<H>, id: WiphyId, epoch: Epoch) {
+    let _ = core.live(id, |frontend, _| {
+        if let Ok(device) = H::project(frontend) {
+            device.credit(id, epoch);
+        }
+    });
+}
+
 /// Actual original physical frontend. The callback Arcs exist before
 /// boot; no device is visible until they bind the same private wiphy.
 pub(crate) struct Physical<H: Host> {
@@ -319,7 +328,13 @@ impl<H: Host> Physical<H> {
             admin,
         )?;
         self.sink
-            .bind(family.core.clone(), id, family.publisher, data::<H>)
+            .bind(
+                family.core.clone(),
+                id,
+                family.publisher,
+                data::<H>,
+                wake_data::<H>,
+            )
             .map_err(errno)?;
         let credit: Arc<dyn Wake> = Arc::new(CreditWake(self.status.clone()), GFP_KERNEL)?;
         family
