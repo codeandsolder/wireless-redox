@@ -831,10 +831,10 @@ fn station_response_is_qualified_against_the_original_band_request() -> Result<(
         for band in [ProbeBand::Zero, ProbeBand::One, ProbeBand::Two] {
             let result = Probe::Station(band).decode_response(&raw[4..], sequence);
             if band == expected {
-                assert_eq!(
-                    result?.snapshot(Selector::Station),
-                    Ok(Snapshot::EmptyStation)
-                );
+                assert!(matches!(
+                    result?.snapshot(Selector::Station)?,
+                    Snapshot::EmptyStation
+                ));
             } else {
                 assert_eq!(result, Err(Error::Band));
             }
@@ -842,10 +842,10 @@ fn station_response_is_qualified_against_the_original_band_request() -> Result<(
         let mut malformed = raw[4..].to_vec();
         let data = malformed.len() - hminfo::DATA_CAPACITY;
         malformed[data..].fill(0);
-        assert_eq!(
-            hminfo::captured_response(&malformed, sequence)?.snapshot(Selector::Station),
-            Ok(Snapshot::EmptyStation)
-        );
+        assert!(matches!(
+            hminfo::captured_response(&malformed, sequence)?.snapshot(Selector::Station)?,
+            Snapshot::EmptyStation
+        ));
         assert_eq!(
             Probe::Station(expected).decode_response(&malformed, sequence),
             Err(Error::Band)
