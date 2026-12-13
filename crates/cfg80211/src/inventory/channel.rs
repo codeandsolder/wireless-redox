@@ -7,7 +7,7 @@
 
 use core::num::NonZeroU64;
 
-use super::{ChannelUse, Error, LinkId, LinkSpec, ProfileSource, Registry, WiphyId};
+use super::{Activation, ChannelUse, Error, LinkId, LinkSpec, ProfileSource, Registry, WiphyId};
 
 /// Replacement channel and beacon interval; radio and link identity remain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,13 +157,26 @@ impl<P: ProfileSource> Registry<'_, P> {
     /// # Errors
     /// Stale or unprepared transaction, or a target closed while unlocked.
     pub fn commit_change(&mut self, ticket: ChangeTicket) -> Result<(), Error> {
+        self.commit_change_with(ticket, || Ok(()))
+    }
+
+    /// Join the original owner's completion and publish its prepared
+    /// replacement in one serialized transaction. A rejected completion
+    /// leaves the prepared capacity and published inventory intact.
+    pub(crate) fn commit_change_with<T, E: From<Error>>(
+        &mut self,
+        ticket: ChangeTicket,
+        complete: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let changing = self.changing(ticket)?;
         if !changing.prepared {
-            return Err(Error::State);
+            return Err(Error::State.into());
         }
         self.validate_targets(ticket, changing)?;
         self.check_usage(ticket.wiphy, true)?;
         let n = self.wi(ticket.wiphy)?;
+        let wiphy = self.wiphys[n].as_mut().ok_or(Error::Stale)?;
+        let result = complete()?;
         for l in self
             .links
             .iter_mut()
@@ -175,9 +188,9 @@ impl<P: ProfileSource> Registry<'_, P> {
                 l.spec.beacon_interval = config.beacon_interval;
             }
         }
-        self.wiphys[n].as_mut().ok_or(Error::Stale)?.changing = None;
+        wiphy.changing = None;
         self.discovery_changed();
-        Ok(())
+        Ok(result)
     }
 
     /// Cancel an unprepared transaction, or a prepared transaction after
@@ -212,13 +225,14 @@ impl<P: ProfileSource> Registry<'_, P> {
     ///
     /// # Errors
     /// Stale link/configuration or a concurrent channel transaction.
-    pub fn release_channel_drained(
+    pub fn release_channel_drained<T, E: From<Error>>(
         &mut self,
         link: LinkId,
         expected: ChannelConfig,
-    ) -> Result<(), Error> {
+        retire: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         if self.wiphy(link.interface.wiphy)?.changing.is_some() {
-            return Err(Error::Busy);
+            return Err(Error::Busy.into());
         }
         let index = self.li(link)?;
         let original = self.links[index].as_mut().ok_or(Error::Stale)?;
@@ -227,12 +241,13 @@ impl<P: ProfileSource> Registry<'_, P> {
             || original.spec.beacon_interval != expected.beacon_interval
             || expected.channel.is_none()
         {
-            return Err(Error::Stale);
+            return Err(Error::Stale.into());
         }
+        let retired = retire()?;
         original.spec.channel = None;
         original.spec.beacon_interval = None;
         self.discovery_changed();
-        Ok(())
+        Ok(retired)
     }
 
     /// Fence a failed transaction if the adapter cannot restore the original

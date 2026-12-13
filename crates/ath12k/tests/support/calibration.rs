@@ -49,8 +49,19 @@ pub fn acknowledge(
     chip: Chip,
     advertised: bool,
 ) -> Result<(), String> {
+    acknowledge_pdev(transport, boot, endpoint, chip, advertised, 42)
+}
+
+pub fn acknowledge_pdev(
+    transport: &mut Transport,
+    boot: BootIdentity,
+    endpoint: Endpoint,
+    chip: Chip,
+    advertised: bool,
+    pdev: u16,
+) -> Result<(), String> {
     let rx_pipe = transport.binding(endpoint).ok_or("WMI binding")?.rx_pipe;
-    let [mut base, ext] = wmi_fixture::discovery_events()?;
+    let [mut base, ext] = wmi_fixture::discovery_events_with_pdev(1, pdev)?;
     if advertised {
         // Base WMI service bitmap: four service bits per LE32 word.
         // Fixed header (4), fixed TLV (4+128), array header (4),

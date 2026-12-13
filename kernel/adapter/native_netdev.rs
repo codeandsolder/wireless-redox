@@ -12,14 +12,15 @@ use kernel::{bindings::net_device, prelude::*, sync::Arc};
 use wireless_cfg80211::{
     dispatch,
     inventory::{
-        InterfaceId, InterfaceRegistration, Namespace, ProfileSource, Registry, capability::Role,
+        InterfaceId, InterfaceRegistration, Namespace, ProfileSource, Registry, WiphyId,
+        capability::Role,
     },
 };
 
 use super::{
     genl::Net,
     netdev::{Callbacks, Device, Endpoint, Lifecycle, Transmit},
-    production_core::native_wiphy,
+    production_core::{Core, native_wiphy},
 };
 
 unsafe extern "C" {
@@ -97,6 +98,23 @@ impl Lifecycle for Owner {
     fn renamed(&self, _: NonNull<net_device>, name: [u8; 16]) {
         self.control.renamed(self.id, name);
     }
+}
+
+/// Retain a checked original interface name across unlocked registration.
+/// Linux may still resolve a requested format string to an actual name.
+pub(crate) fn requested_name(bytes: Option<&[u8]>) -> dispatch::Result<[u8; 16]> {
+    let bytes = bytes.ok_or(dispatch::Error::INVALID)?;
+    let mut name = [0; 16];
+    if bytes.is_empty() || bytes.len() >= name.len() || bytes.contains(&0) {
+        return Err(dispatch::Error::INVALID);
+    }
+    name[..bytes.len()].copy_from_slice(bytes);
+    Ok(name)
+}
+
+pub(crate) fn name_cstr(name: &[u8; 16]) -> Result<&CStr> {
+    let end = name.iter().position(|byte| *byte == 0).ok_or(EINVAL)?;
+    CStr::from_bytes_with_nul(name.get(..=end).ok_or(EINVAL)?).map_err(|_| EINVAL)
 }
 
 /// Preallocated endpoint configuration; association authority is separate.
@@ -244,6 +262,10 @@ impl<C: Transmit> Registered<C> {
         self.id
     }
 
+    pub(crate) const fn namespace(&self) -> Namespace {
+        self.namespace
+    }
+
     pub(crate) const fn ifindex(&self) -> NonZeroU32 {
         self.ifindex
     }
@@ -264,5 +286,67 @@ impl<C: Transmit> Drop for Registered<C> {
         // SAFETY: no host RX/TX admission or worker remains. The callback
         // Arc is retained through actual Linux unregister, including ndo_stop.
         unsafe { wireless_redox_native_netdev_unregister(self.device.0.as_ptr()) };
+    }
+}
+
+/// Actual netdev administrative callbacks projected into the original
+/// composite Core. No callback takes the Port or waits for physical work.
+/// The device callback schedules its original role-specific work after
+/// updating these owners.
+pub(crate) struct Admin<I, F, G> {
+    pub(crate) core: Core<I, F, G>,
+    pub(crate) up: fn(&mut F, &mut Registry<'_, I>, InterfaceId) -> dispatch::Result<()>,
+    pub(crate) down: fn(&mut F, &mut Registry<'_, I>, InterfaceId) -> dispatch::Result<()>,
+    pub(crate) drained: fn(&mut F, &mut Registry<'_, I>, InterfaceId) -> dispatch::Result<()>,
+    pub(crate) renamed:
+        fn(&mut F, &mut Registry<'_, I>, InterfaceId, [u8; 16]) -> dispatch::Result<()>,
+    pub(crate) wake: fn(&Core<I, F, G>, WiphyId),
+}
+
+impl<I, F, G> Control for Admin<I, F, G>
+where
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+{
+    fn up(&self, id: InterfaceId) -> Result {
+        self.core
+            .admit(id.wiphy(), |frontend, registry| {
+                (self.up)(frontend, registry, id)
+            })
+            .and_then(core::convert::identity)
+            .map_err(|error| Error::from_errno(error.linux()))
+    }
+
+    fn down(&self, id: InterfaceId) {
+        let result = self
+            .core
+            .terminal(id.wiphy(), |frontend, registry| {
+                (self.down)(frontend, registry, id)
+            })
+            .and_then(core::convert::identity);
+        if result.is_err() {
+            pr_err!("wireless-redox native netdev admin close failed\n");
+        }
+        (self.wake)(&self.core, id.wiphy());
+    }
+
+    fn host_drained(&self, id: InterfaceId) {
+        let result = self
+            .core
+            .terminal(id.wiphy(), |frontend, registry| {
+                (self.drained)(frontend, registry, id)
+            })
+            .and_then(core::convert::identity);
+        if result.is_err() {
+            pr_err!("wireless-redox native netdev host drain join failed\n");
+        }
+        (self.wake)(&self.core, id.wiphy());
+    }
+
+    fn renamed(&self, id: InterfaceId, name: [u8; 16]) {
+        let _ = self.core.terminal(id.wiphy(), |frontend, registry| {
+            (self.renamed)(frontend, registry, id, name)
+        });
     }
 }

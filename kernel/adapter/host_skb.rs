@@ -58,7 +58,7 @@ impl HostSkb {
 
     /// Construct exactly one original skb for the accepted netlink payload.
     /// No intermediate contiguous Ethernet buffer is allocated.
-    pub(crate) fn control(request: &Transmit<'_>) -> Result<Self> {
+    pub(crate) fn control<L: Copy>(request: &Transmit<'_, L>) -> Result<Self> {
         let header = request.header().to_wire();
         let payload = request.payload();
         let len = u32::try_from(payload.len()).map_err(|_| EINVAL)?;

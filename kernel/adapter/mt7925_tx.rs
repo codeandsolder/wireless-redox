@@ -60,6 +60,8 @@ pub(crate) trait Completions<T>: Send + Sync + 'static {
         publication: &mut impl tx::Publication<T, Error>,
     ) -> core::result::Result<usize, tx::Error<Error>>;
     fn complete(&self, completion: Completion<T>);
+    /// Real descriptor or token capacity returned, independently of TX status.
+    fn credit(&self);
     /// Project the original authorized pair identity before token reuse.
     fn pair_station(&self, owner: &T, wlan: u16) -> Option<Station>;
     /// Accumulate an original pair section under queue/status lock order.

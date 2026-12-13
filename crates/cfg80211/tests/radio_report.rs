@@ -548,3 +548,78 @@ fn verify_split_budget(attr: Attr<'_>) -> Test {
     assert_eq!(attrs.len(), 7);
     Ok(())
 }
+
+#[test]
+fn discovery_only_wiphy_reports_closed_physical_channels_without_roles() -> Test {
+    use wireless_cfg80211::{
+        dispatch::replies::{Band, Frequency, FrequencyFlags},
+        nl80211::uapi as u,
+    };
+    let range = [FrequencyRange {
+        low: 5_150_000,
+        high: 5_350_000,
+    }];
+    let radios = [Radio {
+        id: FIRST,
+        common: Common { roles: 0, ..COMMON },
+        frequencies: &range,
+        combinations: &[],
+    }];
+    let profile = Profile {
+        radios: &radios,
+        software_roles: 0,
+        combinations: &[],
+    };
+    let mut inv = check(Authority::new(
+        Generations::default(),
+        [None::<Wiphy<Profile<'_>>>; 1],
+        [] as [Option<Interface>; 0],
+        [None::<Link>; 0],
+    ))?;
+    let mut reg = inv.registry();
+    let id = check(reg.reserve_wiphy(NonZeroU64::MIN, profile))?;
+    check(reg.publish_wiphy(id))?;
+    let frequencies = [Frequency {
+        khz: 5_260_000,
+        power: 0,
+        flags: FrequencyFlags::DISABLED,
+        psd_dbm_mhz: None,
+        dfs_state: None,
+        cac_ms: None,
+    }];
+    let bands = [Band {
+        index: u::NL80211_BAND_5GHZ,
+        frequencies: &frequencies,
+        rates: &[],
+        capabilities: &[],
+        roles: &[],
+    }];
+    let report = Report {
+        id,
+        name: b"phy0",
+        generation: 17,
+        profile: &profile,
+        limits: Limits::default(),
+        bands: &bands,
+    };
+    let mut wire = [0; 4096];
+    let frontend = Frontend {
+        qualified: false,
+        mask: false,
+        rts: false,
+    };
+    let n = check(report.encode(None, &frontend, Encoding::new(&mut wire, 0, false)))?;
+    let fields = attrs(&wire[..n], id)?;
+    assert!(children(one(&fields, u::NL80211_ATTR_SUPPORTED_IFTYPES)?)?.is_empty());
+    assert!(children(one(&fields, u::NL80211_ATTR_INTERFACE_COMBINATIONS)?)?.is_empty());
+    let bands = children(one(&fields, u::NL80211_ATTR_WIPHY_BANDS)?)?;
+    let band = children(one(&bands, u::NL80211_BAND_5GHZ)?)?;
+    absent(&band, u::NL80211_BAND_ATTR_IFTYPE_DATA);
+    let freqs = children(one(&band, u::NL80211_BAND_ATTR_FREQS)?)?;
+    let frequency = children(one(&freqs, 1)?)?;
+    scalar(&frequency, u::NL80211_FREQUENCY_ATTR_FREQ, 5260)?;
+    exact(&frequency, u::NL80211_FREQUENCY_ATTR_DISABLED, &[])?;
+    scalar(&frequency, u::NL80211_FREQUENCY_ATTR_MAX_TX_POWER, 0)?;
+    absent(&frequency, u::NL80211_FREQUENCY_ATTR_DFS_STATE);
+    Ok(())
+}

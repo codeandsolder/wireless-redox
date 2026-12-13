@@ -1043,7 +1043,7 @@ fn physical_reset_retirement_requires_every_original_boot() -> Test {
     use wireless_ath12k::platform_lifecycle::Recovery;
     fn drained(mut recovery: Recovery) -> Test<Recovery> {
         while recovery.devices_drained().is_none() {
-            check(recovery.advance(&mut quiescence::Mock))?;
+            check(recovery.advance(&mut quiescence::quiescence_inventory::Mock))?;
         }
         Ok(recovery)
     }

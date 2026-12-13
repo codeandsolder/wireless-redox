@@ -5,14 +5,17 @@
 //! callbacks run after copied ring descriptors have been released.
 
 use super::{ce, packets::RxPacket, spt};
+use core::num::NonZeroU64;
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     cookie_pool,
-    dp_hw::{RINGS, Role},
+    dp_hw::{RINGS, Role, observation::ReoCacheBlock},
     dp_poll::{self, Fault, RxRecord, TxRecord},
+    htt::umac_recovery::{Stage, StagePermit},
     platform_lifecycle::{GroupDrained, Quiesced},
     release_layout::WAVE7,
     reo, reo_wire, ring_io, rx_compact, rx_msdu, rx_owner, rx_poll, rx_route, srng,
+    srng_hw::restore,
     transport::BootIdentity,
     tx_owner, wbm,
 };
@@ -27,6 +30,64 @@ pub(super) const RX_WINDOWS: u32 =
 type Worker = dp_poll::Worker<ce::Destination>;
 pub(super) type ReadFault = Fault<ring_io::Error<Error>>;
 pub(super) type Routing = rx_route::Group<spt::OwnedDirectory>;
+type RecoveryResult<T = ()> = core::result::Result<T, restore::Error<Error>>;
+
+/// Local completion ownership must be reconciled independently of the
+/// physical ring disable and cursor reconstruction. The original paired
+/// owner controls the global exclusion and reconstruction barriers.
+#[derive(Default)]
+struct PacketRecovery {
+    serial: Option<NonZeroU64>,
+    reconciled: bool,
+}
+
+impl PacketRecovery {
+    fn disable(
+        &mut self,
+        worker: &mut Option<Worker>,
+        permit: &StagePermit,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<u64> {
+        let ready = worker
+            .as_mut()
+            .ok_or(restore::Error::Ownership)?
+            .disable_for_recovery(permit, mapping)?;
+        if self.serial != Some(permit.serial()) {
+            self.serial = Some(permit.serial());
+            self.reconciled = false;
+        }
+        Ok(ready)
+    }
+
+    fn check(&self, worker: &Option<Worker>, permit: &StagePermit) -> RecoveryResult {
+        if permit.stage() != Stage::PostResetStart
+            || self.serial != Some(permit.serial())
+            || worker
+                .as_ref()
+                .is_none_or(|worker| worker.boot() != permit.setup().boot())
+        {
+            return Err(restore::Error::Authority);
+        }
+        Ok(())
+    }
+
+    fn restore(
+        &self,
+        worker: &mut Option<Worker>,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<restore::Progress> {
+        self.check(worker, permit)?;
+        if !self.reconciled {
+            return Err(restore::Error::Ownership);
+        }
+        worker
+            .as_mut()
+            .ok_or(restore::Error::Ownership)?
+            .restore_for_recovery(permit, group_ready_ns, mapping)
+    }
+}
 
 pub(super) fn geometry(bindings: &ce::UmacBindings<'_>, role: Role) -> Result<srng::Geometry> {
     let spec = RINGS.iter().find(|spec| spec.role == role).ok_or(EINVAL)?;
@@ -100,12 +161,50 @@ pub(crate) struct Report {
 
 pub(crate) struct RxRing {
     worker: Option<Worker>,
+    recovery: PacketRecovery,
     group: Arc<Routing>,
     assembler: rx_msdu::Assembler<RxPacket, Slots<rx_owner::CpuBuffer<RxPacket>>>,
     scratch: KVVec<Option<RxRecord>>,
 }
 
 impl RxRing {
+    /// Disable the original packet destination, preserving all local
+    /// completion ownership. The pair aggregates the returned settle time.
+    pub(crate) fn disable_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<u64> {
+        self.recovery.disable(&mut self.worker, permit, mapping)
+    }
+
+    /// Restore the original physical ring only after local reconciliation.
+    pub(crate) fn restore_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<restore::Progress> {
+        self.recovery
+            .restore(&mut self.worker, permit, group_ready_ns, mapping)
+    }
+
+    /// Join local CPU-owned continuation pages and old copied records.
+    ///
+    /// # Safety
+    /// Both members' producers are excluded and all old packet references
+    /// in the shared RX inventory have been reconciled.
+    pub(crate) unsafe fn reconcile_for_recovery(&mut self, permit: &StagePermit) -> RecoveryResult {
+        self.recovery.check(&self.worker, permit)?;
+        if !self.recovery.reconciled {
+            self.assembler.invalidate(Some(false));
+            // Copied records do not themselves own DMA buffers.
+            self.scratch.as_mut_slice().fill_with(|| None);
+            self.recovery.reconciled = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn identity(&self) -> Option<(BootIdentity, Role)> {
         self.worker
             .as_ref()
@@ -136,6 +235,7 @@ impl RxRing {
         let worker = destination(bindings, role, allocation)?;
         Ok(Self {
             worker: Some(worker),
+            recovery: PacketRecovery::default(),
             group,
             assembler,
             scratch,
@@ -230,7 +330,8 @@ impl RxRing {
 pub(super) type TxResult<T> = core::result::Result<tx_owner::Retirement<T>, cookie_pool::Error>;
 
 pub(crate) trait TxSink<T> {
-    fn retire(&mut self, outcome: TxResult<T>);
+    fn retire(&mut self, outcome: TxResult<T>)
+    -> core::result::Result<(), tx_owner::Retirement<T>>;
     fn notification(&mut self, completion: wbm::Completion);
     fn invalid(&mut self, completion: wbm::Completion, reason: wireless_ath12k::cookie::Error);
 }
@@ -249,6 +350,7 @@ pub(crate) trait TxAccess<T>: TxSink<T> {
 
 pub(crate) struct TxRing<T> {
     worker: Option<Worker>,
+    recovery: PacketRecovery,
     directory: spt::OwnedDirectory,
     records: KVVec<Option<TxRecord>>,
     terminals: KVVec<Option<wbm::Terminal>>,
@@ -256,6 +358,62 @@ pub(crate) struct TxRing<T> {
 }
 
 impl<T> TxRing<T> {
+    /// Disable the original packet destination, preserving all local
+    /// completion ownership. The pair aggregates the returned settle time.
+    pub(crate) fn disable_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<u64> {
+        self.recovery.disable(&mut self.worker, permit, mapping)
+    }
+
+    /// Restore the original physical ring only after local reconciliation.
+    pub(crate) fn restore_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<restore::Progress> {
+        self.recovery
+            .restore(&mut self.worker, permit, group_ready_ns, mapping)
+    }
+
+    /// Transfer one already-detached terminal packet to its actual upper
+    /// owner, outside the IRQ-save lock. A rejected transfer stays in the
+    /// original ring slot, and an empty result is not global reconciliation.
+    pub(crate) fn retire_recovery_next(
+        &mut self,
+        permit: &StagePermit,
+        retire: impl FnOnce(TxResult<T>) -> core::result::Result<(), tx_owner::Retirement<T>>,
+    ) -> RecoveryResult<bool> {
+        self.recovery.check(&self.worker, permit)?;
+        let Some(slot) = self.retired.iter_mut().find(|slot| slot.is_some()) else {
+            return Ok(false);
+        };
+        tx_owner::handoff(slot, retire).map_err(|_| restore::Error::Ownership)?;
+        Ok(true)
+    }
+
+    /// Join the local old completion namespace after all detached
+    /// retirements have reached the original upper owner.
+    ///
+    /// # Safety
+    /// Both members' producers are excluded and all still-published
+    /// packet owners in the original TX pool are reconciled.
+    pub(crate) unsafe fn reconcile_for_recovery(&mut self, permit: &StagePermit) -> RecoveryResult {
+        self.recovery.check(&self.worker, permit)?;
+        if self.retired.iter().any(Option::is_some) {
+            return Err(restore::Error::Ownership);
+        }
+        if !self.recovery.reconciled {
+            self.records.as_mut_slice().fill_with(|| None);
+            self.terminals.as_mut_slice().fill_with(|| None);
+            self.recovery.reconciled = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn identity(&self) -> Option<(BootIdentity, Role)> {
         self.worker
             .as_ref()
@@ -283,6 +441,7 @@ impl<T> TxRing<T> {
         let worker = destination(bindings, role, allocation)?;
         Ok(Self {
             worker: Some(worker),
+            recovery: PacketRecovery::default(),
             directory: directory.clone(),
             records,
             terminals,
@@ -292,6 +451,11 @@ impl<T> TxRing<T> {
 
     /// TX completion processing is independent of the RX/NAPI packet budget.
     pub(crate) fn poll(&mut self, limit: u32, sink: &mut impl TxAccess<T>) -> Result<Report> {
+        // A previous failed handoff belongs to recovery. Do not overwrite
+        // the retained original slots by accepting another hardware batch.
+        if self.retired.iter().any(Option::is_some) {
+            return Err(EIO);
+        }
         let worker = self.worker.as_mut().ok_or(EINVAL)?;
         if worker.boot() != sink.boot() {
             return Err(EINVAL);
@@ -328,14 +492,12 @@ impl<T> TxRing<T> {
                 &mut self.retired.as_mut_slice()[..copied],
             )?;
             completed += u32::try_from(count).map_err(|_| EOVERFLOW)?;
-            for result in self.retired.as_mut_slice()[..copied]
-                .iter_mut()
-                .filter_map(Option::take)
-            {
-                if result.is_err() {
+            for slot in &mut self.retired.as_mut_slice()[..copied] {
+                if tx_owner::handoff(slot, |result| sink.retire(result)).map_err(|_| EIO)?
+                    == tx_owner::Handoff::Invalid
+                {
                     invalid += 1;
                 }
-                sink.retire(result);
             }
             fault = report.fault;
             if fault.is_some() || copied == 0 {
@@ -354,15 +516,15 @@ impl<T> TxRing<T> {
     pub(crate) fn drain(
         &mut self,
         proof: &Quiesced,
-        mut retire: impl FnMut(TxResult<T>),
+        mut retire: impl FnMut(TxResult<T>) -> core::result::Result<(), tx_owner::Retirement<T>>,
     ) -> Result {
         if !proof.contains(self.directory.boot()) {
             return Err(EINVAL);
         }
         // A partial claim may have detached a packet before reporting an
         // error. Deliver every terminal owner exactly once.
-        for result in self.retired.iter_mut().filter_map(Option::take) {
-            retire(result);
+        for slot in self.retired.iter_mut() {
+            tx_owner::handoff(slot, &mut retire).map_err(|_| EIO)?;
         }
         self.records.as_mut_slice().fill_with(|| None);
         self.terminals.as_mut_slice().fill_with(|| None);
@@ -370,6 +532,9 @@ impl<T> TxRing<T> {
     }
 
     pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if self.retired.iter().any(Option::is_some) {
+            return Err(EBUSY);
+        }
         release(&mut self.worker, proof)
     }
 }
@@ -415,6 +580,171 @@ impl Command {
         }
     }
 
+    /// Join and drain old descriptor/status publication before the
+    /// paired baseline snapshot, retaining all original status owners.
+    #[inline(never)]
+    pub(crate) fn cache_prepare_step(
+        &mut self,
+        status: &mut Status,
+        deadline_ns: u64,
+    ) -> Result<bool> {
+        let boot = self.boot;
+        let ring = self.ring()?;
+        ring.begin_cache_prepare(deadline_ns).map_err(cache_error)?;
+        Self::poll_joined(boot, status, ring)?;
+        ring.cache_prepare_progress(cache_now()?)
+            .map_err(cache_error)
+    }
+
+    /// Advance the joined flush using the original baseline and a fresh
+    /// powered readback immediately before any command publication.
+    #[inline(never)]
+    pub(crate) fn cache_flush_step(
+        &mut self,
+        status: &mut Status,
+        original: ReoCacheBlock,
+        address: u64,
+        deadline_ns: u64,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::CacheProgress> {
+        let boot = self.boot;
+        let ring = self.ring()?;
+        ring.begin_cache_retirement(original, address, deadline_ns)
+            .map_err(cache_error)?;
+        Self::poll_joined(boot, status, ring)?;
+        let progress = ring
+            .cache_retirement_progress(cache_now()?)
+            .map_err(cache_error)?;
+        if matches!(progress, reo::CacheProgress::Complete(_)) {
+            return Ok(progress);
+        }
+        let observed = readback()?;
+        ring.advance_cache_retirement(cache_now()?, observed, |io, slot, bytes| {
+            pr_info!(
+                "Wave7 REO cache command: boot={:?} slot={:?} bytes={:02x?}\n",
+                boot,
+                slot,
+                bytes
+            );
+            io.write(slot, 0, bytes)
+        })
+        .map_err(cache_advance_error)
+    }
+
+    /// The same joined lane issues the explicit whole-cache unblock.
+    /// No normal queue operation, status owner or DMA allocation is moved.
+    #[inline(never)]
+    pub(crate) fn cache_unblock_step(
+        &mut self,
+        status: &mut Status,
+        deadline_ns: u64,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::RestoreProgress> {
+        let boot = self.boot;
+        let ring = self.ring()?;
+        Self::poll_joined(boot, status, ring)?;
+        let observed = readback()?;
+        ring.advance_cache_unblock(cache_now()?, deadline_ns, observed, |io, slot, bytes| {
+            io.write(slot, 0, bytes)
+        })
+        .map_err(cache_advance_error)
+    }
+
+    /// Reobserve the exact completed lane; no cache command can be issued.
+    #[inline(never)]
+    pub(crate) fn cache_revalidate(
+        &mut self,
+        status: &mut Status,
+        readback: impl FnOnce() -> Result<ReoCacheBlock>,
+    ) -> Result<reo::CacheRestore> {
+        let boot = self.boot;
+        let ring = self.ring()?;
+        Self::poll_joined(boot, status, ring)?;
+        let observed = match readback() {
+            Ok(observed) => observed,
+            Err(error) => {
+                let _ = ring.fault_cache_retirement(reo::Error::WrongState);
+                return Err(error);
+            }
+        };
+        ring.revalidate_cache_restored(observed)
+            .map_err(cache_error)
+    }
+
+    fn poll_joined(boot: BootIdentity, status: &mut Status, ring: &mut CommandRing) -> Result {
+        if let Err(error) = status.poll_cache(boot, ring) {
+            let _ = ring.fault_cache_retirement(reo::Error::WrongState);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Join the original command and status ring namespace during
+    /// post-reset-start. The group has joined both radio service sets.
+    #[inline(never)]
+    pub(crate) fn disable_for_recovery(
+        &mut self,
+        status: &mut Status,
+        permit: &StagePermit,
+        mapping: &ce::Mapping,
+    ) -> core::result::Result<u64, restore::Error<Error>> {
+        let status = status.recovery_worker()?;
+        self.ring()
+            .map_err(restore::Error::Access)?
+            .disable_for_recovery(status, permit, mapping)
+    }
+
+    /// Restore the same two ring allocations after the group-wide settle.
+    /// No pending REO ticket is retired by physical reset alone.
+    #[inline(never)]
+    pub(crate) fn restore_for_recovery(
+        &mut self,
+        status: &mut Status,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> core::result::Result<restore::Progress, restore::Error<Error>> {
+        let status = status.recovery_worker()?;
+        self.ring()
+            .map_err(restore::Error::Access)?
+            .restore_for_recovery(status, permit, group_ready_ns, mapping)
+    }
+
+    // Copy one original ticket for upper reconciliation outside ring locks.
+    // The corresponding pending status remains retained until exact ACK.
+    pub(crate) fn next_recovery_abort(
+        &mut self,
+        permit: &StagePermit,
+    ) -> Result<Option<reo::RecoveryAbort<reo::Ticket>>> {
+        self.ring()?
+            .next_recovery_abort(permit)
+            .map_err(cache_error)
+    }
+
+    pub(crate) fn acknowledge_recovery_abort(
+        &mut self,
+        permit: &StagePermit,
+        receipt: &reo::RecoveryAbort<reo::Ticket>,
+    ) -> Result {
+        self.ring()?
+            .acknowledge_recovery_abort(permit, receipt)
+            .map_err(cache_error)
+    }
+
+    pub(crate) fn recovery_reconciled(&mut self, permit: &StagePermit) -> Result<bool> {
+        self.ring()?
+            .recovery_reconciled(permit)
+            .map_err(cache_error)
+    }
+
+    /// Ordinary submission is reopened only during post-reset-complete;
+    /// the original group controls producer admission separately.
+    pub(crate) fn resume_after_recovery(&mut self, permit: &StagePermit) -> Result {
+        self.ring()?
+            .resume_after_recovery(permit)
+            .map_err(cache_error)
+    }
+
     pub(crate) fn ring(&mut self) -> Result<&mut CommandRing> {
         self.ring.as_mut().ok_or(EINVAL)
     }
@@ -427,16 +757,10 @@ impl Command {
         if !proof.contains(self.boot) {
             return Err(EINVAL);
         }
-        let Some(ring) = self.ring.take() else {
+        if self.ring.is_none() {
             return Ok(());
-        };
-        let io = match ring.drain_quiesced(proof, retire) {
-            Ok(io) => io,
-            Err(ring) => {
-                self.ring = Some(ring);
-                return Err(EINVAL);
-            }
-        };
+        }
+        let io = CommandRing::drain_quiesced(&mut self.ring, proof, retire).map_err(cache_error)?;
         let (words, _) = io.into_parts();
         self.retired = Some(words.into_storage());
         Ok(())
@@ -450,6 +774,46 @@ impl Command {
     }
 }
 
+fn cache_now() -> Result<u64> {
+    use kernel::time::{ClockSource, Monotonic};
+    u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)
+}
+
+fn cache_advance_error(reason: reo::CacheAdvanceError<ring_io::Error<Error>>) -> Error {
+    match reason {
+        reo::CacheAdvanceError::State(error) => cache_error(error),
+        reo::CacheAdvanceError::Descriptor(error) => {
+            pr_warn!("Wave7 REO cache command descriptor failed: {:?}\n", error);
+            EIO
+        }
+    }
+}
+
+#[inline(never)]
+fn log_cache_status(
+    boot: BootIdentity,
+    observed_ns: u64,
+    attempt: Option<reo::CacheAttempt>,
+    status: reo::Status,
+) {
+    pr_info!(
+        "Wave7 REO cache status: boot={:?} attempt={:?} observed_ns={} status={:?}\n",
+        boot,
+        attempt,
+        observed_ns,
+        status
+    );
+}
+
+fn cache_error(reason: reo::Error) -> Error {
+    pr_warn!("Wave7 original REO cache retirement failed: {:?}\n", reason);
+    if reason == reo::Error::RetirementTimeout {
+        ETIMEDOUT
+    } else {
+        EIO
+    }
+}
+
 pub(crate) enum StatusFailure {
     Wire(reo_wire::Error),
     Owner(reo::Error),
@@ -458,6 +822,7 @@ pub(crate) enum StatusFailure {
 pub(crate) struct Status {
     worker: Option<Worker>,
     scratch: KVVec<Option<dp_poll::StatusRecord>>,
+    rejected: Option<reo::Completion<reo::Ticket>>,
 }
 
 impl Status {
@@ -476,25 +841,45 @@ impl Status {
         Ok(Self {
             worker: Some(worker),
             scratch,
+            rejected: None,
         })
     }
 
-    /// Positive-budget NAPI services this finite status snapshot before
-    /// ordinary RX/exception work, irrespective of the RX packet quota.
+    fn recovery_worker(&mut self) -> core::result::Result<&mut Worker, restore::Error<Error>> {
+        if self.rejected.is_some() || self.scratch.as_slice().iter().any(Option::is_some) {
+            return Err(restore::Error::Ownership);
+        }
+        self.worker.as_mut().ok_or(restore::Error::Ownership)
+    }
+
+    /// NAPI observes pending status without taking the command owner or
+    /// invoking process-context Core. The same group work ticket then
+    /// services the original command and status workers.
+    pub(crate) fn pending(&mut self) -> Result<bool> {
+        if self.rejected.is_some() || self.scratch.as_slice().iter().any(Option::is_some) {
+            return Err(EIO);
+        }
+        self.worker
+            .as_mut()
+            .ok_or(EINVAL)?
+            .pending()
+            .map(|count| count != 0)
+            .map_err(|_| EIO)
+    }
+
+    /// Process one finite acquired status snapshot. No sleeping upper
+    /// callback runs in NAPI. The original slot leases are not spinlocks.
+    /// Retain a rejected correlated completion and its unprocessed suffix;
+    /// a failed join requires real group recovery, not another application.
     pub(crate) fn poll(
         &mut self,
-        budget: u32,
         command: &mut Command,
-        mut complete: impl FnMut(core::result::Result<reo::Completion<reo::Ticket>, StatusFailure>),
+        mut complete: impl FnMut(
+            core::result::Result<&reo::Completion<reo::Ticket>, StatusFailure>,
+        ) -> Result,
     ) -> Result<Report> {
-        if budget == 0 {
-            return Ok(Report {
-                descriptors: 0,
-                packets: 0,
-                invalid: 0,
-                more: false,
-                fault: None,
-            });
+        if self.rejected.is_some() || self.scratch.as_slice().iter().any(Option::is_some) {
+            return Err(EIO);
         }
         let worker = self.worker.as_mut().ok_or(EINVAL)?;
         let boot = worker.boot();
@@ -509,20 +894,24 @@ impl Status {
         while poll.remaining() != 0 {
             let report = poll.status(self.scratch.as_mut_slice()).map_err(|_| EIO)?;
             descriptors += report.copied;
-            for status in self
-                .scratch
-                .as_mut_slice()
-                .iter_mut()
-                .filter_map(Option::take)
-            {
+            for slot in self.scratch.as_mut_slice() {
+                let Some(status) = slot.take() else { continue };
                 let result = match status {
                     Ok(status) => ring.complete(boot, status).map_err(StatusFailure::Owner),
                     Err(error) => Err(StatusFailure::Wire(error)),
                 };
-                if result.is_err() {
-                    invalid += 1;
+                match result {
+                    Ok(completion) => {
+                        if let Err(error) = complete(Ok(&completion)) {
+                            self.rejected = Some(completion);
+                            return Err(error);
+                        }
+                    }
+                    Err(error) => {
+                        invalid += 1;
+                        complete(Err(error))?;
+                    }
                 }
-                complete(result);
             }
             fault = report.fault;
             if fault.is_some() || report.copied == 0 {
@@ -538,6 +927,77 @@ impl Status {
         })
     }
 
+    /// Read and correlate the original finite status snapshot without
+    /// delivering normal queue callbacks after the producer join.
+    #[inline(never)]
+    fn cache_records(
+        boot: BootIdentity,
+        ring: &mut CommandRing,
+        scratch: &mut [Option<dp_poll::StatusRecord>],
+    ) -> Result {
+        let mut failure = None;
+        for status in scratch.iter_mut().filter_map(Option::take) {
+            // Preserve the original ring owner on an invalid status. No
+            // normal upper callback or synthetic completion is issued.
+            if failure.is_some() {
+                continue;
+            }
+            let result = match status {
+                Ok(status) => match cache_now() {
+                    Ok(now) => {
+                        let previous = ring.cache_status();
+                        let result = ring.cache_retirement_status(boot, status, now);
+                        if ring.cache_status() != previous {
+                            log_cache_status(boot, now, ring.cache_attempt(), status);
+                        }
+                        result
+                    }
+                    Err(_) => ring.fault_cache_retirement(reo::Error::WrongState),
+                },
+                Err(reo_wire::Error::Status(reason)) => ring.fault_cache_retirement(reason),
+                Err(_) => ring.fault_cache_retirement(reo::Error::TruncatedStatus),
+            };
+            if let Err(reason) = result {
+                failure = Some(reason);
+            }
+        }
+        failure.map_or(Ok(()), |reason| Err(cache_error(reason)))
+    }
+
+    #[inline(never)]
+    fn poll_cache(&mut self, boot: BootIdentity, ring: &mut CommandRing) -> Result {
+        let worker = self.worker.as_mut().ok_or(EINVAL)?;
+        if worker.boot() != boot || worker.role() != Role::ReoStatus {
+            return Err(EINVAL);
+        }
+        // A failed upper join may leave a copied suffix before the next
+        // hardware status. Reconcile this prefix in original ring order.
+        Self::cache_records(boot, ring, self.scratch.as_mut_slice())?;
+        let mut poll = worker.snapshot().map_err(|_| EIO)?;
+        while poll.remaining() != 0 {
+            let report = poll.status(self.scratch.as_mut_slice()).map_err(|_| EIO)?;
+            Self::cache_records(boot, ring, self.scratch.as_mut_slice())?;
+            if report.fault.is_some() || report.copied == 0 {
+                return Err(EIO);
+            }
+        }
+        Ok(())
+    }
+
+    /// Only the complete physical fence makes a rejected logical receipt
+    /// terminally irrelevant. Upper owners still retire at DevicesDrained.
+    pub(crate) fn drain(&mut self, proof: &Quiesced) -> Result {
+        if !self
+            .identity()
+            .is_some_and(|(boot, _)| proof.contains(boot))
+        {
+            return Err(EINVAL);
+        }
+        self.rejected = None;
+        self.scratch.as_mut_slice().fill_with(|| None);
+        Ok(())
+    }
+
     pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         release(&mut self.worker, proof)
     }
@@ -548,6 +1008,7 @@ impl Status {
 /// returns and any fragment state until it explicitly resolves the entry.
 pub(crate) struct ExceptionRing {
     worker: Option<Worker>,
+    recovery: PacketRecovery,
     group: Arc<Routing>,
     pending: Option<dp_poll::Exception>,
     active: bool,
@@ -556,6 +1017,56 @@ pub(crate) struct ExceptionRing {
 }
 
 impl ExceptionRing {
+    /// Disable the original packet destination, preserving all local
+    /// completion ownership. The pair aggregates the returned settle time.
+    pub(crate) fn disable_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<u64> {
+        self.recovery.disable(&mut self.worker, permit, mapping)
+    }
+
+    /// Restore the original physical ring only after local reconciliation.
+    pub(crate) fn restore_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> RecoveryResult<restore::Progress> {
+        self.recovery
+            .restore(&mut self.worker, permit, group_ready_ns, mapping)
+    }
+
+    /// Reconcile the original retained exception traversal and link
+    /// returns, including partially read chains. Do not publish old
+    /// SW2WBM descriptors into the ring being reconstructed.
+    ///
+    /// # Safety
+    /// Both members' producers are excluded and all old packet references
+    /// are reconciled. The callback reclaims each exact bank claim before
+    /// either original idle-list rebuild starts.
+    pub(crate) unsafe fn reconcile_for_recovery(
+        &mut self,
+        permit: &StagePermit,
+        reclaim: impl FnMut(
+            &wireless_ath12k::rx_link::Claim,
+        ) -> Result<wireless_ath12k::rx_link::Reclaimed>,
+    ) -> RecoveryResult {
+        self.recovery.check(&self.worker, permit)?;
+        if !self.recovery.reconciled {
+            // SAFETY: original paired producer exclusion and packet
+            // reconciliation are guaranteed by this method's caller.
+            unsafe { self.handler.reconcile_for_recovery(reclaim) }
+                .map_err(restore::Error::Access)?;
+            self.pending = None;
+            self.active = false;
+            self.faulted = false;
+            self.recovery.reconciled = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn identity(&self) -> Option<(BootIdentity, Role)> {
         self.worker
             .as_ref()
@@ -578,6 +1089,7 @@ impl ExceptionRing {
         let worker = destination(bindings, Role::Exception, allocation)?;
         Ok(Self {
             worker: Some(worker),
+            recovery: PacketRecovery::default(),
             group,
             pending: None,
             active: false,

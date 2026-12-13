@@ -761,3 +761,92 @@ fn revoked_published_manual_ul_retains_original_fence_obligation() -> Result<(),
         Ok(())
     })
 }
+
+#[test]
+fn radar_invalidates_manual_trigger_at_ce_and_retains_published_producer() -> Result<(), String> {
+    use wireless_ath12k::regulatory::Error as RegError;
+
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint, vif, peer) = runtime(peers, true)?;
+        let users = [user(peer)];
+        let req = request(vif, &users, ONE);
+        let credits = transport.available(endpoint);
+        let frame = check(transport.prepare_ul_ofdma(req, peers))?;
+        let mut pending = vdev_packet(frame, 99)?;
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut ring = check(ce_owner::Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        let receipt = regulatory_fixture::radar(&mut transport, endpoint)?;
+        assert_eq!(
+            ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                req,
+                &mut || stamp(100)
+            ),
+            Err(IoError::Owner(ce_owner::Error::Transport(
+                transport::Error::UlOfdma(Error::Admission)
+            )))
+        );
+        check(transport.complete_radar(receipt))?;
+        assert_eq!(
+            ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                req,
+                &mut || stamp(100)
+            ),
+            Err(IoError::Owner(ce_owner::Error::Transport(
+                transport::Error::RegulatoryState(RegError::Stale)
+            )))
+        );
+        let send = pending.take().ok_or("lost original unpublished owner")?;
+        assert_eq!(send.buffer.into_owner(), 99);
+        check(transport.cancel(send.reservation, Some(peers)))?;
+        assert_eq!(transport.available(endpoint), credits);
+
+        let next = Request {
+            generation: ONE.saturating_add(1),
+            ..req
+        };
+        let frame = check(transport.prepare_ul_ofdma(next, peers))?;
+        let ticket = frame.ticket();
+        let mut pending = vdev_packet(frame, 100)?;
+        assert_eq!(
+            check(ring.submit_ul_ofdma(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                peers,
+                next,
+                &mut || stamp(101)
+            ))?,
+            1
+        );
+        let receipt = regulatory_fixture::radar(&mut transport, endpoint)?;
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Drain);
+        check(transport.complete_radar(receipt))?;
+        assert!(transport.ul_ofdma_ticket().is_none());
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Drain);
+        backend.remote(4);
+        check(ring.refresh(HTC_PIPE))?;
+        assert_eq!(
+            check(ring.complete(HTC_PIPE))?
+                .ok_or("original command")?
+                .into_owner(),
+            100
+        );
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Drain);
+        check(transport.retire_ul_ofdma_fenced(ticket))?;
+        assert_eq!(transport.ul_ofdma_phase(), Phase::Retired);
+        Ok(())
+    })
+}

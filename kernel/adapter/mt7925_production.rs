@@ -21,6 +21,7 @@ use wireless_cfg80211::{
     },
 };
 use wireless_mac80211::mlme;
+use wireless_mt7925::session::Epoch;
 
 use super::{
     genl::{self, Net, RequestBuffer},
@@ -215,6 +216,17 @@ where
         if let Some(binding) = &self.binding {
             pump::Pump::kick(&binding.pump);
             binding.wake.kick();
+        }
+    }
+
+    /// The original device/epoch returned real downstream capacity.
+    pub(crate) fn credit(&self, id: WiphyId, epoch: Epoch) {
+        if let Some(binding) = &self.binding
+            && binding.pump.wiphy() == id
+            && binding.pump.epoch() == epoch
+        {
+            self.interfaces.credit();
+            pump::Pump::kick(&binding.pump);
         }
     }
 

@@ -170,6 +170,15 @@ impl Owner {
             |io, slot, bytes| io.write(slot, 0, &bytes),
         );
         if let Some(stop) = report.stop {
+            if !matches!(
+                &stop,
+                RefillStop::Allocate(error) if *error == ENOMEM || *error == EAGAIN
+            ) {
+                pr_err!(
+                    "Wave7 monitor refill fault: boot={:?} geometry={:?} live={} posted={} reason={:?}\n",
+                    self.boot, self.geometry[0], self.ids.live(), report.posted, stop
+                );
+            }
             return match stop {
                 RefillStop::Allocate(error) if error == ENOMEM || error == EAGAIN => {
                     Ok(Pending::Deferred)
@@ -218,7 +227,10 @@ impl Owner {
             self.scratch.as_mut_slice(),
             |io, slot| {
                 let mut bytes = [0; monitor::BYTES];
-                io.read(slot, 0, &mut bytes).map_err(|_| EIO)?;
+                io.read(slot, 0, &mut bytes).map_err(|reason| {
+                    pr_err!("Wave7 monitor descriptor read: slot={} reason={:?}\n", slot.index(), reason);
+                    EIO
+                })?;
                 Ok(bytes)
             },
             |claims, event| {
@@ -226,12 +238,18 @@ impl Owner {
                     return Ok(());
                 };
                 let bytes = if record.end.has_data() {
-                    buffer.owner.sync(buffer.window)?;
+                    buffer.owner.sync(buffer.window).map_err(|reason| {
+                        pr_err!("Wave7 monitor status DMA sync: record={:?} reason={:?}\n", record, reason);
+                        reason
+                    })?;
                     buffer
                         .owner
                         .bytes()
                         .get(..usize::from(record.bytes))
-                        .ok_or(EIO)?
+                        .ok_or_else(|| {
+                            pr_err!("Wave7 monitor status extent: record={:?} available={}\n", record, buffer.owner.bytes().len());
+                            EIO
+                        })?
                 } else {
                     &[]
                 };
@@ -318,24 +336,37 @@ impl Owner {
                         if let monitor_status::Event::Tlv { ppdu, tlv } = event
                             && let Some(address) = tlv.packet().map_err(|_| EIO)?
                         {
-                            let mut packet = claims.capture(address).map_err(|_| EIO)?;
-                            packet.owner.sync(packet.window)?;
+                            let mut packet = claims.capture(address).map_err(|reason| {
+                                pr_err!("Wave7 monitor capture owner: record={:?} capture_id={} reason={:?}\n", record, address.id(), reason);
+                                EIO
+                            })?;
+                            packet.owner.sync(packet.window).map_err(|reason| {
+                                pr_err!("Wave7 monitor capture DMA sync: record={:?} capture_id={} reason={:?}\n", record, address.id(), reason);
+                                reason
+                            })?;
                             assembly.capture(ppdu, Segment::new(address, packet.owner));
                         } else {
                             deliver(Delivery::Status(event));
                         }
                         Ok(())
                     })
-                    .map_err(|error| match error {
-                        monitor_status::VisitError::Wire(_) => EIO,
-                        monitor_status::VisitError::Consume(error) => error,
+                    .map_err(|error| {
+                        pr_err!("Wave7 monitor status fault: record={:?} reason={:?}\n", record, error);
+                        match error {
+                            monitor_status::VisitError::Wire(_) => EIO,
+                            monitor_status::VisitError::Consume(error) => error,
+                        }
                     })
             },
         );
         if let Some(error) = report.fault {
+            pr_err!(
+                "Wave7 monitor poll fault: boot={:?} geometry={:?} live={} descriptors={} ppdus={} reason={:?}\n",
+                self.boot, self.geometry[1], self.ids.live(), report.descriptors, report.ppdus, error
+            );
             let reason = match error {
-                monitor::PollError::Consume(error) | monitor::PollError::Read(error) => error,
-                monitor::PollError::State(_) => EIO,
+                monitor::PollError::Consume(error) | monitor::PollError::Read { reason: error, .. } => error,
+                monitor::PollError::State(_) | monitor::PollError::Descriptor { .. } => EIO,
             };
             return Err(fail(reason, report.ppdus));
         }

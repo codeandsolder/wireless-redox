@@ -25,8 +25,8 @@ use wireless_cfg80211::{
     dispatch::{self, DiscoveryNetdev, Socket, replies},
     inventory::{Generations, Namespace, Phase, ProfileSource, Registry, Rename, WiphyId},
     runtime::production::{
-        self as native, Control, DeviceSlot, DispatchResult, DumpProgress, Frontend, Response,
-        WorkSlot,
+        self as native, DeviceSlot, DispatchResult, DumpProgress, Frontend, GlobalControl,
+        Response, WorkSlot,
     },
 };
 
@@ -147,6 +147,17 @@ impl<P: ProfileSource, F, G> DeviceRegistration<P, F, G> {
         self.core.preparing(self.id, prepare)
     }
 
+    /// Prepare against the current original global regulatory owner.
+    pub(crate) fn preparing_with_global<T>(
+        &self,
+        prepare: impl FnOnce(&G, &mut F) -> T,
+    ) -> dispatch::Result<T> {
+        if self.phase != DevicePhase::Reserved {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.core.preparing_with_global(self.id, prepare)
+    }
+
     /// Project the original device into Linux before logical publication.
     /// Retain the reservation on every failure, for explicit fenced
     /// rollback. A successful projection is not a second reservation.
@@ -238,6 +249,7 @@ impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> DeviceRegistratio
                 self.phase = DevicePhase::Closing;
             }
             DevicePhase::Reserved | DevicePhase::Projected => {
+                self.core.close(self.id)?;
                 self.phase = DevicePhase::PrivateClosing;
             }
             DevicePhase::PrivateClosing | DevicePhase::Closing | DevicePhase::Retired => {}
@@ -366,6 +378,17 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         Ok(operation(state.router.preparing(id)?))
     }
 
+    /// Inspect the original global policy while preparing the exact
+    /// private frontend. Neither the global nor private owner can change
+    /// until this callback returns. Do not execute hardware work here.
+    pub(crate) fn preparing_with_global<T>(
+        &self,
+        id: WiphyId,
+        prepare: impl FnOnce(&G, &mut F) -> T,
+    ) -> dispatch::Result<T> {
+        self.state.lock().router.preparing_with_global(id, prepare)
+    }
+
     /// Lifecycle-only inspection also permits the original private owner.
     /// No dispatch, hardware operation or terminal receipt is admitted.
     pub(crate) fn inspect_retained<T>(
@@ -398,17 +421,6 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         // lock across the external device operation.
         phy.announce();
         Ok(())
-    }
-
-    pub(crate) fn cancel(&self, id: WiphyId) -> dispatch::Result<(P, F)> {
-        self.detach_wiphy(id, Phase::Reserved)?;
-        let mut state = self.state.lock();
-        let State {
-            inventory, router, ..
-        } = &mut *state;
-        let result = router.cancel(&mut inventory.registry(), id)?;
-        Self::clear_detached(&mut state.projections, id);
-        Ok(result)
     }
 
     /// Existing hardware ingress, netdev and control owners use this
@@ -570,6 +582,33 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
 }
 
 impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> Core<P, F, G> {
+    pub(crate) fn cancel(&self, id: WiphyId) -> dispatch::Result<(P, F)> {
+        {
+            let mut state = self.state.lock();
+            let State {
+                inventory, router, ..
+            } = &mut *state;
+            router.cancellation_ready::<P, genl::RequestBuffer>(&inventory.registry(), id)?;
+        }
+        self.detach_wiphy(id, Phase::Reserved)?;
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        let result = router.cancel::<P, genl::RequestBuffer>(&mut inventory.registry(), id)?;
+        Self::clear_detached(&mut state.projections, id);
+        Ok(result)
+    }
+
+    pub(crate) fn close(&self, id: WiphyId) -> dispatch::Result<()> {
+        let mut state = self.state.lock();
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        router.close::<P, genl::RequestBuffer>(&mut inventory.registry(), id)
+    }
+
+
     fn begin_pause(&self, id: WiphyId) -> dispatch::Result<native::Pause> {
         let mut state = self.state.lock();
         let State {
@@ -655,7 +694,7 @@ impl<P, F, G> genl::Dump for Cursor<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
 {
     fn emit(&mut self, writer: &mut genl::Writer<'_>) -> dispatch::Result<genl::Progress> {
         let mut committed = false;
@@ -701,7 +740,7 @@ impl<P, F, G> Handler<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
 {
     // Keep decode/reservation and unlocked hardware execution in separate
     // kernel stack frames. The native operation may contain a large
@@ -730,7 +769,7 @@ impl<P, F, G> Handler<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
 {
     // Physical execution and completion may each hold substantial owned
     // state. Do not retain their stack temporaries in the netlink decode
@@ -828,7 +867,7 @@ impl<P, F, G> genl::Handler for Handler<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
     F::Work: Execute<Completion = F::Completion>,
 {
     type Cursor = Cursor<P, F, G>;
@@ -881,6 +920,13 @@ where
         };
         match response {
             Response::Ack => Ok(None),
+            Response::Notify(event) => {
+                // Global policy has already committed. As with Linux
+                // regulatory multicast, absence of listeners or failure to
+                // allocate the notification does not undo that change.
+                let _ = request.publisher().notify(None, event, &output);
+                Ok(None)
+            }
             Response::Cookie(cookie) => Ok(Some(cookie)),
             Response::Reply(length) => {
                 request.reply(output.get(..length).ok_or(dispatch::Error::MESSAGE_SIZE)?)?;
@@ -938,7 +984,7 @@ pub(crate) struct Registration<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
     F::Work: Execute<Completion = F::Completion>,
 {
     family: genl::Registered<Handler<P, F, G>>,
@@ -948,7 +994,7 @@ impl<P, F, G> Registration<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
     F::Work: Execute<Completion = F::Completion>,
 {
     #[inline(never)]
@@ -970,7 +1016,7 @@ impl<P, F, G> Drop for Registration<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    G: GlobalControl<P, genl::RequestBuffer, F> + Send + 'static,
     F::Work: Execute<Completion = F::Completion>,
 {
     fn drop(&mut self) {
@@ -1005,9 +1051,13 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
             let mut state = self.state.lock();
             let State {
                 inventory,
+                router,
                 projections,
                 ..
             } = &mut *state;
+            // Private rollback closes the actual frontend before the
+            // inventory reservation is released. Do not start a late attach.
+            router.preparing(id)?;
             let mut registry = inventory.registry();
             registry.reserved_wiphy_name(net.id(), id)?;
             if projections.iter().flatten().any(|p| p.id() == id) {

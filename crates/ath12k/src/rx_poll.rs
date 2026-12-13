@@ -220,6 +220,21 @@ impl Debt {
         Ok(())
     }
 
+    /// Rebase one origin's debt to the actual republished inventory after
+    /// both original recovery members have joined all packet producers and
+    /// reconciled every old local obligation. The other origin is unchanged.
+    ///
+    /// # Errors
+    /// Unknown device or more published buffers than ring capacity.
+    pub fn rebase_recovery(&mut self, device: u8, capacity: u32, posted: u32) -> Result<(), Error> {
+        let debt = self
+            .0
+            .get_mut(usize::from(device))
+            .ok_or(Error::InvalidOrigin)?;
+        *debt = capacity.checked_sub(posted).ok_or(Error::InvalidRefill)?;
+        Ok(())
+    }
+
     /// Pay off only the number of descriptors actually published.
     ///
     /// # Errors

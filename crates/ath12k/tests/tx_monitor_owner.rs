@@ -8,9 +8,6 @@ use std::{
 };
 use wireless_ath12k::{
     monitor::Buffer,
-    platform_lifecycle::{
-        DevicesDrained, GroupDrained, Inventory, Ops, Quiesced, Recovery, Shutdown,
-    },
     rx_wire::Window,
     srng::{Destination, DestinationIo, Geometry, RemoteIo, Slot as RingSlot, Source, SourceIo},
     transport::BootIdentity,
@@ -19,6 +16,9 @@ use wireless_ath12k::{
         owner::{self, Error, Event, PollError, Pool, RefillStop, Slot},
     },
 };
+
+#[path = "support/quiescence.rs"]
+mod quiescence;
 
 const BOOT: BootIdentity = BootIdentity {
     device: NonZeroU64::MIN,
@@ -135,32 +135,8 @@ fn wire(cookie: u64, flags: u32) -> [u8; 16] {
     bytes
 }
 
-#[derive(Default)]
-struct Fence;
-impl Ops for Fence {
-    type Error = ();
-    fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), ()> {
-        Ok(())
-    }
-    fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), ()> {
-        Ok(())
-    }
-    fn drain_group(&mut self, _: &DevicesDrained<'_>) -> Result<(), ()> {
-        Ok(())
-    }
-    fn release(&mut self, _: BootIdentity, _: &GroupDrained<'_>) -> Result<(), ()> {
-        Ok(())
-    }
-}
-fn fenced(boot: BootIdentity) -> Result<Recovery, String> {
-    let mut recovery = Recovery::new(&check(Inventory::new(&[Some(boot), None, None]))?);
-    while recovery.quiesced().is_none() {
-        check(recovery.advance(&mut Fence))?;
-    }
-    Ok(recovery)
-}
 fn drain(pool: Owner<'_>) -> Result<(), String> {
-    let fence = fenced(BOOT)?;
+    let fence = check(quiescence::fenced(BOOT))?;
     drop(check(pool.drain(fence.quiesced().ok_or("fence")?, drop))?);
     Ok(())
 }
@@ -273,7 +249,7 @@ fn source_consumption_and_backpressure_do_not_release_a_buffer() -> Result<(), S
         Some(RefillStop::State(Error::Inactive))
     );
 
-    let foreign = fenced(OTHER)?;
+    let foreign = check(quiescence::fenced(OTHER))?;
     let Err(error) = pool.drain(foreign.quiesced().ok_or("foreign fence")?, drop) else {
         return Err("foreign fence accepted".into());
     };

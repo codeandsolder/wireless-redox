@@ -644,6 +644,19 @@ fn multipart_delivery_retries_without_missing_or_duplicate_records() -> TestResu
     Ok(())
 }
 
+fn ap_start_message(head: &[u8]) -> TestResult<Vec<u8>> {
+    message(u::NL80211_CMD_START_AP, |a| {
+        index(a)?;
+        a.u32(u::NL80211_ATTR_BEACON_INTERVAL, 100)?;
+        a.u32(u::NL80211_ATTR_DTIM_PERIOD, 2)?;
+        a.push(u::NL80211_ATTR_BEACON_HEAD, head)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")?;
+        a.u32(u::NL80211_ATTR_WIPHY_FREQ, 5180)?;
+        a.u32(u::NL80211_ATTR_CHANNEL_WIDTH, 3)?;
+        a.u32(u::NL80211_ATTR_CENTER_FREQ1, 5210)
+    })
+}
+
 #[test]
 fn ap_start_and_channel_validation() -> TestResult {
     let mut authority = authority()?;
@@ -652,16 +665,7 @@ fn ap_start_and_channel_validation() -> TestResult {
     let mut frontend = Frontend::new(target.id().wiphy());
     let ctx = context();
     let head = advertisement(MAC, b"test", false)?;
-    let start = message(u::NL80211_CMD_START_AP, |a| {
-        index(a)?;
-        a.u32(u::NL80211_ATTR_BEACON_INTERVAL, 100)?;
-        a.u32(u::NL80211_ATTR_DTIM_PERIOD, 2)?;
-        a.push(u::NL80211_ATTR_BEACON_HEAD, &head)?;
-        a.push(u::NL80211_ATTR_SSID, b"test")?;
-        a.u32(u::NL80211_ATTR_WIPHY_FREQ, 5180)?;
-        a.u32(u::NL80211_ATTR_CHANNEL_WIDTH, 3)?;
-        a.u32(u::NL80211_ATTR_CENTER_FREQ1, 5210)
-    })?;
+    let start = ap_start_message(&head)?;
     let Operation::StartAp(request) =
         checked(prepare(ctx, &start, 0, &registry, &frontend))?.operation
     else {
@@ -2432,6 +2436,70 @@ fn station_authorization_is_connection_wide_and_exact() -> TestResult {
 }
 
 #[test]
+fn station_mutation_preserves_wme_and_link_capabilities() -> TestResult {
+    use wireless_mac80211::ap::{AccessCategories, power_save::MaxService};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Ap)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mask = (1u32 << u::NL80211_STA_FLAG_WME) | (1 << u::NL80211_STA_FLAG_AUTHORIZED);
+    let set = 1u32 << u::NL80211_STA_FLAG_WME;
+    let flags = [mask.to_ne_bytes(), set.to_ne_bytes()].concat();
+    for command in [u::NL80211_CMD_NEW_STATION, u::NL80211_CMD_SET_STATION] {
+        let request = message(command, |a| {
+            index(a)?;
+            a.push(u::NL80211_ATTR_MAC, &PEER)?;
+            if command == u::NL80211_CMD_NEW_STATION {
+                a.u16(u::NL80211_ATTR_STA_AID, 23)?;
+                a.u16(u::NL80211_ATTR_STA_LISTEN_INTERVAL, 7)?;
+                a.push(u::NL80211_ATTR_STA_SUPPORTED_RATES, &[12, 24, 48])?;
+            }
+            a.push(u::NL80211_ATTR_STA_FLAGS2, &flags)?;
+            a.push(u::NL80211_ATTR_HE_6GHZ_CAPABILITY, &[0x35, 0x12])?;
+            a.u8(u::NL80211_ATTR_OPMODE_NOTIF, 0x21)?;
+            a.nest(u::NL80211_ATTR_STA_WME, |wme| {
+                wme.u8(u::NL80211_STA_WME_UAPSD_QUEUES, 5)?;
+                wme.u8(u::NL80211_STA_WME_MAX_SP, 3)
+            })
+        })?;
+        let (Operation::NewStation(_, peer) | Operation::SetStation(_, peer)) =
+            checked(prepare(context(), &request, 0, &registry, &frontend))?.operation
+        else {
+            return Err("station mutation".into());
+        };
+        assert_eq!(peer.flag(u::NL80211_STA_FLAG_WME), Some(true));
+        assert_eq!(peer.flag(u::NL80211_STA_FLAG_AUTHORIZED), Some(false));
+        assert_eq!(peer.flag(u::NL80211_STA_FLAG_MFP), None);
+        if command == u::NL80211_CMD_NEW_STATION {
+            assert_eq!(peer.flag(u::NL80211_STA_FLAG_AUTHENTICATED), Some(true));
+            assert_eq!(peer.flag(u::NL80211_STA_FLAG_ASSOCIATED), Some(true));
+        } else {
+            assert_eq!(peer.flag(u::NL80211_STA_FLAG_ASSOCIATED), None);
+        }
+        assert_eq!(peer.he_6ghz, Some(0x1235));
+        assert_eq!(peer.operating_mode, Some(0x21));
+        let wme = peer.wme.ok_or("lost WME")?;
+        assert_eq!(wme.delivery, checked(AccessCategories::new(5))?);
+        assert_eq!(wme.max_service, MaxService::Six);
+    }
+    for (queues, max_sp) in [(16, 0), (0, 4)] {
+        let request = message(u::NL80211_CMD_SET_STATION, |a| {
+            index(a)?;
+            a.push(u::NL80211_ATTR_MAC, &PEER)?;
+            a.nest(u::NL80211_ATTR_STA_WME, |wme| {
+                wme.u8(u::NL80211_STA_WME_UAPSD_QUEUES, queues)?;
+                wme.u8(u::NL80211_STA_WME_MAX_SP, max_sp)
+            })
+        })?;
+        assert_eq!(
+            error(prepare(context(), &request, 0, &registry, &frontend)),
+            Some(-22)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn association_protection_uses_exact_ap_and_station_rsn() -> TestResult {
     use wireless_cfg80211::runtime::connection::ManagementProtection;
     use wireless_ieee80211::security::rsn::Rsn;
@@ -2479,8 +2547,8 @@ fn association_protection_uses_exact_ap_and_station_rsn() -> TestResult {
         }
     );
     let parsed = checked(Rsn::from_ies(&sta))?.ok_or("rsn")?;
-    assert_eq!(parsed.management, 0x000f_ac06);
-    assert_eq!(parsed.pairwise.iter().collect::<Vec<_>>(), [0x000f_ac04]);
+    assert_eq!(parsed.management_cipher(), 0x000f_ac06);
+    assert_eq!(parsed.pairwise_suites().collect::<Vec<_>>(), [0x000f_ac04]);
     assert!(parsed.capable() && !parsed.required());
     sta[20] = 0;
     assert!(ManagementProtection::negotiate(request.crypto, limits, &ap, &sta).is_err());
@@ -2512,6 +2580,73 @@ fn association_protection_uses_exact_ap_and_station_rsn() -> TestResult {
     assert!(Rsn::from_ies(&sta).is_err());
     assert!(Rsn::parse(&[1, 0, 0]).is_err());
     assert!(Rsn::parse(&[2, 0]).is_err());
+    Ok(())
+}
+
+#[test]
+fn retained_ap_command_preserves_original_beacon_bytes_and_sender_across_busy_phase() -> TestResult
+{
+    use wireless_cfg80211::runtime::{
+        ap,
+        connection::{Decode, Transport},
+    };
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Ap)?;
+    let mut frontend = Frontend::new(target.id().wiphy());
+    let transport = Transport {
+        context: context(),
+        features: Features::default(),
+        flags: 0,
+    };
+    let head = advertisement(MAC, b"test", false)?;
+    let mut buffer = Some(ap_start_message(&head)?);
+    let allocation = buffer.as_ref().ok_or("buffer")?.as_ptr();
+    let mut scratch = [0; INDEX_LEN];
+    let request = checked(ap::Request::accept(
+        &mut buffer,
+        transport,
+        &registry,
+        &frontend,
+        &mut scratch,
+    ))?;
+    assert!(buffer.is_none());
+    assert_eq!(request.target(), target);
+    assert_eq!(request.transport().context.socket, transport.context.socket);
+    assert_eq!(request.link(), LinkTarget::Legacy);
+
+    // Accepted work must decode the original immutable bytes even while
+    // its own lifecycle is busy. A new command is no longer admitted.
+    frontend.ap = ApState::Busy;
+    let mut decode = Decode {
+        limits: frontend.limits(target.id().wiphy()),
+        index: &mut scratch,
+    };
+    checked(request.with_command(&mut decode, |command| {
+        let ap::Command::Start(start) = command else {
+            return Err(Error::INVALID);
+        };
+        assert_eq!(start.beacon.head, Some(head.as_slice()));
+        assert_eq!(start.ssid, Some(&b"test"[..]));
+        assert_eq!(start.interval, 100);
+        assert_eq!(start.dtim, 2);
+        assert_eq!(start.channel.ok_or(Error::INVALID)?.center_khz(), 5_210_000);
+        Ok(())
+    }))?;
+    let original = request.into_buffer();
+    assert_eq!(original.as_ptr(), allocation);
+    assert_eq!(
+        error(prepare(context(), &original, 0, &registry, &frontend)),
+        Some(-16)
+    );
+
+    // Rejected admission leaves the exact original allocation intact.
+    let mut rejected = Some(original);
+    assert_eq!(
+        ap::Request::accept(&mut rejected, transport, &registry, &frontend, &mut scratch).err(),
+        Some(Error::BUSY)
+    );
+    assert_eq!(rejected.as_ref().ok_or("rejected")?.as_ptr(), allocation);
     Ok(())
 }
 
@@ -2606,5 +2741,69 @@ fn native_candidate_rejects_stronger_incompatible_security_before_selection() ->
     ap[19] = 2;
     ap[20] = 0; // same cipher/AKM, but no required management protection.
     assert!(Authentication::native_candidate(&request, limits, 0x11, &ap).is_err());
+    Ok(())
+}
+
+#[test]
+fn retained_beacon_update_and_stop_do_not_requalify_against_replacement_owner() -> TestResult {
+    use wireless_cfg80211::runtime::{
+        ap,
+        connection::{Decode, Transport},
+    };
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Ap)?;
+    let mut frontend = Frontend::new(target.id().wiphy());
+    frontend.ap = ApState::Running;
+    let transport = Transport {
+        context: context(),
+        features: Features::default(),
+        flags: 0,
+    };
+    let head = advertisement(MAC, b"replacement", false)?;
+    let mut update = Some(message(u::NL80211_CMD_SET_BEACON, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_BEACON_HEAD, &head)
+    })?);
+    let mut stop = Some(message(u::NL80211_CMD_STOP_AP, index)?);
+    let mut scratch = [0; INDEX_LEN];
+    let update = checked(ap::Request::accept(
+        &mut update,
+        transport,
+        &registry,
+        &frontend,
+        &mut scratch,
+    ))?;
+    let stop = checked(ap::Request::accept(
+        &mut stop,
+        transport,
+        &registry,
+        &frontend,
+        &mut scratch,
+    ))?;
+    let old = target.activation.ok_or("activation")?;
+    checked(registry.stop(old))?;
+    checked(registry.stopped_drained(old))?;
+    let replacement = checked(registry.start(target.id()))?;
+    checked(registry.publish_start(replacement))?;
+    assert_ne!(replacement, old);
+    assert_eq!(update.target().activation, Some(old));
+    assert_eq!(stop.target().activation, Some(old));
+    // Bytes can still be decoded, but neither request owns the replacement.
+    let mut decode = Decode {
+        limits: frontend.limits(target.id().wiphy()),
+        index: &mut scratch,
+    };
+    checked(update.with_command(&mut decode, |command| {
+        let ap::Command::Update(beacon) = command else {
+            return Err(Error::INVALID);
+        };
+        assert_eq!(beacon.head, Some(head.as_slice()));
+        Ok(())
+    }))?;
+    checked(stop.with_command(&mut decode, |command| {
+        assert!(matches!(command, ap::Command::Stop));
+        Ok(())
+    }))?;
     Ok(())
 }

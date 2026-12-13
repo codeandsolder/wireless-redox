@@ -6,10 +6,10 @@ use wireless_cfg80211::{
     dispatch::{Error, Socket},
     inventory::{
         Authority, FrequencyRange, Generations, Interface, InterfaceId, InterfaceRegistration,
-        Link, Profile, Radio, Registry, Selector, Wiphy, WiphyId,
+        Link, LinkNumber, LinkSpec, Profile, Radio, Registry, Selector, Wiphy, WiphyId,
         capability::{Common, Role},
     },
-    runtime::interface::{Owners, Record, Resource},
+    runtime::interface::{Admin, Owners, Record, Resource},
 };
 
 type Test<T = ()> = Result<T, Error>;
@@ -40,7 +40,7 @@ type Inventory = Authority<
     Profile<'static>,
     [Option<Wiphy<Profile<'static>>>; 2],
     [Option<Interface>; 4],
-    [Option<Link>; 0],
+    [Option<Link>; 4],
 >;
 type Table = Owners<u32, Box<u64>, Box<u64>, [Option<Record<u32, Box<u64>, Box<u64>>>; 1]>;
 
@@ -49,7 +49,7 @@ fn init() -> Test<(Inventory, WiphyId, Table)> {
         Generations::default(),
         [const { None }; 2],
         [const { None }; 4],
-        [],
+        [const { None }; 4],
     )?;
     let wiphy = {
         let mut r = inventory.registry();
@@ -349,5 +349,80 @@ fn independent_addresses_remain_owned_through_creation_change_and_retirement() -
     registry.cancel_interface(replacement)?;
     registry.cancel_interface(second)?;
     registry.cancel_interface(reuse)?;
+    Ok(())
+}
+
+#[test]
+fn administrative_host_join_does_not_release_original_link_or_physical_capacity() -> Test {
+    let (mut inventory, wiphy, _) = init()?;
+    let mut registry = inventory.registry();
+    let id = reserve(&mut registry, wiphy)?;
+    registry.bind_ifindex(NS, id, NonZeroU32::MIN)?;
+    registry.publish_interface(id)?;
+    let mut admin = Admin::new(id);
+
+    let active = admin.start(&mut registry)?;
+    let link = registry.reserve_link(
+        active,
+        LinkSpec {
+            number: LinkNumber::Legacy,
+            radio: RADIO,
+            address: [2, 0, 0, 0, 0, 1],
+            channel: None,
+            beacon_interval: None,
+        },
+    )?;
+    registry.publish_link(link)?;
+    admin.publish(&mut registry)?;
+    assert_eq!(registry.running(id)?, active);
+    assert!(!admin.host_joined());
+    assert_eq!(admin.start(&mut registry), Err(Error::BUSY));
+
+    admin.stop(&mut registry)?;
+    admin.stop(&mut registry)?;
+    registry.close_link(link)?;
+    assert!(!admin.finish(&mut registry, true)?);
+    admin.joined();
+    assert!(admin.can_finish());
+    assert!(!admin.finish(&mut registry, false)?);
+    assert!(!admin.finish(&mut registry, true)?);
+    assert_eq!(admin.activation(), Some(active));
+    assert_eq!(admin.start(&mut registry), Err(Error::BUSY));
+
+    registry.retire_link_drained(link)?;
+    assert!(!admin.finish(&mut registry, false)?);
+    assert!(admin.finish(&mut registry, true)?);
+    let next = admin.start(&mut registry)?;
+    assert_ne!(next, active);
+    // Unpublished rollback does not require a fictitious host join.
+    admin.stop(&mut registry)?;
+    assert!(admin.finish(&mut registry, true)?);
+    admin.close(&mut registry)?;
+    admin.close(&mut registry)?;
+    assert_eq!(admin.start(&mut registry), Err(Error::NO_DEVICE));
+    registry.retire_interface_drained(id)?;
+    Ok(())
+}
+
+#[test]
+fn interface_close_during_active_host_retains_original_activation_until_join() -> Test {
+    let (mut inventory, wiphy, _) = init()?;
+    let mut registry = inventory.registry();
+    let id = reserve(&mut registry, wiphy)?;
+    registry.bind_ifindex(NS, id, NonZeroU32::MIN)?;
+    registry.publish_interface(id)?;
+    let mut admin = Admin::new(id);
+    let active = admin.start(&mut registry)?;
+    admin.publish(&mut registry)?;
+    admin.close(&mut registry)?;
+    assert!(!resolve(&registry, id));
+    assert!(admin.closed());
+    assert_eq!(admin.activation(), Some(active));
+    assert!(!admin.finish(&mut registry, true)?);
+    admin.joined();
+    assert!(!admin.finish(&mut registry, false)?);
+    assert!(admin.finish(&mut registry, true)?);
+    assert_eq!(admin.start(&mut registry), Err(Error::NO_DEVICE));
+    registry.retire_interface_drained(id)?;
     Ok(())
 }

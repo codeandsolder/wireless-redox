@@ -254,7 +254,7 @@ where
                 .map_err(|_| dispatch::Error::PROTOCOL)?
                 .ok_or(dispatch::Error::PERMISSION)?;
             if !rsn.required()
-                || !rsn.akms.iter().any(|suite| {
+                || !rsn.akm_suites().any(|suite| {
                     !matches!(suite, 0x000f_ac02 | 0x000f_ac06) && limits.akms.contains(&suite)
                 })
             {
@@ -266,9 +266,7 @@ where
                     .ok_or(dispatch::Error::PERMISSION)?;
                 if !sta.capable()
                     || request.crypto.mfp == 0
-                    || sta
-                        .akms
-                        .iter()
+                    || sta.akm_suites()
                         .any(|suite| matches!(suite, 0x000f_ac02 | 0x000f_ac06))
                 {
                     return Err(dispatch::Error::PERMISSION);

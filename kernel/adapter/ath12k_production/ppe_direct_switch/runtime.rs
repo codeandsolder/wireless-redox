@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Process-context direct-switch owner and exact HIF/group handback.
 
-use super::super::super::{ce, datapath::Pools, datapath_group, packets, spt};
+use super::super::super::{
+    ce,
+    datapath::{Pools, ProducerPause},
+    datapath_group, packets, spt,
+};
 use super::super::Page;
 use super::GroupLease;
 use core::{
@@ -12,15 +16,17 @@ use kernel::{
     device::{Bound, Device},
     prelude::*,
     sync::Arc,
+    time::{ClockSource, Monotonic},
 };
 use wireless_ath12k::{
     dp_service::Pending,
+    htt::umac_recovery::{Completed, Stage, StagePermit},
     peer::{LinkId, Registry},
     platform_lifecycle::{GroupDrained, Quiesced},
     ppe_direct_switch::{
         self, AstProgress, AstSelection, AstTicket, DrainMode, GroupFence, InitialIndices,
-        OperationError, Owner, Phase, Port, PortSlot, Profile, RefillEntry, RefillProgress, Rings,
-        TxBinding, TxPoll, TxRecord, VP_COUNT,
+        OperationError, Owner, Phase, Port, PortSlot, Profile, RecoveryBackend, RefillEntry,
+        RefillProgress, Rings, TxBinding, TxPoll, TxRecord, VP_COUNT,
         peer_route::{ClosingPorts, RoutePort},
         wlan_control::Halt,
     },
@@ -79,6 +85,7 @@ enum Access<'a> {
 pub(in super::super::super) struct Service<'a> {
     access: Access<'a>,
     routes: &'a mut dyn RouteControl,
+    recovery: Option<(&'a StagePermit, &'a ProducerPause)>,
 }
 
 impl<'a> Service<'a> {
@@ -92,7 +99,42 @@ impl<'a> Service<'a> {
         Self {
             access: Access::Live(mapping),
             routes,
+            recovery: None,
         }
+    }
+
+    /// Lend the actual original group pause and exact pending recovery stage.
+    ///
+    /// # Safety
+    /// Caller holds both original powered mappings and route serialization.
+    /// Both physical members and external producers are excluded. The
+    /// software pause alone does not establish that fact. For reconstruction
+    /// and refill, all original shared RX/completion owners must also be
+    /// reconciled; for post-reset-complete both physical ring and peer
+    /// restorations must be joined. No ordinary ingress may reopen here.
+    pub(in super::super::super) unsafe fn for_recovery(
+        mapping: &'a ce::Mapping,
+        routes: &'a mut dyn RouteControl,
+        permit: &'a StagePermit,
+        pause: &'a ProducerPause,
+    ) -> Self {
+        Self {
+            access: Access::Live(mapping),
+            routes,
+            recovery: Some((permit, pause)),
+        }
+    }
+
+    fn recovery_scope(&self, permit: &StagePermit, stage: Stage) -> Result<&ProducerPause> {
+        let (original, pause) = self.recovery.ok_or(EINVAL)?;
+        if !core::ptr::eq(original, permit) || permit.stage() != stage {
+            return Err(EINVAL);
+        }
+        let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EIO)?;
+        if now >= permit.deadline_ns() {
+            return Err(ETIMEDOUT);
+        }
+        Ok(pause)
     }
 
     /// # Safety
@@ -107,6 +149,7 @@ impl<'a> Service<'a> {
         Self {
             access: Access::Reset(proof),
             routes,
+            recovery: None,
         }
     }
 }
@@ -378,6 +421,40 @@ impl wireless_ath12k::ppe_direct_switch::Backend for NodeBackend {
     }
 }
 
+impl RecoveryBackend for NodeBackend {
+    fn recover(
+        &mut self,
+        service: &mut Service<'_>,
+        permit: &StagePermit,
+    ) -> Result<InitialIndices> {
+        service.recovery_scope(permit, Stage::PostResetStart)?;
+        let mapping = self.live_mapping(service)?;
+        if permit.setup().boot() != self.identity.wlan || !service.routes.fenced()? {
+            return Err(EBUSY);
+        }
+        // SAFETY: the retained recovery service binds both original
+        // physical exclusions and the shared RX reconciliation; the
+        // portable owner joined its dedicated packet pool.
+        let result = unsafe { self.lease.recover_edma(mapping, permit.serial()) }?;
+        service.recovery_scope(permit, Stage::PostResetStart)?;
+        Ok(result)
+    }
+
+    fn restart(&mut self, service: &mut Service<'_>, permit: &StagePermit) -> Result {
+        service.recovery_scope(permit, Stage::PostResetComplete)?;
+        let mapping = self.live_mapping(service)?;
+        if permit.setup().boot() != self.identity.wlan || !service.routes.fenced()? {
+            return Err(EBUSY);
+        }
+        // SAFETY: exact paired stage and complete original reconstruction.
+        // The runtime has filled the original RXFILL ring and routes
+        // remain excluded until the actual final paired readmission.
+        unsafe { self.lease.restart_edma(mapping, permit.serial()) }?;
+        service.recovery_scope(permit, Stage::PostResetComplete)?;
+        Ok(())
+    }
+}
+
 impl wireless_ath12k::ppe_direct_switch::RefillBackend<Page> for NodeBackend {
     fn allocate_tx(
         &mut self,
@@ -562,20 +639,37 @@ impl Runtime {
         if owner.phase() != Phase::Registered {
             return Err(EBUSY);
         }
-        let remaining = self.target.checked_sub(self.prefill).ok_or(EINVAL)?;
+        Self::prime_retained(
+            owner,
+            &mut self.scratch,
+            self.offset,
+            self.length,
+            &mut self.prefill,
+            self.target,
+        )
+    }
+
+    fn prime_retained(
+        owner: &mut NativeOwner,
+        scratch: &mut [Option<packets::PpeBuffer>],
+        offset: u16,
+        length: NonZeroU16,
+        prefill: &mut usize,
+        target: usize,
+    ) -> Result<Pending> {
+        let remaining = target.checked_sub(*prefill).ok_or(EINVAL)?;
         if remaining == 0 {
             return Ok(Pending::Idle);
         }
-        let count = remaining.min(self.scratch.len());
-        let progress =
-            Self::replenish(owner, &mut self.scratch[..count], self.offset, self.length)?;
+        let count = remaining.min(scratch.len());
+        let progress = Self::replenish(owner, &mut scratch[..count], offset, length)?;
         if progress.offered == 0 {
             // No producer is active yet; the registered ring should
             // have exactly the remaining usable capacity.
             return Err(EIO);
         }
-        self.prefill += progress.published;
-        Ok(if self.prefill == self.target {
+        *prefill += progress.published;
+        Ok(if *prefill == target {
             Pending::Idle
         } else if progress.shortage() {
             Pending::Deferred
@@ -594,6 +688,109 @@ impl Runtime {
             .ok_or(EINVAL)?
             .start(service)
             .map_err(operation_error)
+    }
+
+    fn check_recovery(&self, service: &Service<'_>, permit: &StagePermit, stage: Stage) -> Result {
+        let pause = service.recovery_scope(permit, stage)?;
+        if service.routes.identity() != self.identity
+            || permit.setup().boot() != self.identity.wlan
+            || !self
+                .pools
+                .routing()
+                .inventory()
+                .contains(permit.peer().boot())
+            || !pause.owns_ppe_pause(&self.pools)
+        {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    /// Reconcile the original dedicated TX cohort without rebasing rings.
+    /// Both physical producer exclusions must be held; the shared RX
+    /// owner is reconciled after this operation joins on both members.
+    #[inline(never)]
+    pub(in super::super::super) fn reconcile_recovery_tx(
+        &mut self,
+        service: &mut Service<'_>,
+        permit: &StagePermit,
+    ) -> Result<bool> {
+        self.check_recovery(service, permit, Stage::PostResetStart)?;
+        let owner = self.owner.as_mut().ok_or(EINVAL)?;
+        let joined = owner
+            .reconcile_recovery_tx(service, permit, self.scratch.len(), |packet| {
+                drop(packet);
+                Ok(())
+            })
+            .map_err(operation_error)?;
+        service.recovery_scope(permit, Stage::PostResetStart)?;
+        Ok(joined)
+    }
+
+    /// Rebuild the same node once both native RX and completion owners
+    /// have reconciled. The paired stage retains the original fence.
+    pub(in super::super::super) fn restore_recovery(
+        &mut self,
+        service: &mut Service<'_>,
+        permit: &StagePermit,
+    ) -> Result {
+        self.check_recovery(service, permit, Stage::PostResetStart)?;
+        self.owner
+            .as_mut()
+            .ok_or(EINVAL)?
+            .restore_recovery(service, permit)
+            .map_err(operation_error)?;
+        service.recovery_scope(permit, Stage::PostResetStart)?;
+        self.prefill = 0;
+        Ok(())
+    }
+
+    /// Prime bounded prefixes under the original joined pause rather
+    /// than attempting to reacquire ordinary producer admission.
+    pub(in super::super::super) fn prime_recovery(
+        &mut self,
+        service: &Service<'_>,
+        permit: &StagePermit,
+    ) -> Result<Pending> {
+        self.check_recovery(service, permit, Stage::PostResetStart)?;
+        let owner = self.owner.as_mut().ok_or(EINVAL)?;
+        if !owner.recovery_prepared(permit) {
+            return Err(EBUSY);
+        }
+        Self::prime_retained(
+            owner,
+            &mut self.scratch,
+            self.offset,
+            self.length,
+            &mut self.prefill,
+            self.target,
+        )
+    }
+
+    /// Restart both engines without readmitting ordinary route/packet
+    /// operations before the final two firmware ACKs have been consumed.
+    pub(in super::super::super) fn restart_recovery(
+        &mut self,
+        service: &mut Service<'_>,
+        permit: &StagePermit,
+    ) -> Result {
+        self.check_recovery(service, permit, Stage::PostResetComplete)?;
+        if self.prefill != self.target {
+            return Err(EBUSY);
+        }
+        self.owner
+            .as_mut()
+            .ok_or(EINVAL)?
+            .restart(service, permit)
+            .map_err(operation_error)
+    }
+
+    pub(in super::super::super) fn readmit_recovery(&mut self, completed: Completed) -> Result {
+        self.owner
+            .as_mut()
+            .ok_or(EINVAL)?
+            .readmit(completed)
+            .map_err(|error| operation_error(OperationError::Local(error)))
     }
 
     /// Poll the original shared cursor exchange, both terminal streams

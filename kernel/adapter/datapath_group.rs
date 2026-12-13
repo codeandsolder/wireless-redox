@@ -13,6 +13,7 @@ use wireless_ath12k::{
     platform_lifecycle::{Admission, DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
     runtime_start, rx_route,
     transport::{BootIdentity, HttVersion, RadioReady},
+    wmi_mlo_setup,
 };
 
 use super::{
@@ -31,6 +32,14 @@ struct PpeNode {
     lease: Option<GroupLease>,
 }
 
+// A failed QMI-to-MLO derivation must not be interpreted as a group
+// for which MLO is explicitly disabled.
+enum MloStartup {
+    Unconfigured,
+    Disabled,
+    Required(wmi_mlo_setup::Group),
+}
+
 pub(super) struct Group {
     inventory: Inventory,
     admission: Arc<Admission>,
@@ -41,6 +50,7 @@ pub(super) struct Group {
     cookies: Option<KBox<spt::ArmedGroup>>,
     ready: [Option<peer::Member>; MAX_DEVICES],
     installed: bool,
+    mlo: MloStartup,
     links: rx_route::Links,
     routing: Option<Arc<Routing>>,
     origins: KVec<OriginOwners>,
@@ -73,6 +83,7 @@ impl Group {
                 cookies: None,
                 ready: [None; MAX_DEVICES],
                 installed: false,
+                mlo: MloStartup::Unconfigured,
                 links: rx_route::Links::new(inventory),
                 routing: None,
                 origins,
@@ -88,14 +99,58 @@ impl Group {
         self.peers.same_group(peers)
     }
 
-    pub(super) fn milestones(&self) -> (bool, bool, bool, bool, runtime_start::Stage) {
+    pub(super) fn milestones(
+        &self,
+    ) -> (
+        bool,
+        bool,
+        bool,
+        bool,
+        runtime_start::Stage,
+        Option<wmi_mlo_setup::Phase>,
+    ) {
         (
             self.cookies().is_some(),
             self.installed,
             self.pools.is_some(),
             self.primed,
             self.runtime.stage(),
+            match &self.mlo {
+                MloStartup::Required(group) => Some(group.phase()),
+                MloStartup::Disabled | MloStartup::Unconfigured => None,
+            },
         )
+    }
+
+    /// Called once when the original QMI capability barrier seals.
+    pub(super) fn configure_mlo(
+        &mut self,
+        group: Option<wmi_mlo_setup::Group>,
+    ) -> core::result::Result<(), wireless_ath12k::qmi_group::Error> {
+        if self.mlo_configured() {
+            return Err(wireless_ath12k::qmi_group::Error::ConflictingObservation);
+        }
+        self.mlo = group.map_or(MloStartup::Disabled, MloStartup::Required);
+        Ok(())
+    }
+
+    pub(super) fn mlo_configured(&self) -> bool {
+        !matches!(self.mlo, MloStartup::Unconfigured)
+    }
+
+    pub(super) fn mlo(&mut self) -> Option<&mut wmi_mlo_setup::Group> {
+        match &mut self.mlo {
+            MloStartup::Required(group) => Some(group),
+            MloStartup::Disabled | MloStartup::Unconfigured => None,
+        }
+    }
+
+    pub(super) fn mlo_complete(&self) -> bool {
+        match &self.mlo {
+            MloStartup::Unconfigured => false,
+            MloStartup::Disabled => true,
+            MloStartup::Required(group) => group.phase() == wmi_mlo_setup::Phase::Published,
+        }
     }
 
     pub(super) fn index(&self, boot: BootIdentity) -> Result<u8> {
@@ -269,11 +324,25 @@ impl Group {
             || self.cookies().is_none()
             || self.ready[index].is_some()
             || self.installed
+            || !self.mlo_configured()
         {
             return Err(EINVAL);
         }
         let member = peer::Member::from_ready(&radio).map_err(|_| EINVAL)?;
         self.links.observe(radio.plan()).map_err(|_| EINVAL)?;
+        if let MloStartup::Required(group) = &mut self.mlo {
+            group
+                .observe(radio.radio(), radio.plan().radio().hw_link())
+                .map_err(|reason| {
+                    pr_warn!(
+                        "Wave7 MLO discovery rejected: {:?} radio={:?} link={}\n",
+                        reason,
+                        radio.radio(),
+                        radio.plan().radio().hw_link()
+                    );
+                    EINVAL
+                })?;
+        }
         self.ready[index] = Some(member);
         if self
             .inventory
@@ -301,7 +370,7 @@ impl Group {
         &mut self,
         boot: BootIdentity,
     ) -> Result<(&spt::ArmedGroup, &mut OriginOwners)> {
-        if !self.installed || self.pools.is_some() {
+        if !self.installed || !self.mlo_complete() || self.pools.is_some() {
             return Err(EBUSY);
         }
         let index = usize::from(self.index(boot)?);

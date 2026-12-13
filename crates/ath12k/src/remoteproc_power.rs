@@ -36,6 +36,94 @@ impl Snapshot {
     }
 }
 
+/// Coherent child/root state while both original remoteproc locks are held.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PairSnapshot {
+    /// Original child processor.
+    pub child: Snapshot,
+    /// Original shared root processor.
+    pub root: Snapshot,
+    /// Linux child crash counter.
+    pub child_crashes: u32,
+    /// Linux shared-root crash counter.
+    pub root_crashes: u32,
+}
+
+/// A powered peripheral operation could not be tied to the original epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EpochError {
+    /// Either processor has incompatible state or reference ownership.
+    State,
+    /// A reported crash invalidated the original processor epoch.
+    Changed,
+}
+
+/// Crash-counter baseline captured before the first group boot.
+///
+/// The original processor references must remain exclusively managed.
+/// These counters detect Linux-reported crashes, not arbitrary hardware
+/// faults or an out-of-contract external power transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Epoch {
+    child_crashes: u32,
+    root_crashes: u32,
+}
+
+impl Epoch {
+    /// Capture the initial child and root counters before either is started.
+    ///
+    /// # Errors
+    /// Requires both original processors offline with zero power references.
+    pub const fn prepare(pair: PairSnapshot) -> Result<Self, EpochError> {
+        if !pair.child.offline() || !pair.root.offline() {
+            return Err(EpochError::State);
+        }
+        Ok(Self {
+            child_crashes: pair.child_crashes,
+            root_crashes: pair.root_crashes,
+        })
+    }
+
+    /// Check the same original epoch under the paired processor locks.
+    ///
+    /// # Errors
+    /// Rejects unowned, stopped or crashed processors, and a changed
+    /// crash count even if Linux has already restarted the processor.
+    pub const fn powered(self, pair: PairSnapshot) -> Result<(), EpochError> {
+        if pair.child_crashes != self.child_crashes || pair.root_crashes != self.root_crashes {
+            return Err(EpochError::Changed);
+        }
+        if pair.child.references != 1
+            || !matches!(pair.child.state, State::Running)
+            || pair.root.references == 0
+            || !matches!(pair.root.state, State::Running)
+        {
+            return Err(EpochError::State);
+        }
+        Ok(())
+    }
+
+    /// Verify both original members under a common root transition lock.
+    ///
+    /// # Errors
+    /// Requires exactly two owned child references to the original root
+    /// and rejects a recovered, unowned or independently stopped member.
+    /// The caller verifies the two child handles are distinct and actually
+    /// share the same root object.
+    pub fn powered_group(epochs: [Self; 2], pairs: [PairSnapshot; 2]) -> Result<(), EpochError> {
+        for (epoch, pair) in epochs.into_iter().zip(pairs) {
+            epoch.powered(pair)?;
+        }
+        if pairs[0].root != pairs[1].root
+            || pairs[0].root.references != 2
+            || pairs[0].root_crashes != pairs[1].root_crashes
+        {
+            return Err(EpochError::State);
+        }
+        Ok(())
+    }
+}
+
 /// Original child processor operations, serialized by the platform owner.
 pub trait Io {
     /// Linux or platform operation failure.
@@ -191,7 +279,7 @@ impl RootWatch {
     const NEW: u8 = 0;
     const ARMED: u8 = 1;
     const INVALIDATED: u8 = 2;
-    const CLOSED: u8 = 3;
+    const CLOSED: u8 = 4;
 
     /// Allocate a private, initially inactive root watcher.
     #[must_use = "retain through notifier unregister and callback join"]
@@ -216,7 +304,15 @@ impl RootWatch {
     /// stopping firmware. The recovery owner closes group admission.
     pub fn close(&self) {
         use core::sync::atomic::Ordering;
-        self.state.store(Self::CLOSED, Ordering::Release);
+        self.state.fetch_or(Self::CLOSED, Ordering::AcqRel);
+    }
+
+    /// A shutdown invalidated this epoch, including a notification that
+    /// arrived after scheduling was closed but before unregister joined.
+    #[must_use = "reject a shutdown-invalidated original processor epoch"]
+    pub fn invalidated(&self) -> bool {
+        use core::sync::atomic::Ordering;
+        self.state.load(Ordering::Acquire) & Self::INVALIDATED != 0
     }
 
     /// A shutdown event invalidates the original epoch exactly once.
@@ -231,14 +327,16 @@ impl RootWatch {
         if !matches!(event, RootEvent::BeforeShutdown | RootEvent::AfterShutdown) {
             return None;
         }
-        self.state
-            .compare_exchange(
-                Self::ARMED,
-                Self::INVALIDATED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+        let prior = self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & Self::ARMED != 0 && state & Self::INVALIDATED == 0)
+                    .then_some(state | Self::INVALIDATED)
+            })
             .ok()?;
+        if prior & Self::CLOSED != 0 {
+            return None;
+        }
         admission.close();
         Some(self.boot)
     }

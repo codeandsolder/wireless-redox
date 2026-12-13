@@ -1,0 +1,10 @@
+wave7-group: fw-tqm-sample member=c000000.wifi phase=0 valid=1 control=00000009 prefetch=00000008 states=00000000:00000000:00000000:00000000 ns=5323188665871
+wave7-group: fw-tqm-sample member=soc@0:wifi phase=0 valid=1 control=00000009 prefetch=00000008 states=00000000:00000000:00000000:00000000 ns=5323198083204
+wave7-group: fw-tqm-sample member=c000000.wifi phase=1 valid=1 control=00000009 prefetch=00000008 states=00000000:00000000:00000000:00000000 ns=5323233797163
+wave7-group: fw-tqm-sample member=soc@0:wifi phase=1 valid=1 control=00000009 prefetch=00000008 states=00000000:00000000:00000000:00000000 ns=5323255704079
+wave7-group: fw-tqm-sample member=c000000.wifi phase=2 valid=1 control=00000009 prefetch=00000008 states=00000000:00000000:00000000:00000000 ns=5323289694121
+wave7-group: fw-tqm-sample member=soc@0:wifi phase=2 valid=1 control=00000009 prefetch=00000008 states=00000000:00000000:00000000:00000000 ns=5323295892954
+wave7-group: fw-tqm-sample member=c000000.wifi phase=3 valid=1 control=00000009 prefetch=00000008 states=00000000:00000000:00000000:00000000 ns=5324083025663
+wave7-group: fw-tqm-sample member=soc@0:wifi phase=3 valid=1 control=00000009 prefetch=00000008 states=00000000:00000000:00000000:00000000 ns=5324089716080
+wave7-group: fw-tqm-sample member=c000000.wifi phase=4 valid=1 control=00000009 prefetch=00000008 states=00000000:00000000:00000000:00000000 ns=5324492634997
+wave7-group: fw-tqm-sample member=soc@0:wifi phase=4 valid=1 control=00000009 prefetch=00000008 states=00000000:00000000:00000000:00000000 ns=5324501334247

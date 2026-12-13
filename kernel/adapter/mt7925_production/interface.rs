@@ -258,14 +258,7 @@ impl<P: Frontend, T: Transmit> Creation<P, T> {
         {
             return Err(dispatch::Error::UNSUPPORTED);
         }
-        let bytes = config.name.ok_or(dispatch::Error::INVALID)?;
-        let mut name = [0; 16];
-        if bytes.is_empty() || bytes.len() >= name.len() || bytes.contains(&0) {
-            return Err(dispatch::Error::INVALID);
-        }
-        name.get_mut(..bytes.len())
-            .ok_or(dispatch::Error::INVALID)?
-            .copy_from_slice(bytes);
+        let name = native_netdev::requested_name(config.name)?;
         let address =
             registry.unique_interface_address(wiphy, profile.hardware().mac(), config.address)?;
         let id = owners::reserve_interface(
@@ -347,9 +340,7 @@ impl<P: Frontend, T: Transmit> Creation<P, T> {
             self.net.clone(),
             timing,
         )?);
-        let end = self.name.iter().position(|byte| *byte == 0).ok_or(EINVAL)?;
-        let name =
-            CStr::from_bytes_with_nul(self.name.get(..=end).ok_or(EINVAL)?).map_err(|_| EINVAL)?;
+        let name = native_netdev::name_cstr(&self.name)?;
         // SAFETY: private child, exact original registration and parent,
         // outside all owner locks as required by the caller.
         unsafe {

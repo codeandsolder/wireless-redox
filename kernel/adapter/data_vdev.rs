@@ -35,6 +35,10 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
+    pub(crate) const fn activation(self) -> Activation {
+        self.activation
+    }
+
     pub(crate) const fn target(self) -> VifTarget {
         self.target
     }
@@ -55,7 +59,7 @@ impl Binding {
         self.physical
     }
 
-    fn validate<P: ProfileSource>(&self, registry: &Registry<'_, P>) -> Result {
+    pub(crate) fn validate<P: ProfileSource>(&self, registry: &Registry<'_, P>) -> Result {
         let interface = self.activation.interface();
         let view = registry
             .resolve(
@@ -377,11 +381,11 @@ impl Owner {
     }
 
     /// Release process ownership only with original fenced group proof.
-    pub(crate) fn retire_fenced<P: htc::Protocol>(
+    pub(crate) fn retire_fenced(
         &mut self,
-        proof: &super::hif_start::Drained<'_, P>,
+        proof: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
     ) -> Result {
-        if proof.boot() != self.session.target().radio.boot {
+        if !proof.quiesced().contains(self.session.target().radio.boot) {
             return Err(EINVAL);
         }
         self.mapped = None;

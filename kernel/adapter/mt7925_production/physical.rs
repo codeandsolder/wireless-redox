@@ -19,7 +19,7 @@ use super::{
     DResult, Data, Device, Publication, Tx, Wake, deadline::DeadlineService, scan_service,
 };
 use crate::{
-    genl::{Net, Publisher, RequestBuffer},
+    genl::{Net, RequestBuffer},
     mt7925::ReceiveSink,
     mt7925_cqm, mt7925_device,
     mt7925_driver::{self, DeviceRetirement, Frontend, Live, Port},
@@ -27,10 +27,9 @@ use crate::{
     mt7925_service,
     mt7925_station::Stations,
     mt7925_wiphy::Published,
-    native_netdev,
+    native_netdev::{self, Admin},
     netdev::Endpoint,
     production_core::Core,
-    production_owners::Admin,
     production_rx::{self, Ingress, Receiver},
     production_status::{CoreSink, Signals},
     wireless_core::RfPolicy,
@@ -47,6 +46,7 @@ type StatusSink<H> = Arc<
     >,
 >;
 type Status<H> = Arc<terminal::Deferred<StatusSink<H>>>;
+
 pub(crate) type NativeDevice<H> = Device<
     Physical<H>,
     <H as Host>::Profile,
@@ -87,15 +87,12 @@ type NativePublication<H> = Publication<
     StatusSink<H>,
 >;
 
-/// A borrowed handle to the one module-owned family. The containing module
-/// initializes this before PCI registration and destroys it after all
-/// physical frontends have joined. The original Notifier is shared by
-/// the actual host registrations.
-pub(crate) struct Family<H: Host> {
-    pub(crate) core: FamilyCore<H>,
-    pub(crate) publisher: Publisher,
-    pub(crate) notifier: Arc<native_netdev::Notifier>,
-}
+/// Handles to the original shared native family and notifier.
+pub(crate) type Family<H> = super::super::family::Handles<
+    <H as Host>::Profile,
+    <H as Host>::Composite,
+    <H as Host>::Global,
+>;
 
 pub(crate) use super::boot::Initial;
 
