@@ -140,6 +140,29 @@ impl Owner {
             .map_err(|_| EINVAL)
     }
 
+    pub(super) fn reo_recovery_abort(
+        &mut self,
+        arena: &mut ce::ReoArena,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        receipt: &reo::RecoveryAbort<reo::Ticket>,
+    ) -> Result {
+        let allocation = receipt.aborted().owner.allocation();
+        let queue = (0..=16)
+            .filter_map(Tid::new)
+            .find(|tid| {
+                arena
+                    .queue(*tid)
+                    .is_some_and(|queue| queue.allocation().id() == allocation)
+            })
+            .and_then(|tid| arena.queue_mut(tid))
+            .ok_or(EINVAL)?;
+        self.tx
+            .abort_reo(queue, permit, receipt, now_ms())
+            .map_err(|_| EINVAL)?;
+        self.abort();
+        Ok(())
+    }
+
     #[inline(never)]
     fn publish<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Result<Progress> {
         let pending = self.mapped.as_mut().ok_or(EIO)?;

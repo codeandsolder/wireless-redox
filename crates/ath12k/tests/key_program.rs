@@ -651,3 +651,149 @@ fn duplicate_unrelated_and_changed_queue_inventories_are_rejected() -> TestResul
         Ok(())
     })
 }
+
+// The physical ring reconstruction is qualified separately in srng_restore.
+// This backend isolates transaction behavior using actual command/status
+// owners, real paired stage permits, and the original pending tickets.
+#[path = "support/umac_recovery.rs"]
+mod recovery_fixture;
+
+use wireless_ath12k::{
+    dp_hw::Role,
+    dp_poll,
+    htt::umac_recovery::{Stage, StagePermit},
+    srng::{Destination, DestinationIo, ResetIo},
+    srng_hw::restore::{Error as ResetError, Progress as ResetProgress},
+};
+
+impl DestinationIo for Io {
+    fn publish_tail(&mut self, _words: u32) {}
+}
+
+impl dp_poll::Io for Io {
+    type Error = &'static str;
+
+    fn read_entry(&mut self, _slot: Slot, _output: &mut [u8]) -> Result<(), Self::Error> {
+        Err("no hardware completion during recovery")
+    }
+}
+
+impl ResetIo<()> for Io {
+    type ResetError = core::convert::Infallible;
+
+    fn disable_for_recovery(
+        &mut self,
+        _: &StagePermit,
+        _: &(),
+    ) -> Result<u64, ResetError<Self::ResetError>> {
+        Ok(0)
+    }
+
+    fn restore_for_recovery(
+        &mut self,
+        _: &StagePermit,
+        _: u64,
+        _: &(),
+    ) -> Result<ResetProgress, ResetError<Self::ResetError>> {
+        Ok(ResetProgress::Restored)
+    }
+}
+
+fn recovery_status(boot: BootIdentity) -> Result<dp_poll::Worker<Io>, String> {
+    let geometry = check(Geometry::new(
+        3,
+        wireless_ath12k::reo_wire::STATUS_BYTES
+            .try_into()
+            .map_err(|_| "status size")?,
+    ))?;
+    check(dp_poll::Worker::new(
+        boot,
+        Role::ReoStatus,
+        &mut Some(Destination::new(geometry, Io::default())),
+    ))
+}
+
+#[test]
+fn same_boot_recovery_aborts_exact_key_tickets_without_publishing_key() -> TestResult {
+    with_station(|registry, station, links| {
+        let mut keys = Keys::new(
+            Scope::Pairwise {
+                peer: station.generation(),
+            },
+            false,
+        );
+        let op = stage(&mut keys)?;
+        let allocations = [
+            allocation(BOOT, NonZeroU64::MIN)?,
+            allocation(BOOT2, NonZeroU64::MIN)?,
+        ];
+        let mut queue_steps = allocations.map(QueueStep::new);
+        let mut link_steps = [None; 2];
+        let mut tx = check(Transaction::new(
+            registry,
+            station,
+            &mut keys,
+            op,
+            &mut link_steps,
+            &mut queue_steps,
+        ))?;
+        complete_links(&mut tx, links)?;
+        let mut queues = allocations.map(|allocation| Queue::new(allocation, ()));
+        let mut pa = [None, None, None];
+        let mut pb = [None, None, None];
+        let mut rings = [ring(BOOT, &mut pa)?, ring(BOOT2, &mut pb)?];
+        let mut statuses = [recovery_status(BOOT)?, recovery_status(BOOT2)?];
+        for (ring, queue) in rings.iter_mut().zip(&mut queues) {
+            check(tx.stage_reo(ring, queue, 0, write))?;
+            assert_eq!(ring.publish(), 1);
+        }
+
+        let clock = std::rc::Rc::new(std::cell::Cell::new(0));
+        recovery_fixture::run_recoveries([BOOT, BOOT2], &clock, 1, |permit| {
+            let index = usize::from(permit.setup().boot() == BOOT2);
+            match permit.stage() {
+                Stage::PreReset => (),
+                Stage::PostResetStart => {
+                    let ring = &mut rings[index];
+                    let status = &mut statuses[index];
+                    let ready = check(ring.disable_for_recovery(status, permit, &()))?;
+                    check(ring.restore_for_recovery(status, permit, ready, &()))?;
+                    let receipt =
+                        check(ring.next_recovery_abort(permit))?.ok_or("missing key receipt")?;
+                    let ticket = receipt.aborted().owner;
+                    assert!(ring.published_owner(&ticket));
+                    assert_eq!(
+                        tx.abort_reo(&mut queues[1 - index], permit, &receipt, 0),
+                        Err(Error::WrongStep),
+                    );
+                    check(tx.abort_reo(&mut queues[index], permit, &receipt, 0))?;
+                    assert!(ring.published_owner(&ticket));
+                    assert_eq!(queues[index].state(), State::ReplayFaulted);
+                    assert!(
+                        tx.abort_reo(&mut queues[index], permit, &receipt, 0)
+                            .is_err()
+                    );
+                    check(ring.acknowledge_recovery_abort(permit, &receipt))?;
+                    if index == 0 {
+                        assert_eq!(
+                            tx.finish(registry, &mut keys, &allocations),
+                            Err(Error::Pending)
+                        );
+                        assert_eq!(keys.live(0), None);
+                    }
+                }
+                Stage::PostResetComplete => {
+                    check(rings[index].resume_after_recovery(permit))?;
+                }
+            }
+            Ok(true)
+        })?;
+        assert_eq!(
+            check(tx.finish(registry, &mut keys, &allocations))?,
+            Outcome::Unknown
+        );
+        assert_eq!(keys.live(0), None);
+        assert_eq!(check(keys.phase(op.identity()))?, Phase::Faulted);
+        Ok(())
+    })
+}

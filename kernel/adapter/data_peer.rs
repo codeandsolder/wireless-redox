@@ -3,6 +3,11 @@
 //! The frontend holds its original shared MAC peer and VDEV serialization.
 //! Do not wait for firmware, or acquire a process lock, inside group ingress.
 
+#[path = "data_peer/ba.rs"]
+pub(crate) mod ba;
+#[path = "data_peer/recovery.rs"]
+mod recovery;
+
 use kernel::prelude::*;
 use wireless_ath12k::{
     peer::{self, Command, Phase, Resolved, Single, Snapshot, Ticket},
@@ -92,6 +97,7 @@ pub(crate) struct Owner {
     awaiting: Option<(Ticket, u64)>,
     queues: Option<KBox<ce::ReoArena>>,
     key: Option<KBox<super::data_key::Owner>>,
+    ba: Option<ba::Pending>,
     closing: bool,
     drained: bool,
     retired: bool,
@@ -159,6 +165,7 @@ impl Owner {
             awaiting: None,
             queues: None,
             key: None,
+            ba: None,
             closing: false,
             drained: false,
             retired: false,
@@ -337,7 +344,7 @@ impl Owner {
         if state.busy {
             return Ok(retry());
         }
-        if self.key.is_some() {
+        if self.key.is_some() || self.ba.is_some() {
             return Ok(retry());
         }
         if self.closing {
@@ -465,6 +472,7 @@ impl Owner {
     pub(crate) unsafe fn drained<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Result {
         if !self.closing
             || self.key.is_some()
+            || self.ba.is_some()
             || !matches!(self.snapshot(runtime)?.phase, Phase::Mapped | Phase::Live)
             || self.mapped.is_some()
             || self.unmapped.is_some()
@@ -499,6 +507,7 @@ impl Owner {
         use wireless_mac80211::rx_security::{Phase, Scope};
         self.check_boot(runtime)?;
         if self.key.is_some()
+            || self.ba.is_some()
             || self.drained
             || self.retired
             || self.mapped.is_some()
@@ -593,6 +602,12 @@ impl Owner {
                 .ok_or(ENODEV)?
                 .reo_complete(self.queues.as_deref_mut().ok_or(ENODEV)?, completion);
         }
+        if matches!(
+            completion.owner.operation(),
+            reo::Operation::ConfigureBlockAck { .. } | reo::Operation::ObserveBlockAck { .. }
+        ) {
+            return self.ba_complete(completion);
+        }
         if !self.drained {
             return Err(EBUSY);
         }
@@ -641,6 +656,7 @@ impl Owner {
         self.mapped = None;
         self.unmapped = None;
         self.awaiting = None;
+        self.ba = None;
         if let Some(queues) = self.queues.as_deref_mut() {
             drop(
                 queues

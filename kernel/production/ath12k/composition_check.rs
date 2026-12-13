@@ -419,3 +419,18 @@ static RECOVERY_PAIR_DP_RESUME: unsafe fn(
     &mut RecoveryMembers<'_>,
     &wireless_ath12k::htt::umac_recovery::StagePermit,
 ) -> Result = umac_pair::DatapathPause::resume::<Protocol>;
+
+type RetainedPeer = super::data_peer::Owner;
+type RecoveryPermit = wireless_ath12k::htt::umac_recovery::StagePermit;
+type ReoAbort = wireless_ath12k::reo::RecoveryAbort<wireless_ath12k::reo::Ticket>;
+
+#[used]
+static RECOVERY_PEER_RESTORE: unsafe fn(
+    &mut RetainedPeer,
+    &hif_start::Runtime<'_, Protocol>,
+    &RecoveryPermit,
+) -> Result<bool> = RetainedPeer::restore_reo_for_recovery::<Protocol>;
+
+#[used]
+static RECOVERY_PEER_ABORT: fn(&mut RetainedPeer, &RecoveryPermit, &ReoAbort) -> Result =
+    RetainedPeer::reo_recovery_abort;
