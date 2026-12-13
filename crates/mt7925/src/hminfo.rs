@@ -268,9 +268,8 @@ impl Probe {
     pub fn decode_response(self, packet: &[u8], sequence: Sequence) -> Result<Record<'_>, Error> {
         let record = captured_response(packet, sequence)?;
         if let Self::Station(requested) = self {
-            let matches = match record.station_label()? {
-                Some(label) => ProbeBand::from_rf_band(label.rf_band) == Some(requested),
-                None => {
+            let matches = record.station_label()?.map_or_else(
+                || {
                     // The exact firmware tokenizes the request in place.
                     // If no matching station exists, the formatter writes
                     // length zero but leaves the tokenized input unchanged
@@ -282,8 +281,9 @@ impl Probe {
                             actual == if expected == b' ' { 0 } else { expected }
                         })
                     })
-                }
-            };
+                },
+                |label| ProbeBand::from_rf_band(label.rf_band) == Some(requested),
+            );
             if !matches {
                 return Err(Error::Band);
             }
