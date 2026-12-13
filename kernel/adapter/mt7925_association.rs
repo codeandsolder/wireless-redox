@@ -1369,7 +1369,6 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         if count == 0 {
             return Err(ENOENT.into());
         }
-        let mut links = KVVec::with_capacity(count, GFP_KERNEL)?;
         for link in entry.owner.retained_links() {
             let record = self
                 .stations
@@ -1378,6 +1377,14 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             if !record_matches(record, link) {
                 return Err(EINVAL.into());
             }
+        }
+        // Close logical attribution before allocating the inventory or
+        // issuing any fallible teardown command. All retained identities
+        // were validated under the original association and Port gates.
+        self.stations
+            .retire_cnm_peers(entry.owner.retained_links().map(|link| link.station));
+        let mut links = KVVec::with_capacity(count, GFP_KERNEL)?;
+        for link in entry.owner.retained_links() {
             links.push(link, GFP_KERNEL)?;
         }
         Ok(links)
