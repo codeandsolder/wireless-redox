@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+dir=${1:?}
+[[ $dir =~ ^/home/jan/analysis/mt7925-ftm-active-[A-Za-z0-9]+$ ]]
+previous=$(sudo -n dmesg | rg 'ftm_active: host_window_ns=' | tail -1 || true)
+sudo -n insmod "$dir/ftm_active_fast.ko" host_action=1 &
+loader=$!
+ready=0
+for _ in {1..100}; do
+    current=$(sudo -n dmesg | rg 'ftm_active: host_window_ns=' | tail -1 || true)
+    if [[ -n "$current" && "$current" != "$previous" ]]; then
+        printf '%s\n' "$current"
+        ready=1
+        break
+    fi
+    if ! kill -0 "$loader" 2>/dev/null; then break; fi
+    sleep .02
+done
+helper_rc=125
+if [[ $ready == 1 ]]; then
+    if sudo -n "$dir/host-ftm-request"; then helper_rc=0; else helper_rc=$?; fi
+fi
+printf 'host_helper_rc=%d\n' "$helper_rc"
+wait "$loader"

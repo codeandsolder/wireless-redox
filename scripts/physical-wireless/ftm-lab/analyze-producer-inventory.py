@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import re
+import runpy
 import struct
 from collections import Counter
 from pathlib import Path
@@ -61,6 +62,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
     parser.add_argument("expected_module_sha256")
+    parser.add_argument("--rxd-reader", type=Path, help="existing qualified native burst decoder")
     args = parser.parse_args()
     p = args.capture
     if (p/"module-sha256.txt").read_text().strip() != args.expected_module_sha256:
@@ -70,25 +72,62 @@ def main():
     if [line.split()[0] for line in (p/"firmware-sha256.txt").read_text().splitlines()] != EXPECTED_FIRMWARE:
         raise ValueError("wrong firmware")
     log = (p/"wyse-dmesg.txt").read_text()
-    sends = list(re.finditer(r"ftm_active: send_ns=(\d+) command=",log))
-    if not sends:
-        raise ValueError("missing command")
-    log = log[sends[-1].start():]
-    send = int(sends[-1][1])
-    reply = re.search(r"ftm_active: reply_ns=(\d+) rc=0 len=\d+", log)
-    status = re.search(r"ftm_active: samples=(\d+) capture_error=0 command_rc=0", log)
-    if not reply or not status:
-        raise ValueError("incomplete exchange")
-    reply = int(reply[1])
     raw = (p/"snapshots.bin").read_bytes()
     rows = records(raw)
-    if len(rows) != int(status[1]) or not rows[0]["end"] <= send <= reply <= rows[-1]["end"]:
-        raise ValueError("incomplete sampling interval")
+    host = p/"host-action.txt"
+    host_result = None
+    if host.exists():
+        host_log = host.read_text()
+        window = re.search(r"host_window_ns=(\d+)", host_log)
+        match = re.search(r"host_send_ns=(\d+)\nhost_done_ns=(\d+) reply=(\d+) netlink_ack=(\d+) cookie=(\d+) tx_status=(\d+) status_cookie=(\d+) ack=(\d+) error=(-?\d+)", host_log)
+        if not window or not match:
+            raise ValueError("no executed host request")
+        windows = list(re.finditer(r"ftm_active: host_window_ns=(\d+)", log))
+        if not windows or windows[-1][1] != window[1]:
+            raise ValueError("wrong host sampling window")
+        log = log[windows[-1].start():]
+        status = re.search(r"ftm_active: host_samples=(\d+) capture_error=0", log)
+        if "ftm_active: send_ns=" in log or (p/"response.bin").stat().st_size != 0:
+            raise ValueError("unexpected diagnostic command in host-only control")
+        send, reply, received, netlink_ack, cookie, tx_status, status_cookie, ack, error = map(int, match.groups())
+        if not status or not received or not netlink_ack or not cookie or error:
+            raise ValueError("host frame not accepted")
+        if not rows[0]["end"] <= int(window[1]) <= send <= rows[-1]["end"] or send > reply:
+            raise ValueError("request outside sampling interval")
+        if tx_status and cookie != status_cookie:
+            raise ValueError("foreign status cookie")
+        host_result = {
+            "send_ns": send,
+            "netlink_reply_and_ack": True,
+            "tx_ack": bool(ack) if tx_status else None,
+            "cookie": cookie,
+            "helper_sha256": (p/"host-helper-sha256.txt").read_text().strip(),
+            "object_sha256": (p/"host-helper-object-sha256.txt").read_text().strip(),
+            "all_register_samples_identical": len({v[2:] for v in RECORD.iter_unpack(raw)}) == 1,
+            "sampling_after_send_ns": rows[-1]["end"] - send,
+        }
+        if "x86 ISA needed: x86-64-baseline" not in (p/"host-helper-isa.txt").read_text():
+            raise ValueError("wrong helper target")
+    else:
+        sends = list(re.finditer(r"ftm_active: send_ns=(\d+) command=",log))
+        if not sends:
+            raise ValueError("missing command")
+        log = log[sends[-1].start():]
+        send = int(sends[-1][1])
+        reply = re.search(r"ftm_active: reply_ns=(\d+) rc=0 len=\d+", log)
+        status = re.search(r"ftm_active: samples=(\d+) capture_error=0 command_rc=0", log)
+        if not reply or not status:
+            raise ValueError("incomplete exchange")
+        reply = int(reply[1])
+        if not rows[0]["end"] <= send <= reply <= rows[-1]["end"]:
+            raise ValueError("incomplete sampling interval")
+    if len(rows) != int(status[1]):
+        raise ValueError("incomplete sampling")
     def stat(file):
         return {name: int(n) for name,n in re.findall(r"^\s*([^\r\n]+?) num (\d+)$", (p/file).read_text(), re.M)}
     before, after = stat("responder-before.txt"), stat("responder-after.txt")
     deltas = {key: after[key]-value for key,value in before.items() if key in after}
-    return {
+    result = {
         "capture": p.name, "module_sha256": args.expected_module_sha256,
         "snapshots_sha256": hashlib.sha256(raw).hexdigest(),
         "command_duration_ns": reply-send,
@@ -101,6 +140,37 @@ def main():
         "post_idle": summarize([r for r in rows if r["start"] >= reply and r["state"] == 1 and r["peer"] == 255]),
         "limitation": "Bracket-coherent observations are sampled values, not an MCU/DMA exclusion fence.",
     }
+    if host_result is not None:
+        result["host_action"] = host_result
+    if (p/"host-rxd.bin").exists():
+        if args.rxd_reader is None:
+            raise ValueError("raw RXD capture requires the original qualified decoder")
+        counters = re.search(r"seen=(\d+) emitted=(\d+) bytes=(\d+) invalid=(\d+) read_errors=(\d+) output_errors=(\d+) saved=(\d+) saved_bytes=(\d+)", (p/"host-rxd.log").read_text())
+        if not counters:
+            raise ValueError("no RXD capture counters")
+        seen, emitted, payload, invalid, read, output, saved, saved_bytes = map(int, counters.groups())
+        if invalid or read or output or emitted != saved:
+            raise ValueError("RXD collector failed")
+        read_records = runpy.run_path(str(args.rxd_reader))["read_records"]
+        records_ = read_records(p/"host-rxd.bin")
+        if len(records_) != saved:
+            raise ValueError("RXD record count mismatch")
+        if payload != sum(len(r[1]) for r in records_):
+            raise ValueError("RXD payload count mismatch")
+        active = [r for r in records_ if send <= r[0] <= rows[-1]["end"]]
+        frames = [r[2] for r in active if r[2] is not None]
+        peer = bytes.fromhex("085bd6352e2e")
+        local = bytes.fromhex("282e89bbb98a")
+        matching = [frame for frame in frames if frame[4:10] == local and frame[10:16] == peer and frame[16:22] == peer]
+        result["rxd"] = {
+            "sha256": hashlib.sha256((p/"host-rxd.bin").read_bytes()).hexdigest(),
+            "seen": seen, "emitted": emitted, "saved": saved,
+            "active_records": len(active),
+            "timing_reports": sum(r[2] is None for r in active),
+            "ftm_responses": len(matching),
+            "dialogs": [list(frame[26:28]) for frame in matching],
+        }
+    return result
 
 if __name__ == "__main__":
     print(json.dumps(main(), indent=2))

@@ -55,6 +55,8 @@ static struct debugfs_blob_wrapper baseline_blob = { .data = &baseline, .size = 
 static u8 response[336];
 static struct debugfs_blob_wrapper response_blob = { .data = response };
 static const u8 peer_mac[6] = {0x08,0x5b,0xd6,0x35,0x2e,0x2e};
+static bool host_action;
+module_param(host_action, bool, 0400);
 static unsigned int frame_count = 8;
 static unsigned int min_delta = 100;
 module_param(frame_count, uint, 0400);
@@ -235,6 +237,21 @@ static int run_exchange(struct mt76_dev *mdev, void __iomem *bar)
     task = kthread_run(sampler, bar, "ftm_lab_capture");
     if (IS_ERR(task))
         return PTR_ERR(task);
+    if (host_action) {
+        /* Keep the PCI device binding and runtime PM reference while the
+         * ordinary stock management TX path uses the original mutex.
+         * All remap observations are stop_machine bounded and restored.
+         * Do not publish any diagnostic MCU command in this mode. */
+        response_blob.size = 0;
+        mutex_unlock(&mdev->mutex);
+        pr_info("ftm_active: host_window_ns=%llu\n", ktime_get_ns());
+        wait_for_completion_timeout(&sample_done, msecs_to_jiffies(3000));
+        kthread_stop(task);
+        mutex_lock(&mdev->mutex);
+        pr_info("ftm_active: host_samples=%u capture_error=%d\n",
+                sample_count, sample_error);
+        return sample_error;
+    }
     pr_info("ftm_active: send_ns=%llu command=%s\n", ktime_get_ns(), command);
     rc = mt76_mcu_send_and_get_msg(mdev, MCU_UNI_CMD(CHIP_CONFIG), &req,
                                   sizeof(req), true, &skb);

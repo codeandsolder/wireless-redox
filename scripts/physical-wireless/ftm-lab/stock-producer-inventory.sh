@@ -1,17 +1,26 @@
 #!/bin/bash
 set -euo pipefail
+script_dir=$(cd "$(dirname "$0")" && pwd)
 cd "${2:?exact lab inventory directory required}"
 # Called exclusively by campaign.sh hardware-run, with Wyse and Asus leased.
 # Fixed ordinary associated HT20 responder experiment; read-only host
 # inventory, original stock firmware request and completion.
 mode=normal; channel=6; freq=2437; frames="${1:-16}"; delta=255; mask=0; value=0
-[[ "$frames" =~ ^([1-9]|[12][0-9]|3[01])$ ]]
+host_action=0
+if [[ "$frames" == host ]]; then
+    host_action=1; frames=8; delta=100
+    [[ $# == 5 && -r "$4" && -r "$5" ]]
+else
+    [[ "$frames" =~ ^([1-9]|[12][0-9]|3[01])$ ]]
+    [[ $# == 3 || ( $# == 4 && -r "$4" ) ]]
+fi
 out=$(runuser -u jan -- mktemp -d "/home/jan/analysis/mt7925-ftm-20261207/hostapd-preparation/ap-test-XXXXXX")
 echo "results: $out"; echo "$mode" >"$out/mode.txt"; printf "%s %s\n" "$mask" "$value" >"$out/route-parameters.txt"; printf "%s %s
 " "$frames" "$delta" >"$out/ftm-parameters.txt"
 sed "s/^channel=.*/channel=$channel/" hostapd.conf >"$out/hostapd.conf"
 pid=""
 remote=""
+hostcap=0
 wyse(){ runuser -u jan -- ssh -o BatchMode=yes acer "ssh -o BatchMode=yes wyse-eth '$1'"; }
 phy=$(wyse 'basename "$(readlink -f /sys/class/net/wlp2s0/phy80211)"')
 [[ "$phy" =~ ^phy[0-9]+$ ]]
@@ -19,6 +28,11 @@ cleanup(){
  local cleanup_rc=$?
  trap - EXIT INT TERM
  set +e
+ if [[ "$hostcap" == 1 ]]; then
+   wyse "sudo -n kill -INT \$(cat $remote/capture.pid) 2>/dev/null || true; sleep 1"
+   wyse "sudo -n cat $remote/host-rxd.bin" >"$out/host-rxd.bin" || cleanup_rc=1
+   wyse "sudo -n cat $remote/host-rxd.log" >"$out/host-rxd.log" || cleanup_rc=1
+ fi
  if [[ -n "$remote" ]]; then
    wyse "sudo -n rmmod ftm_active_fast 2>/dev/null || true; sudo -n rm -rf -- $remote"
  fi
@@ -86,7 +100,44 @@ wyse 'set -o pipefail; zstd -dc /usr/lib/firmware/mediatek/mt7925/WIFI_RAM_CODE_
 
 wyse 'uname -r' | tee "$out/kernel.txt"
 rg -qx '7.4.0-rc1-2-cachyos-rc' "$out/kernel.txt"
-wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta"
+bpf=""
+if [[ $host_action == 1 ]]; then
+    bpf=$5
+elif [[ $# == 4 ]]; then
+    bpf=$4
+fi
+if [[ -n "$bpf" ]]; then
+runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/ftm-rxd.bpf.o'" <"$bpf"
+runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'sudo -n bash -s -- $remote'" <<'CAPTURE'
+set -eu
+d=$1
+nohup /home/jan/analysis/mt792x-20261202/diagnostic-capture/capture-v2 "$d/ftm-rxd.bpf.o" "$d/host-rxd.bin" >"$d/host-rxd.log" 2>&1 </dev/null &
+echo $! >"$d/capture.pid"
+CAPTURE
+hostcap=1
+for _ in {1..30}; do
+ if wyse "sudo -n rg -q ^READY $remote/host-rxd.log"; then break; fi
+ sleep .2
+done
+wyse "sudo -n rg -q ^READY $remote/host-rxd.log"
+fi
+if [[ $host_action == 1 ]]; then
+helper=$4
+runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/host-ftm-request.o'" <"$helper"
+helper_sha=$(sha256sum "$helper" | cut -d' ' -f1)
+[[ "$helper_sha" == "$(wyse "sha256sum $remote/host-ftm-request.o" | cut -d' ' -f1)" ]]
+echo "$helper_sha" >"$out/host-helper-object-sha256.txt"
+# Link the already sccache-compiled baseline object against the exact
+# target userspace startup files and libnl. No compiler invocation on Wyse.
+wyse "clang $remote/host-ftm-request.o -lnl-genl-3 -lnl-3 -o $remote/host-ftm-request"
+wyse "readelf -n $remote/host-ftm-request" >"$out/host-helper-isa.txt"
+rg -q "x86 ISA needed: x86-64-baseline$" "$out/host-helper-isa.txt"
+wyse "sha256sum $remote/host-ftm-request" | cut -d' ' -f1 >"$out/host-helper-sha256.txt"
+runuser -u jan -- ssh -o BatchMode=yes acer "ssh wyse-eth 'cat > $remote/run-host-action.sh'" <"$script_dir/run-host-action.sh"
+wyse "bash $remote/run-host-action.sh $remote" | tee "$out/host-action.txt"
+else
+    wyse "sudo -n insmod $remote/ftm_active_fast.ko frame_count=$frames min_delta=$delta"
+fi
 wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/bytes' >"$out/snapshots.bin"
 wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/baseline' >"$out/baseline.bin"
 wyse 'sudo -n cat /sys/kernel/debug/ftm_active_fast/response' >"$out/response.bin"
