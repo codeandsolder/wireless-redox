@@ -375,12 +375,12 @@ fn explicit_filter_command_sequence_uses_original_strobe_and_polls() -> Result<(
     assert_eq!(
         device.write_log,
         [
-            (SELECTOR, 0x3e201c14),
-            (SELECTOR, 0x3e201c05),
-            (SELECTOR, 0x3e201c04),
+            (SELECTOR, 0x3e20_1c14),
+            (SELECTOR, 0x3e20_1c05),
+            (SELECTOR, 0x3e20_1c04),
         ]
     );
-    assert_eq!(device.register(SELECTOR), 0x3e201c04);
+    assert_eq!(device.register(SELECTOR), 0x3e20_1c04);
     assert_eq!(polls, 17);
     assert_eq!(device.waits, [2, 2, 2]);
     assert_eq!(device.stages, 0);
