@@ -732,6 +732,7 @@ impl Pair {
         }
     }
 
+    #[inline(never)]
     fn start<O: PairOps>(&mut self, ops: &mut O) -> Result<PairProgress, PairFailure<O::Error>> {
         let Some(samples) = self.observe(ops)? else {
             if self.deadline_ns.is_none() {
@@ -769,6 +770,7 @@ impl Pair {
         self.publish(ops, starts, [false; 2])
     }
 
+    #[inline(never)]
     fn publish<O: PairOps>(
         &mut self,
         ops: &mut O,
@@ -793,6 +795,7 @@ impl Pair {
         }
     }
 
+    #[inline(never)]
     fn host<O: PairOps>(
         &mut self,
         ops: &mut O,

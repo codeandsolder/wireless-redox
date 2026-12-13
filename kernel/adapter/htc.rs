@@ -473,6 +473,13 @@ impl<P: Protocol> Controller<P> {
         }
     }
 
+    pub(super) fn uses_group_admission(
+        &self,
+        admission: &Arc<wireless_ath12k::platform_lifecycle::Admission>,
+    ) -> bool {
+        Arc::ptr_eq(&self.shared.group_admission, admission)
+    }
+
     pub(super) fn group_open(&self) -> bool {
         self.shared.group_admission.is_open()
     }

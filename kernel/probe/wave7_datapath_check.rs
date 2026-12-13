@@ -533,6 +533,7 @@ static WAVE_PUMP: fn(
     super::production_core::Core<Profile, PumpFrontend, ()>,
     wireless_cfg80211::inventory::WiphyId,
     super::hif_start::Owner<WaveProtocol>,
+    super::wlfw_group::Group,
     kernel::sync::Arc<PumpWorker>,
     core::num::NonZeroUsize,
     &[u8],
@@ -600,7 +601,8 @@ static WAVE_RX_CORE: fn(
 ) -> DResult<RxSink> = RxSink::new;
 #[used]
 static WAVE_RX_WORKER: fn(
-    BootIdentity,
+    &super::hif_start::Owner<WaveProtocol>,
+    super::wlfw_group::Group,
     core::num::NonZeroUsize,
     core::num::NonZeroUsize,
     RxSink,

@@ -943,6 +943,9 @@ impl<P: htc::Protocol> Owner<P> {
     pub(super) fn uses_group(&self, group: &super::wlfw_group::Group) -> bool {
         let (peers, radio) = {
             let state = self.0.state.lock();
+            if !state.controller.uses_group_admission(group.admission()) {
+                return false;
+            }
             (
                 state.controller.peers().clone(),
                 state

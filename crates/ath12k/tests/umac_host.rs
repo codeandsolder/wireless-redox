@@ -295,17 +295,22 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
     f.host.drained = true;
     f.acknowledge_stage(&mut pair, Stage::PreReset)?;
 
-    f.request(&mut pair, Stage::PostResetStart)?;
+    restore_pair(&mut pair, &mut f)?;
+    finish_recovery(&mut pair, &mut f)
+}
+
+fn restore_pair(pair: &mut Pair, f: &mut Fixture) -> Result<(), String> {
+    f.request(pair, Stage::PostResetStart)?;
     f.host.blocked = Some((Step::Disable(1), None));
-    f.assert_pending(&mut pair)?;
+    f.assert_pending(pair)?;
     assert_eq!(f.host.count(Step::Disable(0)), 1);
     assert_eq!(f.host.count(Step::Reconcile(0, 20)), 0);
     f.host.blocked = None;
-    f.assert_pending(&mut pair)?;
-    f.assert_pending(&mut pair)?;
+    f.assert_pending(pair)?;
+    f.assert_pending(pair)?;
     assert_eq!(f.wake, Some(40));
     f.fw.now_ns = 39;
-    f.assert_pending(&mut pair)?;
+    f.assert_pending(pair)?;
     assert_eq!(f.wake, Some(40));
     assert!(
         !f.host
@@ -316,14 +321,14 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
 
     f.fw.now_ns = 40;
     f.host.blocked = Some((Step::Detached(1), None));
-    f.assert_pending(&mut pair)?;
+    f.assert_pending(pair)?;
     assert!(!f.host.steps.iter().any(|s| matches!(
         s,
         Step::Reconcile(..) | Step::Local(_) | Step::Restore(..) | Step::Reo(_)
     )));
     f.host.blocked = Some((Step::Exclude(1, 40), None));
-    f.assert_pending(&mut pair)?;
-    f.assert_pending(&mut pair)?;
+    f.assert_pending(pair)?;
+    f.assert_pending(pair)?;
     assert_eq!(f.host.count(Step::Exclude(0, 40)), 1);
     assert!(
         !f.host
@@ -332,8 +337,8 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
             .any(|s| matches!(s, Step::Published(_) | Step::Reconcile(..)))
     );
     f.host.blocked = Some((Step::Published(1), None));
-    f.assert_pending(&mut pair)?;
-    f.assert_pending(&mut pair)?;
+    f.assert_pending(pair)?;
+    f.assert_pending(pair)?;
     assert_eq!(f.host.count(Step::Published(0)), 1);
     assert!(
         !f.host
@@ -342,7 +347,7 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
             .any(|s| matches!(s, Step::Reconcile(..) | Step::Local(_) | Step::Restore(..)))
     );
     f.host.blocked = Some((Step::Reconcile(1, 40), None));
-    f.assert_pending(&mut pair)?;
+    f.assert_pending(pair)?;
     assert!(
         !f.host
             .steps
@@ -350,12 +355,12 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
             .any(|s| matches!(s, Step::Local(_) | Step::Restore(..) | Step::Reo(_)))
     );
     f.host.blocked = Some((Step::Restore(1, 40), None));
-    f.assert_pending(&mut pair)?;
-    f.assert_pending(&mut pair)?;
+    f.assert_pending(pair)?;
+    f.assert_pending(pair)?;
     assert!(!f.host.steps.iter().any(|s| matches!(s, Step::Reo(_))));
     f.host.blocked = Some((Step::Repopulate(0), None));
-    f.assert_pending(&mut pair)?;
-    f.assert_pending(&mut pair)?;
+    f.assert_pending(pair)?;
+    f.assert_pending(pair)?;
     assert_eq!(f.host.count(Step::Restore(0, 40)), 1);
     assert_eq!(f.host.count(Step::Reconcile(0, 40)), 1);
     assert!(
@@ -365,21 +370,21 @@ fn paired_host_sequence_never_crosses_a_partial_barrier() -> Result<(), String> 
             .any(|s| matches!(s, Step::Reo(_) | Step::Peers(_)))
     );
     f.host.blocked = Some((Step::Reo(0), None));
-    f.assert_pending(&mut pair)?;
-    f.assert_pending(&mut pair)?;
+    f.assert_pending(pair)?;
+    f.assert_pending(pair)?;
     assert_eq!(f.host.count(Step::Repopulate(1)), 1);
     assert_eq!(f.host.count(Step::Reo(1)), 1);
     assert!(!f.host.steps.iter().any(|s| matches!(s, Step::Peers(_))));
     f.host.blocked = Some((Step::Peers(1), None));
-    f.assert_pending(&mut pair)?;
-    f.assert_pending(&mut pair)?;
+    f.assert_pending(pair)?;
+    f.assert_pending(pair)?;
     assert_eq!(f.host.count(Step::Peers(0)), 1);
     assert_eq!(f.host.count(Step::Reo(1)), 1);
     f.host.blocked = None;
-    f.acknowledge_stage(&mut pair, Stage::PostResetStart)?;
+    f.acknowledge_stage(pair, Stage::PostResetStart)?;
     assert_eq!(f.host.count(Step::Peers(0)), 1);
 
-    finish_recovery(&mut pair, &mut f)
+    Ok(())
 }
 
 fn finish_recovery(pair: &mut Pair, f: &mut Fixture) -> Result<(), String> {

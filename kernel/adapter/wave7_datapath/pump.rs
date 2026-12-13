@@ -17,6 +17,7 @@ use crate::{
     irq_lock::{flush, reschedule},
     netdev::{Submission, Transmit},
     production_core::Core,
+    wlfw_group::Group,
 };
 use core::num::{NonZeroU64, NonZeroUsize};
 use kernel::{
@@ -147,6 +148,7 @@ pub(crate) struct Pump<
     core: Core<I, F, G>,
     id: WiphyId,
     hif: hif_start::Owner<P>,
+    group: Group,
     terminal: Arc<terminal::Deferred<P::Metadata, S>>,
     budget: NonZeroUsize,
     rings: KVec<u8>,
@@ -175,6 +177,7 @@ where
         core: Core<I, F, G>,
         id: WiphyId,
         hif: hif_start::Owner<P>,
+        group: Group,
         terminal: Arc<terminal::Deferred<P::Metadata, S>>,
         budget: NonZeroUsize,
         rings: &[u8],
@@ -184,6 +187,8 @@ where
             .map_err(|error| Error::from_errno(error.linux()))?;
         if boot != hif.boot()
             || boot != terminal.boot()
+            || !group.inventory().contains(boot)
+            || !hif.uses_group(&group)
             || rings.is_empty()
             || rings
                 .iter()
@@ -205,7 +210,7 @@ where
         )?;
         Arc::pin_init(
             pin_init!(Self {
-                core, id, hif, terminal, budget, rings: ring_set,
+                core, id, hif, group, terminal, budget, rings: ring_set,
                 state <- kernel::new_mutex!(State {
                     scratch: Some(scratch), requested: false, armed: false,
                     closed: false, failed: false, pause: None, pause_joined: false, last_serial: 0,
@@ -352,6 +357,30 @@ where
         Ok(Pass::Continue)
     }
 
+    /// Serialize publication with the original paired runtime gate.
+    /// CPU enqueue remains independent; a skipped pass is reawakened
+    /// by the explicit upper pause/resume and the group's final ACK join.
+    /// Never acquire this mutex while holding Core or the pump state.
+    #[inline(never)]
+    fn runtime_pass(&self, scratch: &mut Scratch<P>) -> Outcome<Pass> {
+        let result = self.group.runtime(self.hif.boot(), || {
+            // The original HIF and Core locks are nested in that order.
+            // Report the inner producer failure through its existing sink.
+            self.hif
+                .with_runtime(|runtime| Ok(self.pass(runtime.controller, scratch)))
+        });
+        match result {
+            Ok(Ok(Some(pass))) => pass,
+            Ok(Ok(None)) | Ok(Err(ENODEV)) | Err(ENODEV)
+                if scratch.cursor.idle() && scratch.staged.idle() =>
+            {
+                Ok(Pass::Idle)
+            }
+            Ok(Ok(None)) => Err(Failure::Ownership),
+            Ok(Err(error)) | Err(error) => Err(error.into()),
+        }
+    }
+
     #[inline(never)]
     fn join_private(&self, scratch: &mut Scratch<P>, how: Cancel) -> Outcome<()> {
         self.finish(&mut scratch.cursor)?;
@@ -495,14 +524,7 @@ where
             this.join_private(&mut scratch, Cancel::Requeue)
                 .map(|()| Pass::Idle)
         } else {
-            let result = this
-                .hif
-                .with_runtime(|runtime| Ok(this.pass(runtime.controller, &mut scratch)));
-            match result {
-                Ok(result) => result,
-                Err(ENODEV) if scratch.cursor.idle() && scratch.staged.idle() => Ok(Pass::Idle),
-                Err(error) => Err(error.into()),
-            }
+            this.runtime_pass(&mut scratch)
         };
         let outcome = if outcome.is_ok() && (!scratch.cursor.idle() || !scratch.staged.idle()) {
             Err(Failure::Ownership)
