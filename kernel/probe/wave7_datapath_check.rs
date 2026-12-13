@@ -32,6 +32,13 @@ impl super::datapath::Sink<super::tx_skb::Owner<super::wave7_datapath::DataCharg
     ) -> core::result::Result<(), super::tx_skb::Owner<super::wave7_datapath::DataCharge>> {
         Ok(())
     }
+    fn tx_recovery_joined(
+        &self,
+        _: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        _: &kernel::sync::Arc<dyn super::wlfw_group::Kick>,
+    ) -> Result<bool> {
+        Ok(true)
+    }
     fn rx(
         &self,
         _: wireless_ath12k::rx_msdu::Packet<'_, super::packets::RxPacket>,
@@ -298,8 +305,6 @@ static WAVE_CONTROL_ENQUEUE: fn(
 // monomorphized WorkItem trampoline and final producer join.
 struct ProbeSignals;
 impl wave::core_sink::Signals for ProbeSignals {
-    fn wake(&self) {}
-    fn recovery_progress(&self) {}
     fn fault(&self, _: wave::Failure) {}
     fn lost(&self, _: wireless_cfg80211::dispatch::Error) {}
 }
@@ -334,14 +339,21 @@ static WAVE_BIND: fn(
     wireless_cfg80211::inventory::WiphyId,
     super::genl::Publisher,
 ) -> wireless_cfg80211::dispatch::Result<()> = |sink, core, id, publisher| {
-    sink.bind(core, id, publisher, |frontend| {
-        Ok(wave::core_sink::Projection {
-            boot: frontend.boot,
-            radio: &mut frontend.radio,
-            statuses: &mut frontend.statuses,
-            accounting: &frontend.accounting,
-        })
-    })
+    sink.bind(
+        core,
+        id,
+        publisher,
+        |frontend| {
+            Ok(wave::core_sink::Projection {
+                boot: frontend.boot,
+                radio: &mut frontend.radio,
+                statuses: &mut frontend.statuses,
+                accounting: &frontend.accounting,
+            })
+        },
+        |_| {},
+        |frontend| frontend.radio.drained() && frontend.statuses.empty(),
+    )
 };
 #[used]
 static WAVE_DETACH: fn(&TerminalSink) -> wireless_cfg80211::dispatch::Result<()> =
@@ -362,6 +374,7 @@ static WAVE_INBOX_TERMINAL: fn(
 static WAVE_INBOX_RECOVERY_JOINED: fn(
     &kernel::sync::Arc<TerminalInbox>,
     &wireless_ath12k::htt::umac_recovery::StagePermit,
+    &kernel::sync::Arc<dyn super::wlfw_group::Kick>,
 ) -> Result<bool> = TerminalInbox::recovery_joined;
 #[used]
 static WAVE_INBOX_ABORTED: fn(

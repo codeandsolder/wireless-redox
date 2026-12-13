@@ -732,6 +732,13 @@ mod startup_codegen {
         ) -> core::result::Result<(), super::tx_skb::Owner<()>> {
             Ok(())
         }
+        fn tx_recovery_joined(
+            &self,
+            _: &wireless_ath12k::htt::umac_recovery::StagePermit,
+            _: &kernel::sync::Arc<dyn super::wlfw_group::Kick>,
+        ) -> Result<bool> {
+            Ok(true)
+        }
         fn rx(
             &self,
             _: wireless_ath12k::rx_msdu::Packet<'_, super::packets::RxPacket>,

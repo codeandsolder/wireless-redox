@@ -157,7 +157,7 @@ impl<T> ScanLane<T> {
     #[must_use = "retain this scan lane until its producer and message drain"]
     pub const fn new(wiphy: WiphyId) -> Self {
         Self {
-            owner: scan::Owner::new(wiphy.scan_identity()),
+            owner: scan::Owner::new(wiphy.incarnation()),
             interface: None,
             pending: None,
             wiphy,

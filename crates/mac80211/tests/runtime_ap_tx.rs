@@ -301,6 +301,7 @@ fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_door
     check(radio.arm_ap_batch(&[pub3], |p| p, |_| Ok(link(&ap, &peer, &ps, &port, id))))?;
     check(radio.return_queue(q, 6))?;
     check(radio.close_ap(&mut peer))?;
+    assert!(!radio.drained());
     assert!(radio.retire_ap_queue(&peer, data.queue()).is_err());
     let terminal = check(radio.discard_after_fence(pub3))?;
     assert_eq!(terminal.ethernet(), Some((data.erase(), false)));
@@ -311,6 +312,7 @@ fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_door
     let association = peer.association();
     let mut peer = Some(peer);
     let keys = check(radio.retire_ap(&mut peer))?;
+    assert!(radio.drained());
     assert!(peer.is_none());
     assert!(keys.epoch(0).is_some());
     check(ps.close(&mut pool))?;

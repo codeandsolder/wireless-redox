@@ -879,6 +879,12 @@ where
         Scheduler::new(epoch, policy, owners, queues, packets).map(|scheduler| Self { scheduler })
     }
 
+    /// All original peers, queue and packet receipts have retired.
+    #[must_use = "do not release the radio before all owners join"]
+    pub fn drained(&self) -> bool {
+        self.scheduler.drained()
+    }
+
     /// Register the actual current MLME peer. The caller retains precisely
     /// one returned owner per connection in its connection record.
     /// Sequence producers are explicitly selected for all sixteen TIDs and

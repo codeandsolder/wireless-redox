@@ -695,7 +695,9 @@ fn owned_storage_moves_and_retires_without_reallocating() -> Result<(), String> 
         queues,
         packets,
     ))?);
+    assert!(scheduler.drained());
     let owner = check(scheduler.add_owner(OwnerKind::Peer))?;
+    assert!(!scheduler.drained());
     let legacy = check(scheduler.add_queue(QueueKey {
         owner,
         link: None,
@@ -731,6 +733,7 @@ fn owned_storage_moves_and_retires_without_reallocating() -> Result<(), String> 
     let mut slot = Some(*scheduler);
     assert_eq!(Scheduler::take_empty(&mut slot).err(), Some(Error::Busy));
     let scheduler = slot.as_mut().ok_or("lost live arenas")?;
+    assert!(!scheduler.drained());
     check(scheduler.close_owner(owner))?;
     check(scheduler.return_queue(explicit, 101))?;
     assert_eq!(scheduler.retire_queue(explicit), Err(Error::Busy));
@@ -738,7 +741,9 @@ fn owned_storage_moves_and_retires_without_reallocating() -> Result<(), String> 
     assert_eq!(packet.as_ptr(), address);
     check(scheduler.retire_queue(explicit))?;
     check(scheduler.retire_queue(legacy))?;
+    assert!(!scheduler.drained());
     check(scheduler.retire_owner(owner))?;
+    assert!(scheduler.drained());
     let (owners, queues, packets) = check(Scheduler::take_empty(&mut slot))?;
     assert!(slot.is_none());
     assert_eq!(Scheduler::take_empty(&mut slot).err(), Some(Error::Stale));

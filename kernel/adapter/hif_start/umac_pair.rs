@@ -625,6 +625,14 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
     }
 
     fn reconcile(&mut self, permit: &StagePermit, ready: u64) -> Result<HostProgress<()>> {
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        let radios = pause.check(self.members, permit, Stage::PostResetStart)?;
+        if !pause
+            .pause
+            .join_recovery_tx([&radios[0], &radios[1]], permit, self.members.wake)?
+        {
+            return Ok(HostProgress::AwaitEvent);
+        }
         self.host.reconcile(permit, self.members, ready)
     }
 

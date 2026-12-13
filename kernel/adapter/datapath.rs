@@ -465,6 +465,13 @@ pub(crate) trait Sink<T>: Send + Sync + 'static {
         owner: T,
         scope: wireless_ath12k::tx_aggregate::Abort<'_>,
     ) -> core::result::Result<(), T>;
+    /// Join the original deferred TX terminal receipts after both native
+    /// cookie inventories transfer. Preserve queued CPU packets.
+    fn tx_recovery_joined(
+        &self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        wake: &Arc<dyn super::wlfw_group::Kick>,
+    ) -> Result<bool>;
     fn rx(&self, packet: rx_msdu::Packet<'_, RxPacket>, metadata: rx_compact::Metadata);
     fn rx_rejected(&self, failure: rx_poll::Failure<Error>);
     fn fragment(&self, input: rx_fragment::Input<RxPacket>) -> Option<ReturnRequest>;
@@ -1276,6 +1283,18 @@ impl ProducerPause {
                 )
             })
         })
+    }
+
+    /// Both original native TX pools have transferred every old owner.
+    /// Pending installs the exact pair's wake in its original inbox.
+    pub(crate) fn join_recovery_tx<T: Send + 'static, S: Sink<T>>(
+        &self,
+        radios: [&Radio<T, S>; 2],
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        wake: &Arc<dyn super::wlfw_group::Kick>,
+    ) -> Result<bool> {
+        let radio = self.recovering_radio(radios, permit)?;
+        radio.sink.tx_recovery_joined(permit, wake)
     }
 
     /// Reconcile local copied records, continuation pages and retained

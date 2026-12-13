@@ -33,8 +33,6 @@ type Project<F> = for<'a> fn(&'a mut F) -> dispatch::Result<Projection<'a>>;
 /// Process-context signals to the original physical producer. Neither
 /// these calls nor the notification transport runs with Core locked.
 pub(crate) trait Signals: Send + Sync + 'static {
-    fn wake(&self);
-    fn recovery_progress(&self);
     fn fault(&self, failure: Failure);
     fn lost(&self, error: dispatch::Error);
 }
@@ -45,6 +43,8 @@ struct Target<I, F, G> {
     boot: BootIdentity,
     publisher: genl::Publisher,
     project: Project<F>,
+    credit: fn(&mut F),
+    can_detach: fn(&F) -> bool,
 }
 
 impl<I, F, G> Clone for Target<I, F, G> {
@@ -55,6 +55,8 @@ impl<I, F, G> Clone for Target<I, F, G> {
             boot: self.boot,
             publisher: self.publisher,
             project: self.project,
+            credit: self.credit,
+            can_detach: self.can_detach,
         }
     }
 }
@@ -236,6 +238,8 @@ impl<I: ProfileSource, F, G, H: Signals> CoreSink<I, F, G, H> {
         id: WiphyId,
         publisher: genl::Publisher,
         project: Project<F>,
+        credit: fn(&mut F),
+        can_detach: fn(&F) -> bool,
     ) -> dispatch::Result<()> {
         if core.preparing(id, |frontend| project(frontend).map(|data| data.boot))?? != self.boot {
             return Err(dispatch::Error::STALE);
@@ -250,6 +254,8 @@ impl<I: ProfileSource, F, G, H: Signals> CoreSink<I, F, G, H> {
             boot: self.boot,
             publisher,
             project,
+            credit,
+            can_detach,
         });
         Ok(())
     }
@@ -264,6 +270,13 @@ impl<I: ProfileSource, F, G, H: Signals> CoreSink<I, F, G, H> {
     /// Caller has sealed and joined all physical and software producers.
     pub(crate) fn detach(&self) -> dispatch::Result<()> {
         if !self.empty() {
+            return Err(dispatch::Error::BUSY);
+        }
+        if let Some(target) = self.target()
+            && !target
+                .core
+                .inspect_retained(target.id, |frontend, _| (target.can_detach)(frontend))?
+        {
             return Err(dispatch::Error::BUSY);
         }
         let original = core::mem::replace(&mut *self.target.lock(), Binding::Detached);
@@ -396,12 +409,16 @@ where
             .map_err(|error| Error::from_errno(error.linux()))
     }
 
-    fn recovery_progress(&self) {
-        self.signals.recovery_progress();
-    }
-
     fn wake(&self) {
-        self.signals.wake();
+        if let Some(target) = self.target() {
+            let _ = target.core.live(target.id, |frontend, _| {
+                // Check the original boot, even when another device now
+                // occupies the same physical bus slot. Only enqueue work.
+                if target.owner(frontend).is_ok() {
+                    (target.credit)(frontend);
+                }
+            });
+        }
     }
 
     fn fault(&self) {

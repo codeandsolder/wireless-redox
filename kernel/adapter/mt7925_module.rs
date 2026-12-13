@@ -20,7 +20,10 @@ use wireless_cfg80211::{
         capability,
     },
     nl80211::uapi as u,
-    runtime::production::{Accepted, Control, Frontend, Reservation, Response, StationRecord, StationSelection, WiphyReport},
+    runtime::production::{
+        Accepted, Control, Frontend, Reservation, Response, StationRecord, StationSelection,
+        WiphyReport,
+    },
 };
 use wireless_mac80211::{mlme, tx_scheduler};
 use wireless_mt7925::{
@@ -632,15 +635,7 @@ unsafe impl Host for Wyse {
                 },
                 limits: Limits::default(),
             },
-            scheduler: tx_scheduler::Policy {
-                aql: false,
-                tx_airtime: false,
-                rx_airtime: false,
-                threshold: 0,
-                limits: [tx_scheduler::Limits::new(0, 0).ok_or(EINVAL)?; 4],
-                weight: const { NonZeroU16::new(256).unwrap() },
-                active_us: 100000,
-            },
+            scheduler: tx_scheduler::Policy::UNMETERED,
             queues: const { NonZeroUsize::new(16).unwrap() },
             packets: const { NonZeroUsize::new(128).unwrap() },
             statuses: const { NonZeroUsize::new(128).unwrap() },

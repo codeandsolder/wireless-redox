@@ -54,10 +54,6 @@ pub(crate) trait Sink<M>: Send + Sync + 'static {
     /// may remain. Status-only transport work need not finish.
     fn recovery_joined(&self) -> Result<bool>;
 
-    /// Notify the original group recovery worker after the last detached
-    /// physical terminal owner joins. Do not enter the group gate inline.
-    fn recovery_progress(&self);
-
     /// Queue the original recovery; never synchronously join this worker.
     /// Callable from NAPI and from this worker, outside the inbox lock.
     fn fault(&self);
@@ -72,7 +68,7 @@ struct Queue<M> {
     sealed: bool,
     failed: bool,
     processing: bool,
-    recovery_waiting: bool,
+    recovery_waiting: Option<Arc<dyn crate::wlfw_group::Kick>>,
 }
 
 impl<M> Queue<M> {
@@ -85,7 +81,7 @@ impl<M> Queue<M> {
             sealed: false,
             failed: false,
             processing: false,
-            recovery_waiting: false,
+            recovery_waiting: None,
         }
     }
 
@@ -212,7 +208,11 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> Deferred<M, S> {
     ///
     /// Pending installs a wake request under the same queue lock used
     /// to complete the detached worker batch; no polling is necessary.
-    pub(crate) fn recovery_joined(this: &Arc<Self>, permit: &StagePermit) -> Result<bool> {
+    pub(crate) fn recovery_joined(
+        this: &Arc<Self>,
+        permit: &StagePermit,
+        wake: &Arc<dyn crate::wlfw_group::Kick>,
+    ) -> Result<bool> {
         if permit.setup().boot() != this.boot || permit.stage() != Stage::PostResetStart {
             return Err(EINVAL);
         }
@@ -222,7 +222,14 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> Deferred<M, S> {
                 return Err(EIO);
             }
             if queue.processing || !queue.incoming.is_empty() || !queue.ready.is_empty() {
-                queue.recovery_waiting = true;
+                if queue
+                    .recovery_waiting
+                    .as_ref()
+                    .is_some_and(|old| !Arc::ptr_eq(old, wake))
+                {
+                    return Err(EINVAL);
+                }
+                queue.recovery_waiting = Some(wake.clone());
                 Self::arm(this, &mut queue, 0);
                 return Ok(false);
             }
@@ -334,17 +341,14 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> WorkItem for Deferred<M, S> {
             if !(queue.sealed && retry) {
                 Self::arm(&this, &mut queue, if retry { 1 } else { 0 });
             }
-            if queue.recovery_waiting
-                && (queue.failed || (queue.incoming.is_empty() && queue.ready.is_empty()))
-            {
-                queue.recovery_waiting = false;
-                true
+            if queue.failed || (queue.incoming.is_empty() && queue.ready.is_empty()) {
+                queue.recovery_waiting.take()
             } else {
-                false
+                None
             }
         };
-        if wake_recovery {
-            this.sink.recovery_progress();
+        if let Some(wake) = wake_recovery {
+            wake.kick();
         }
         match status {
             StatusPass::Fault(reason) => this.sink.status_fault(reason),
