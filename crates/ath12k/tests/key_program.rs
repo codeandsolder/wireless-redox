@@ -655,7 +655,7 @@ fn duplicate_unrelated_and_changed_queue_inventories_are_rejected() -> TestResul
 // The physical ring reconstruction is qualified separately in srng_restore.
 // This backend isolates transaction behavior using actual command/status
 // owners, real paired stage permits, and the original pending tickets.
-#[path = "support/umac_recovery.rs"]
+#[path = "support/umac_recovery_runner.rs"]
 mod recovery_fixture;
 
 use wireless_ath12k::{

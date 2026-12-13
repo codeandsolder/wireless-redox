@@ -359,7 +359,7 @@ fn quiesced_drain_and_unpublished_cancellation() -> Result<(), String> {
 #[path = "support/quiescence.rs"]
 mod quiescence;
 
-#[path = "support/umac_recovery.rs"]
+#[path = "support/umac_recovery_runner.rs"]
 mod recovery_fixture;
 
 #[test]

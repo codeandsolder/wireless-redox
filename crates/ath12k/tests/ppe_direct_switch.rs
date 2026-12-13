@@ -19,7 +19,7 @@ use wireless_ath12k::{
 #[path = "support/quiescence.rs"]
 mod quiescence;
 
-#[path = "support/umac_recovery.rs"]
+#[path = "support/umac_recovery_runner.rs"]
 mod umac_recovery;
 
 #[path = "support/ppe_owner_fixture.rs"]
