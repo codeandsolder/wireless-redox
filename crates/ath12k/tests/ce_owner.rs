@@ -5834,11 +5834,16 @@ fn mlo_setup_rejects_unsolicited_rejected_wrong_pdev_and_late_receipts() -> Resu
     Ok(())
 }
 
-fn mlo_running_pair() -> Result<[(Transport, Endpoint); 2], String> {
-    let (a, ea) = mlo_initialized(PIPE.boot, 0, 1)?;
-    let (b, eb) = mlo_initialized(MLO_PEER_BOOT, 1, 1)?;
-    let mut group = mlo_group(&a, &b)?;
-    let mut members = [(a, ea), (b, eb)];
+fn mlo_member(boot: BootIdentity, link: u16) -> Result<(Box<Transport>, Endpoint), String> {
+    let (transport, endpoint) = mlo_initialized(boot, link, 1)?;
+    Ok((Box::new(transport), endpoint))
+}
+
+fn mlo_running_pair() -> Result<[(Box<Transport>, Endpoint); 2], String> {
+    let a = mlo_member(PIPE.boot, 0)?;
+    let b = mlo_member(MLO_PEER_BOOT, 1)?;
+    let mut group = mlo_group(&a.0, &b.0)?;
+    let mut members = [a, b];
     for (transport, endpoint) in &mut members {
         let boot = transport.radio_ready().ok_or("radio")?.radio().boot;
         let setup = check(transport.prepare_mlo_setup(check(group.command(boot))?))?;
