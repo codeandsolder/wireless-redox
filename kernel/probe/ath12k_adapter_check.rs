@@ -1957,15 +1957,9 @@ mod startup_codegen {
         &mut RecoveryPair,
         [&remoteproc::UserPd; 2],
     ) -> core::result::Result<(), umac_pair::Failure> = RecoveryPair::activate;
-    #[used]
-    static RECOVERY_PAIR_ADVANCE: fn(
-        &mut RecoveryPair,
-        [&remoteproc::UserPd; 2],
-        &mut dyn umac_pair::HostStages<ProbeProtocol>,
-    ) -> core::result::Result<
-        umac_pair::Progress,
-        umac_pair::Failure,
-    > = RecoveryPair::advance;
+    // The compile-only probe has no actual upper REO owner and therefore
+    // cannot advance a live recovery. The production composition
+    // instantiates advance with the actual retained Wave7 protocol.
     #[used]
     static RECOVERY_PAIR_CANCEL: fn(&mut RecoveryPair) -> Result = RecoveryPair::discard_private;
     #[used]

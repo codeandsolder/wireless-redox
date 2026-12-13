@@ -3200,6 +3200,12 @@ impl<P: Protocol> Controller<P> {
         self.shared.boot
     }
 
+    /// Borrow the original bound protocol. Recovery uses this under the
+    /// exact HIF runtime borrow, never a new packet sink or peer owner.
+    pub(super) fn protocol(&self) -> &P {
+        &self.shared.protocol
+    }
+
     pub(super) fn datapath_sink(&self) -> Result<P::Sink> {
         self.shared.protocol.datapath_sink(self.shared.boot)
     }
