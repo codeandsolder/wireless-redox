@@ -26,6 +26,8 @@ wave7-cold-boot.sh restored CAMPAIGN WORKER LEASE STOCK_RECEIPT DIAGNOSTIC_RECEI
 wave7-cold-boot.sh ap-preflight CAMPAIGN WORKER LEASE PINS_RECEIPT RUNNING_RECEIPT PHY FREQ_MHZ COUNTRY NEW_RECEIPT
 wave7-cold-boot.sh ap-configure CAMPAIGN WORKER LEASE PINS_RECEIPT RUNNING_RECEIPT PREFLIGHT_RECEIPT HT20_OR_HE20 CREDENTIALS_JSON NEW_RECEIPT
 wave7-cold-boot.sh measurement-pins PINS_RECEIPT RUNNING_RECEIPT
+wave7-cold-boot.sh ap-configured-identity PINS RUNNING PREFLIGHT CONFIGURED
+wave7-cold-boot.sh ap-identity-key REPORT
 wave7-cold-boot.sh measurement-chain PINS STOCK UNEXPOSED START RUNNING DIAGNOSE
 wave7-cold-boot.sh hold-check LEASE
 wave7-cold-boot.sh self-test [SCRATCH]
@@ -823,7 +825,7 @@ ap_preflight_seal() (
 ap_configure() (
     [[ $# == 9 ]] || usage
     local campaign=$1 worker=$2 lease=$3 pins=$4 running=$5 preflight=$6 mode=$7 credentials=$8 out=$9
-    local hold values key phy freq country boot channel rc=0
+    local hold values key phy freq country boot rc=0
     local -a args
     [[ $mode == HT20 || $mode == HE20 ]] || die 'explicit supported 20 MHz mode required'
     # The credentials file is never copied into the evidence directory,
@@ -851,8 +853,6 @@ ap_configure() (
     phy=$(field "$preflight/preflight.txt" wiphy_name)
     freq=$(field "$preflight/preflight.txt" frequency_mhz)
     country=$(field "$preflight/preflight.txt" country)
-    channel=$(field "$preflight/preflight.txt" channel_observation | awk '{c=$4;gsub(/[][]/,"",c);if(c!~/^[1-9][0-9]*$/)exit 1;print c}') ||
-        die 'invalid observed channel'
     [[ $(field "$preflight/preflight.txt" ap_preflight_boot) == "$boot" &&
        $(field "$preflight/preflight.txt" width_mhz) == 20 &&
        $(rg -Fxc COLD_BOOT_AP_PREFLIGHT_PASS "$preflight/preflight.txt") == 1 ]] ||
@@ -889,29 +889,13 @@ ap_configure() (
     ((rc==0)) || die "AP setup incomplete; original boot retained: $out"
     lease_check "$worker" "$lease"
     if ! { [[ $(hold_check "$lease") == "$hold" &&
-       $(measurement_pins "$pins" "$running") == "$values" &&
-       $(field "$out/configure.txt" boot_id) == "$boot" &&
-       $(field "$out/configure.txt" kernel_note_sha256) == "$(field "$pins/pins.txt" kernel_note_sha256)" &&
-       $(field "$out/configure.txt" module_note_sha256) == "$(field "$running/observation.txt" loaded_module_note_sha256)" &&
-       $(field "$out/configure.txt" payload_sha256) == "$(field "$pins/pins.txt" payload_sha256)" &&
-       $(field "$out/configure.txt" kernel_release) == "$(field "$pins/pins.txt" release)" &&
-       $(field "$out/configure.txt" module) == "$(field "$pins/pins.txt" module)" &&
-       $(field "$out/configure.txt" mode) == diagnostic-ram &&
-       $(field "$out/configure.txt" channel) == "$channel" &&
-       $(field "$out/configure.txt" wiphy_name) == "$phy" &&
-       $(field "$out/configure.txt" wiphy_index) == "$(field "$preflight/preflight.txt" wiphy_index)" &&
-       $(field "$out/configure.txt" physical_parent) == "$(field "$preflight/preflight.txt" physical_parent)" &&
-       $(field "$out/configure.txt" frequency_mhz) == "$freq" &&
-       $(field "$out/configure.txt" width_mhz) == 20 &&
-       $(field "$out/configure.txt" country) == "$country" &&
-       $(field "$out/configure.txt" htmode) == "$mode" &&
-       $(field "$out/configure.txt" interface) == wave7-diag-ap0 &&
-       $(field "$out/configure.txt" role) == AP &&
-       $(rg -Fxc COLD_BOOT_AP_CONFIGURE_PASS "$out/configure.txt") == 1 ]] &&
+        $(measurement_pins "$pins" "$running") == "$values" ]] &&
         cmp -s "$running/observation.sha256" "$out/running.sha256" &&
         cmp -s "$preflight/preflight.sha256" "$out/preflight.sha256"; }; then
         die 'AP configuration observation identity changed'
     fi
+    ap_config_result "$pins" "$running" "$preflight" "$out" "$mode" >/dev/null ||
+        die 'AP configuration result rejected'
     printf 'observed-ap-configured\n' >"$out/status"
     printf 'COLD BOOT AP CONFIGURED (not traffic qualification): %s\n' "$out"
 )
@@ -919,6 +903,112 @@ ap_configure_seal() (
     cd "$1"
     sha256sum lease.txt hold.json running.sha256 preflight.sha256 harness-revision \
         harness.sha256 selection.sha256 configure.txt configure.stderr remote.rc
+)
+
+
+# Canonical exact interface envelope shared by configuration and traffic.
+# The additional channel fields remain in the configured receipt and
+# are checked against each actual measurement sample.
+ap_identity_key() (
+    [[ $# == 1 ]] || usage
+    local report=$1 name value
+    local -a keys=(boot_id kernel_release kernel_note_sha256 module_note_sha256 payload_sha256
+        mode module ipq5332 qcn6432 interface role ifindex wiphy_index wiphy_name wdev mac physical_parent wired_port)
+    # A development replacement is part of the actual loaded identity.
+    if rg -q '^loaded_development_sha256=' "$report"; then
+        keys+=(loaded_development_sha256)
+    fi
+    for name in "${keys[@]}"; do
+        value=$(field "$report" "$name") || die "missing/ambiguous AP identity: $name"
+        printf '%s=%s\n' "$name" "$value"
+    done
+)
+
+# Both live configuration completion and archived traffic admission use
+# this one semantic comparison; a valid checksum alone is insufficient.
+ap_config_result() (
+    local pins=$1 running=$2 preflight=$3 configured=$4 mode=$5
+    local report="$configured/configure.txt" selected="$preflight/preflight.txt"
+    local values stock boot rest key channel name expected actual parent ipq qcn
+    values=$(measurement_pins "$pins" "$running") || die 'invalid running observation'
+    read -r stock boot rest <<<"$values"
+    [[ -n $rest && $(field "$selected" ap_preflight_boot) == "$boot" &&
+       $(field "$selected" width_mhz) == 20 &&
+       $(rg -Fxc COLD_BOOT_AP_PREFLIGHT_PASS "$selected") == 1 ]] ||
+        die 'invalid original AP preflight'
+    key=$(bash "$remote" coldboot-ap-preflight-key "$selected") || die 'invalid original AP selection'
+    hash_value "$key" && [[ $(cat "$configured/selection.sha256") == "$key" ]] ||
+        die 'configured AP selection changed'
+    channel=$(field "$selected" channel_observation | awk '{c=$4;gsub(/[][]/,"",c);if(c!~/^[1-9][0-9]*$/)exit 1;print c}') ||
+        die 'invalid observed channel'
+    [[ $mode == HT20 || $mode == HE20 ]] || die 'invalid AP mode'
+    [[ $(cat "$configured/remote.rc") == 0 &&
+       $(field "$report" boot_id) == "$boot" &&
+       $(field "$report" kernel_note_sha256) == "$(field "$pins/pins.txt" kernel_note_sha256)" &&
+       $(field "$report" module_note_sha256) == "$(field "$running/observation.txt" loaded_module_note_sha256)" &&
+       $(field "$report" payload_sha256) == "$(field "$pins/pins.txt" payload_sha256)" &&
+       $(field "$report" kernel_release) == "$(field "$pins/pins.txt" release)" &&
+       $(field "$report" module) == "$(field "$pins/pins.txt" module)" &&
+       $(field "$report" mode) == diagnostic-ram &&
+       $(field "$report" channel) == "$channel" &&
+       $(field "$report" width_mhz) == 20 &&
+       $(field "$report" htmode) == "$mode" &&
+       $(field "$report" interface) == wave7-diag-ap0 &&
+       $(field "$report" role) == AP &&
+       $(rg -Fxc COLD_BOOT_AP_CONFIGURE_PASS "$report") == 1 ]] ||
+        die 'AP configuration observation identity changed'
+    for name in wiphy_name wiphy_index physical_parent frequency_mhz country; do
+        expected=$(field "$selected" "$name") || die "missing preflight $name"
+        actual=$(field "$report" "$name") || die "missing configured $name"
+        [[ $expected == "$actual" ]] || die "configured $name differs from preflight"
+    done
+    [[ $(field "$report" ifindex) =~ ^[1-9][0-9]*$ &&
+       $(field "$report" wiphy_index) =~ ^(0|[1-9][0-9]*)$ &&
+       $(field "$report" wdev) =~ ^0x[0-9a-f]+$ &&
+       $(field "$report" mac) =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] ||
+        die 'invalid configured interface identity'
+    parent=$(field "$report" physical_parent)
+    ipq=$(field "$report" ipq5332)
+    qcn=$(field "$report" qcn6432)
+    [[ $ipq != "$qcn" && ( $parent == "$ipq" || $parent == "$qcn" ) ]] ||
+        die 'configured AP not on original radio group'
+    # The running observation has the original physical group, not just
+    # a path supplied by the subsequent AP configuration.
+    [[ $ipq == "$(field "$running/observation.txt" ipq5332)" &&
+       $qcn == "$(field "$running/observation.txt" qcn6432)" ]] ||
+        die 'configured AP radio group changed'
+    if [[ -e $running/development-pins.txt || -L $running/development-pins.txt ]]; then
+        [[ $(field "$report" loaded_development_sha256) == "$(field "$running/development-pins.txt" module_sha256)" ]] ||
+            die 'configured replacement differs'
+    elif rg -q '^loaded_development_sha256=' "$report"; then
+        die 'unexpected configured replacement'
+    fi
+    ap_identity_key "$report"
+)
+
+# Archived inputs can outlive a worker's lease; this only proves the
+# original configuration transaction, not that the hardware is still up.
+ap_configured_identity() (
+    [[ $# == 4 ]] || usage
+    local pins=$1 running=$2 preflight=$3 configured=$4 hold mode receipt
+    archived_receipt observation_seal "$running" observation.sha256 observed-running ||
+        die 'archived running seal mismatch'
+    archived_receipt ap_preflight_seal "$preflight" preflight.sha256 observed-ap-preflight ||
+        die 'archived AP preflight seal mismatch'
+    archived_receipt ap_configure_seal "$configured" configure.sha256 observed-ap-configured ||
+        die 'archived AP configuration seal mismatch'
+    hold=$(cat "$running/hold.json")
+    for receipt in "$running" "$preflight" "$configured"; do
+        historical_scope "$receipt" || die 'invalid historical AP configuration scope'
+        [[ $(cat "$receipt/hold.json") == "$hold" ]] || die 'AP configuration recovery hold changed'
+    done
+    if ! { cmp -s "$running/observation.sha256" "$preflight/running.sha256" &&
+        cmp -s "$running/observation.sha256" "$configured/running.sha256" &&
+        cmp -s "$preflight/preflight.sha256" "$configured/preflight.sha256"; }; then
+        die 'AP configuration receipt chain differs'
+    fi
+    mode=$(field "$configured/configure.txt" htmode) || die 'missing configured AP mode'
+    ap_config_result "$pins" "$running" "$preflight" "$configured" "$mode"
 )
 
 # Check the original issue-owned lease scope, not its present-day expiry.
@@ -2221,6 +2311,7 @@ FIXTURE
     sed "s/^loaded_module_note_sha256=.*/loaded_module_note_sha256=$native_note/" \
         "$chain_running/observation.txt" >"$tmp/native-running-output"
     printf 'loaded_development_sha256=%s\n' "$native_hash" >>"$tmp/native-running-output"
+    printf 'ipq5332=/fixture/ipq\nqcn6432=/fixture/qcn\n' >>"$tmp/native-running-output"
     cat >"$tmp/native-observe-campaign" <<'FIXTURE'
 #!/bin/bash
 set -eu
@@ -2337,15 +2428,161 @@ cat "$root/ap-configure-output"
 FIXTURE
     chmod +x "$tmp/ap-configure-campaign"
     {
-        printf 'boot_id=%s\ninterface=wave7-diag-ap0\nrole=AP\nwiphy_name=phy0\nwiphy_index=0\nphysical_parent=/fixture/ipq\nfrequency_mhz=2412\nwidth_mhz=20\nchannel=1\ncountry=PL\nhtmode=HT20\nmac=02:12:34:56:78:9a\nmode=diagnostic-ram\n' "$fixture_boot"
+        printf 'boot_id=%s\ninterface=wave7-diag-ap0\nrole=AP\nwiphy_name=phy0\nwiphy_index=0\nphysical_parent=/fixture/ipq\nfrequency_mhz=2412\nwidth_mhz=20\nchannel=1\ncountry=PL\nhtmode=HT20\nmac=02:12:34:56:78:9a\nmode=diagnostic-ram\nifindex=17\nwdev=0x1\nwired_port=lan1\nipq5332=/fixture/ipq\nqcn6432=/fixture/qcn\n' "$fixture_boot"
         printf 'kernel_note_sha256=%s\nmodule_note_sha256=%s\npayload_sha256=%s\nkernel_release=%s\nmodule=%s\n' \
             "$(field "$tmp/pins/pins.txt" kernel_note_sha256)" "$(field "$tmp/native-running/observation.txt" loaded_module_note_sha256)" \
             "$(field "$tmp/pins/pins.txt" payload_sha256)" "$(field "$tmp/pins/pins.txt" release)" "$(field "$tmp/pins/pins.txt" module)"
+        printf 'loaded_development_sha256=%s\n' "$native_hash"
         printf 'COLD_BOOT_AP_CONFIGURE_PASS\n'
     } >"$tmp/ap-configure-output"
     ap_configure "$tmp/ap-configure-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" HT20 "$tmp/ap-credentials.json" "$tmp/ap-configured"
     [[ $(cat "$tmp/ap-configured/status") == observed-ap-configured ]] || die 'valid AP configuration receipt rejected'
     receipt_sealed ap_configure_seal "$tmp/ap-configured" configure.sha256 || die 'AP attempt seal mismatch'
+    local -a config_chain=("$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" "$tmp/ap-configured")
+    local original_identity
+    original_identity=$(ap_configured_identity "${config_chain[@]}") || die 'valid configured AP chain rejected'
+    [[ $original_identity == "$(ap_identity_key "$tmp/ap-configure-output")" ]] || die 'configured AP projection differs'
+    # A seal protects bytes, not semantic provenance; also exercise
+    # consistently resealed foreign/incomplete receipts.
+    local variant
+    for variant in hold selection boot replacement parent radio-group missing-wdev duplicate-ifindex failed; do
+        cp -a "$tmp/ap-configured" "$tmp/config-$variant"
+        case "$variant" in
+            hold) jq -c '.owner="foreign"' "$tmp/ap-configured/hold.json" >"$tmp/config-$variant/hold.json" ;;
+            selection) printf '%064d\n' 0 >"$tmp/config-$variant/selection.sha256" ;;
+            boot) sed -i 's/^boot_id=.*/boot_id=abcdefab-1234-1234-1234-123456789abc/' "$tmp/config-$variant/configure.txt" ;;
+            replacement) sed -i '/^loaded_development_sha256=/d' "$tmp/config-$variant/configure.txt" ;;
+            parent) sed -i 's|^physical_parent=.*|physical_parent=/fixture/qcn|' "$tmp/config-$variant/configure.txt" ;;
+            radio-group) sed -i 's|^qcn6432=.*|qcn6432=/foreign|' "$tmp/config-$variant/configure.txt" ;;
+            missing-wdev) sed -i '/^wdev=/d' "$tmp/config-$variant/configure.txt" ;;
+            duplicate-ifindex) printf 'ifindex=17\n' >>"$tmp/config-$variant/configure.txt" ;;
+            failed) printf '7\n' >"$tmp/config-$variant/remote.rc" ;;
+        esac
+        ap_configure_seal "$tmp/config-$variant" >"$tmp/config-$variant/configure.sha256"
+        reject ap_configured_identity "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" "$tmp/config-$variant"
+    done
+    reject ap_configured_identity "$tmp/pins" "$tmp/running" "$tmp/ap-preflight" "$tmp/ap-configured"
+    reject ap_configured_identity "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight-wrong" "$tmp/ap-configured"
+    cp -a "$tmp/ap-configured" "$tmp/config-replaced"
+    sed -i 's/^wdev=.*/wdev=0x2/' "$tmp/config-replaced/configure.txt"
+    ap_configure_seal "$tmp/config-replaced" >"$tmp/config-replaced/configure.sha256"
+    [[ $(ap_configured_identity "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" "$tmp/config-replaced") != "$original_identity" ]] ||
+        die 'replacement WDEV not represented in AP identity'
+    printf '%s\n' 'WAVE7 CONFIGURED AP RECEIPT JOIN FIXTURE PASS'
+
+    # Exercise the actual outer proof plus shared negotiated-security
+    # measurement. All remote observations are fixture transport; the
+    # mock cannot fall through to a real SSH implementation.
+    local proof_bin="$tmp/proof-bin" proof_lease
+    mkdir "$proof_bin"
+    mkdir "$(dirname "$(dirname "$lease")")/lease.traffic"
+    proof_lease="$(dirname "$(dirname "$lease")")/lease.traffic/lease.txt"
+    sed 's/^devices=Wave7$/devices=Wave7,Wyse/' "$lease" >"$proof_lease"
+    printf '%s\n' "$original_identity" >"$proof_bin/identity"
+    cat >"$proof_bin/ssh" <<'SSH_FIXTURE'
+#!/bin/bash
+set -euo pipefail
+root=${0%/*}
+command=${!#}
+script=$(cat)
+case "$command" in
+    *"coldboot-ap-active-identity "*)
+        [[ $command == *" wave7-diag-ap0 phy0 2412 PL" ]] || exit 99
+        printf 'capture\n' >>"$root/calls"
+        n=$(grep -c '^capture$' "$root/calls")
+        case "$(cat "$root/scenario"):$n" in
+            wrong-before:1|wrong-after:2) sed 's/^wdev=.*/wdev=0x2/' "$root/identity" ;;
+            *) cat "$root/identity" ;;
+        esac
+        ;;
+    *"bash -s -- preflight redox-lab-peer-"*)
+        printf 'preflight\n' >>"$root/calls"
+        [[ ! -e $root/associated ]]
+        printf 'wired=2: eno1 10.1.0.221/16\n'
+        ;;
+    *"bash -s -- prepare redox-lab-peer-"*)
+        printf 'prepare\n' >>"$root/calls"
+        touch "$root/associated"
+        printf 'WYSE LAB PEER PREPARED\n'
+        ;;
+    *"bash -s -- restore redox-lab-peer-"*)
+        printf 'restore\n' >>"$root/calls"
+        rm "$root/associated"
+        printf 'wired=2: eno1 10.1.0.221/16\nWYSE LAB PEER RESTORED\n'
+        ;;
+    *)
+        [[ -e $root/associated ]] || exit 99
+        printf 'measure\n' >>"$root/calls"
+        if [[ $script == *'wireless_module_inventory /proc/modules'* ]]; then
+            printf 'fixture inventory\n'
+        elif [[ $script == *'station get'* ]]; then
+            if [[ $command == *'sh -s -- wave7-diag-ap0 '* ]]; then
+                printf 'Station 02:12:34:56:78:9b (on wave7-diag-ap0)\n'
+            elif [[ $command == *'bash -s -- wlp2s0 '* ]]; then
+                printf 'Station 02:12:34:56:78:9a (on wlp2s0)\n'
+            else exit 99; fi
+            printf '\tauthorized: yes\n\tauthenticated: yes\n\tassociated: yes\n\tMFP: yes\n'
+        elif [[ $script == *'wpa_cli'* ]]; then
+            printf 'bssid=02:12:34:56:78:9a\naddress=02:12:34:56:78:9b\nfreq=2412\nwpa_state=COMPLETED\nkey_mgmt=SAE\npairwise_cipher=CCMP\ngroup_cipher=CCMP\n'
+        elif [[ $script == *'iw dev "$1" link'* ]]; then
+            printf 'Connected to 02:12:34:56:78:9a (on wlp2s0)\n\tfreq: 2412\n'
+        elif [[ $script == *'iw dev "$1" info'* ]]; then
+            if [[ $command == *'sh -s -- wave7-diag-ap0' ]]; then
+                printf 'Interface wave7-diag-ap0\n\tifindex 17\n\twdev 0x1\n\taddr 02:12:34:56:78:9a\n\ttype AP\n\twiphy 0\n'
+            elif [[ $command == *'bash -s -- wlp2s0'* ]]; then
+                printf 'Interface wlp2s0\n\tifindex 71\n\twdev 0x9\n\taddr 02:12:34:56:78:9b\n\ttype managed\n\twiphy 1\n'
+            else exit 99; fi
+            printf '\tchannel 1 (2412 MHz), width: 20 MHz, center1: 2412 MHz\n'
+        else
+            printf 'unexpected fixture command: %s\n' "$command" >&2
+            exit 99
+        fi
+        ;;
+esac
+SSH_FIXTURE
+    chmod +x "$proof_bin/ssh"
+    local scenario proof_output proof_status
+    for scenario in success wrong-before wrong-after; do
+        printf '%s\n' "$scenario" >"$proof_bin/scenario"
+        : >"$proof_bin/calls"
+        proof_output="$tmp/proof-$scenario"
+        local -a proof_args=(coldboot-lab-check "$proof_output" "$proof_lease"
+            "${config_chain[@]}" none wave7-diag-ap0 wlp2s0 02:12:34:56:78:9a 2412 20 SAE CCMP CCMP yes)
+        if [[ $scenario == success ]]; then
+            PATH="$proof_bin:$PATH" "$here/wave7-native-proof.sh" "${proof_args[@]}" >"$tmp/proof-$scenario.log" 2>&1 ||
+                { cat "$tmp/proof-$scenario.log"; die 'configured AP outer proof fixture failed'; }
+            proof_status='diagnostic-checked'
+        else
+            if PATH="$proof_bin:$PATH" "$here/wave7-native-proof.sh" "${proof_args[@]}" >"$tmp/proof-$scenario.log" 2>&1; then
+                die "accepted $scenario AP owner"
+            fi
+            proof_status=incomplete
+        fi
+        local -a proof_results=("$proof_output"/wave7-coldboot-check-*)
+        [[ ${#proof_results[@]} == 1 && $(cat "${proof_results[0]}/status") == "$proof_status" ]] ||
+            die "incorrect $scenario proof status"
+        [[ ! -e $proof_bin/associated ]] || die 'fixture peer not restored'
+        case "$scenario" in
+            success)
+                cmp -s "${proof_results[0]}/configured-identity.txt" "$proof_bin/identity" ||
+                    die 'configured identity not retained'
+                rg -Fxq restore "$proof_bin/calls" || die 'successful peer not restored'
+                sha256sum -c --status "${proof_results[0]}/native-proof-inputs.sha256"
+                ;;
+            wrong-before)
+                [[ $(cat "$proof_bin/calls") == capture ]] ||
+                    die 'wrong initial WDEV reached peer mutation'
+                rg -Fq 'live AP differs from original configuration' "$tmp/proof-$scenario.log"
+                ;;
+            wrong-after)
+                rg -Fxq restore "$proof_bin/calls" || die 'failed proof skipped peer restoration'
+                rg -Fq 'native AP owner changed during measurement' "$tmp/proof-$scenario.log"
+                ;;
+        esac
+    done
+    printf '%s\n' 'WAVE7 CONFIGURED AP OUTER MEASUREMENT FIXTURE PASS'
+
+
     if rg -q 'synthetic-fixture-key' "$tmp/ap-configured"; then die 'credential entered AP receipt'; fi
     # An interrupted or inconsistent observation remains incomplete;
     # invalid earlier evidence never reaches the transport.
@@ -2668,6 +2905,8 @@ case "${1:-}" in
         ;;
     ap-preflight) shift; ap_preflight "$@" ;;
     ap-configure) shift; ap_configure "$@" ;;
+    ap-configured-identity) shift; ap_configured_identity "$@" ;;
+    ap-identity-key) shift; ap_identity_key "$@" ;;
     measurement-chain) shift; measurement_chain "$@" ;;
     measurement-pins)
         [[ $# == 3 ]] || usage

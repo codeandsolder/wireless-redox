@@ -101,6 +101,8 @@ here=$3
 scenario=$4
 # shellcheck source=/dev/null
 source "$fixture/remote-functions.sh"
+# shellcheck source=./native-proof-common.sh
+source "$here/native-proof-common.sh"
 boot=12345678-1234-1234-1234-123456789abc
 stock=abcdefab-1234-1234-1234-123456789abc
 fixture_mac=02:12:34:56:78:9a
@@ -235,6 +237,14 @@ case "$scenario" in
            $(uci -q get wireless.diag_bss.ssid) == "$(jq -r .ssid "$fixture/credentials.json")" &&
            $(stat -c %a /etc/config/wireless) == 600 ]]
         [[ ! -e /tmp/wave7-coldboot-ap-configure/config ]]
+        active_args=("${args[@]:0:9}" wave7-diag-ap0 phy0 2412 PL)
+        coldboot_ap_active_identity "${active_args[@]}" >/tmp/active-identity
+        rg -Fxq 'wdev=0x1' /tmp/active-identity
+        scenario=held
+        if (coldboot_ap_active_identity "${active_args[@]}") >/tmp/retained.log 2>&1; then
+            echo 'retained interface accepted as active' >&2; exit 1
+        fi
+        scenario=success
         set +e
         ( set -e; coldboot_ap_configure "${args[@]}" ) >/tmp/repeat.log 2>&1
         repeat=$?
@@ -264,7 +274,8 @@ for scenario in success reload-fail held wrong-channel wrong-bssid wrong-parent 
 done
 sha256sum "$here/wave7-ap-config.uc" "$here/wave7-ap-config-test.sh" "$here/wave7-smoke-remote.sh" \
     "$root/usr/bin/ucode" "$root/sbin/uci" "$root/usr/bin/jsonfilter" \
-    "$root/usr/lib/ucode/uci.so" "$root/lib/ld-musl-aarch64.so.1" >"$out/inputs.sha256"
+    "$root/usr/lib/ucode/uci.so" "$root/lib/ld-musl-aarch64.so.1" \
+    "$here/native-proof-common.sh" >"$out/inputs.sha256"
 (cd "$out"; sha256sum inputs.sha256 policy.sha256 ./*.log) >"$out/evidence.sha256"
 printf 'ap-config-fixture-verified\n' >"$out/status"
 printf 'WAVE7 AP CONFIGURATION TRANSACTION SELF-TEST PASS (isolated, not RF qualification)\n'

@@ -434,17 +434,39 @@ stock/boot observer commands above):
 ```sh
 "$CAMPAIGN" hardware-run "$WORKER" "$LEASE" \
     scripts/physical-wireless/wave7-native-proof.sh coldboot-lab-run \
-    "$OUT/traffic" "$LEASE" "$OUT/pins" "$OUT/running" none \
+    "$OUT/traffic" "$LEASE" "$OUT/pins" "$OUT/running" \
+    "$OUT/ap-preflight" "$OUT/ap-configure" none \
     "$AP_IF" "$STA_IF" "$BSSID" "$FREQ_MHZ" "$WIDTH_MHZ" SAE CCMP CCMP yes \
     "$STA_IP" "$SERVER_IF" "$SERVER_IP" 30 1 3 "$PORT"
 ```
 
+All diagnostic proof modes require the exact original preflight and
+successful AP configuration receipts in addition to the running-module
+receipt. The same semantic validator used at configuration completion
+reopens the archived receipts, verifies the original seals, hold, boot,
+RF selection, actual replacement note/hash and both original radio
+parents, and projects the complete configured AP identity. An expired
+historical lease does not invalidate its evidence; the active measurement
+still requires a current joint lease. The requested AP, BSSID, frequency,
+20 MHz width and SAE/CCMP/CCMP/PMF must match that configuration.
+Before peer setup and after measurement, the live active-state capture
+must match the original ifindex, WDEV, address, wiphy, radio group,
+artifact and wired port. It also checks the actual original netifd
+reservation/up status (not held, pending or failed), hostapd ENABLED and
+matching nl80211 identity, single-link channel, retained policy hashes
+and current self-managed RF country/channel. A visible but retained
+interface is not active. The proof stores both original receipt seals,
+reports and canonical configured identity; they are checked again at
+completion. `ap-configured-identity PINS RUNNING PREFLIGHT CONFIGURED`
+provides the same offline configuration-chain check, without live or
+traffic acceptance.
+
 The `coldboot-lab-check/run` modes configure and restore only the stock
 Wyse peer within this same proof. The preconfigured-peer
 `coldboot-check/run` modes remain the generic proof interface for a
-separately managed association (including a native peer). The lab modes
-require `none`, `wlp2s0`, SAE/CCMP/CCMP and PMF, and bind the requested
-BSSID to the original native AP identity before peer configuration.
+separately managed association (including a native peer), but require
+the same original configured AP. The lab modes additionally require
+`none` and `wlp2s0`.
 They require issue #404 and both devices. A production lease cannot
 emit a diagnostic proof, and a diagnostic lease cannot emit a production
 proof. Use actual expected security and authorized channel/width, not

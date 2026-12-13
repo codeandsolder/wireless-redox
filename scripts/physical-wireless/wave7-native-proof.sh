@@ -13,14 +13,16 @@ source "$here/native-proof-common.sh"
 usage() {
     cat >&2 <<'EOF'
 Usage:
-  wave7-native-proof.sh check|run|coldboot-check|coldboot-run|coldboot-lab-check|coldboot-lab-run OUTPUT_ROOT LEASE_RECEIPT PINS_RECEIPT NATIVE_RECEIPT WYSE_MODULE_OR_none AP_IF STA_IF BSSID FREQ_MHZ WIDTH_MHZ AKM PAIRWISE GROUP PMF [STA_IP SERVER_IF SERVER_IP SECONDS STREAMS REPEATS PORT]
+  wave7-native-proof.sh check|run OUTPUT_ROOT LEASE_RECEIPT PINS_RECEIPT NATIVE_RECEIPT WYSE_MODULE_OR_none AP_IF STA_IF BSSID FREQ_MHZ WIDTH_MHZ AKM PAIRWISE GROUP PMF [STA_IP SERVER_IF SERVER_IP SECONDS STREAMS REPEATS PORT]
+  wave7-native-proof.sh coldboot-check|coldboot-run|coldboot-lab-check|coldboot-lab-run OUTPUT_ROOT LEASE_RECEIPT PINS_RECEIPT RUNNING_RECEIPT PREFLIGHT_RECEIPT CONFIGURED_RECEIPT WYSE_MODULE_OR_none AP_IF STA_IF BSSID FREQ_MHZ WIDTH_MHZ AKM PAIRWISE GROUP PMF [STA_IP SERVER_IF SERVER_IP SECONDS STREAMS REPEATS PORT]
   wave7-native-proof.sh self-test [SCRATCH]
 
 Execute the entire check or run inside one campaign hardware-run, with
 Wave7 and Wyse reserved. The caller owns configuration and restoration.
 Production PINS_RECEIPT and NATIVE_RECEIPT come from wave7-smoke.sh.
 coldboot-check/run requires #404 and the separate wave7-cold-boot.sh pins
-and running observation; it emits a diagnostic-only receipt.
+and running observation, sealed preflight and AP configuration; it emits
+a diagnostic-only receipt.
 coldboot-lab-check/run additionally owns one temporary Wyse lab SAE
 connection and its restoration; use none for the peer module and wlp2s0.
 The AP must use the existing lab profile SSID/key; the caller owns AP
@@ -181,19 +183,19 @@ EOF
     # Neither a production lease nor a diagnostic lease may cross the
     # outer proof classes, even before attempting any SSH observation.
     if "$here/wave7-native-proof.sh" coldboot-check "$tmp/forbidden" "$tmp/lease" \
-        missing missing none ap0 sta0 02:12:34:56:78:9a 5975 160 SAE CCMP CCMP yes \
+        missing missing missing missing none ap0 sta0 02:12:34:56:78:9a 5975 160 SAE CCMP CCMP yes \
         >"$tmp/forbidden.log" 2>&1; then
         die 'production lease accepted for diagnostic traffic'
     fi
     rg -Fq 'diagnostic traffic requires the #404 issue lease' "$tmp/forbidden.log"
     if "$here/wave7-native-proof.sh" coldboot-lab-check "$tmp/forbidden" "$tmp/lease" \
-        missing missing none ap0 wlp2s0 02:12:34:56:78:9a 2412 20 SAE CCMP CCMP yes \
+        missing missing missing missing none ap0 wlp2s0 02:12:34:56:78:9a 2412 20 SAE CCMP CCMP yes \
         >"$tmp/forbidden.log" 2>&1; then
         die 'production lease accepted for diagnostic lab setup'
     fi
     rg -Fq 'diagnostic traffic requires the #404 issue lease' "$tmp/forbidden.log"
     if "$here/wave7-native-proof.sh" coldboot-lab-check "$tmp/forbidden" "$tmp/lease" \
-        missing missing none ap0 sta0 02:12:34:56:78:9a 2412 20 SAE CCMP CCMP yes \
+        missing missing missing missing none ap0 sta0 02:12:34:56:78:9a 2412 20 SAE CCMP CCMP yes \
         >"$tmp/forbidden.log" 2>&1; then
         die 'lab setup accepted a foreign station interface'
     fi
@@ -220,14 +222,26 @@ if [[ ${1:-} == self-test ]]; then
     self_test "${2:-${TMPDIR:-/tmp}}"
     exit
 fi
-[[ ( $# == 15 && ( $1 == check || $1 == coldboot-check || $1 == coldboot-lab-check ) ) ||
-   ( $# == 22 && ( $1 == run || $1 == coldboot-run || $1 == coldboot-lab-run ) ) ]] || usage
 proof=native
 lab=0
-mode=$1 root=$2 lease=$3 pins=$4 native=$5 peer=$6
+case "${1:-}" in
+    check) [[ $# == 15 ]] || usage ;;
+    run) [[ $# == 22 ]] || usage ;;
+    coldboot-check|coldboot-lab-check) [[ $# == 17 ]] || usage ;;
+    coldboot-run|coldboot-lab-run) [[ $# == 24 ]] || usage ;;
+    *) usage ;;
+esac
+mode=$1 root=$2 lease=$3 pins=$4 native=$5
+shift 5
+preflight='' configured=''
 if [[ $mode == coldboot-lab-* ]]; then lab=1; mode=${mode/coldboot-lab-/coldboot-}; fi
-if [[ $mode == coldboot-* ]]; then proof=coldboot; mode=${mode#coldboot-}; fi
-shift 6
+if [[ $mode == coldboot-* ]]; then
+    proof=coldboot; mode=${mode#coldboot-}
+    preflight=$1 configured=$2
+    shift 2
+fi
+peer=$1
+shift
 ap=$1
 if ((lab)); then
     [[ $peer == none && $2 == wlp2s0 && $6 == SAE && $7 == CCMP && $8 == CCMP && $9 == yes ]] ||
@@ -250,6 +264,16 @@ if [[ $proof == coldboot ]]; then
     [[ $issue == 404 ]] || die 'diagnostic traffic requires the #404 issue lease'
     hold=$("$here/wave7-cold-boot.sh" hold-check "$lease") || die 'persistent recovery hold required'
     [[ $hold == "$(cat "$native/hold.json")" ]] || die 'diagnostic recovery hold changed'
+    # No association/traffic until the actual AP configuration is
+    # cryptographically bound to this diagnostic boot and recovery hold.
+    configured_identity=$("$here/wave7-cold-boot.sh" ap-configured-identity \
+        "$pins" "$native" "$preflight" "$configured") || die 'original configured AP receipt rejected'
+    [[ $ap == wave7-diag-ap0 &&
+       $3 == "$(lease_field "$configured/configure.txt" mac)" &&
+       $4 == "$(lease_field "$configured/configure.txt" frequency_mhz)" &&
+       $5 == "$(lease_field "$configured/configure.txt" width_mhz)" &&
+       $6 == SAE && $7 == CCMP && $8 == CCMP && $9 == yes ]] ||
+        die 'diagnostic measurement differs from configured AP/channel/security'
 
 else
     [[ $issue != 404 ]] || die 'diagnostic lease cannot produce a production proof'
@@ -267,6 +291,7 @@ sha256sum "$here/wave7-native-proof.sh" "$here/native-proof-common.sh" \
 pin_tool="$here/wave7-smoke.sh"
 pin_count=11
 capture_action='ap-identity'
+capture_args=("$ap")
 receipt_file="$native/native.txt"
 if [[ $proof == coldboot ]]; then
     pin_tool="$here/wave7-cold-boot.sh"
@@ -274,7 +299,10 @@ if [[ $proof == coldboot ]]; then
     if [[ -e $native/development-pins.txt || -L $native/development-pins.txt ]]; then
         pin_count=11
     fi
-    capture_action='coldboot-ap-identity'
+    capture_action='coldboot-ap-active-identity'
+    capture_args+=("$(lease_field "$configured/configure.txt" wiphy_name)"
+        "$(lease_field "$configured/configure.txt" frequency_mhz)"
+        "$(lease_field "$configured/configure.txt" country)")
     receipt_file="$native/observation.txt"
     sha256sum "$pin_tool" >>"$out/proof-sha256"
     printf '%s\n' "$hold" >"$out/hold.json"
@@ -286,6 +314,12 @@ cp "$pins/pins.txt" "$pins/pins.sha256" "$out/"
 cp "$receipt_file" "$out/verified-boot.txt"
 sha256sum "$out/pins.txt" "$out/pins.sha256" "$out/verified-boot.txt" >"$out/native-proof-inputs.sha256"
 if [[ $proof == coldboot ]]; then
+    cp "$preflight/preflight.sha256" "$out/ap-preflight.sha256"
+    cp "$preflight/preflight.txt" "$out/ap-preflight.txt"
+    cp "$configured/configure.sha256" "$out/ap-configure.sha256"
+    cp "$configured/configure.txt" "$out/ap-configure.txt"
+    printf '%s\n' "$configured_identity" >"$out/configured-identity.txt"
+    sha256sum "$out"/{ap-preflight.sha256,ap-preflight.txt,ap-configure.sha256,ap-configure.txt,configured-identity.txt} >>"$out/native-proof-inputs.sha256"
     cp "$native/observation.sha256" "$out/observation.sha256"
     cp "$native/start-evidence.sha256" "$out/start-evidence.sha256"
     sha256sum "$out/observation.sha256" "$out/start-evidence.sha256" "$out/hold.json" >>"$out/native-proof-inputs.sha256"
@@ -296,9 +330,13 @@ if [[ $proof == coldboot ]]; then
 fi
 capture() {
     cat "$here/native-proof-common.sh" "$here/wave7-smoke-remote.sh" |
-        wave "$capture_action" "${pin_tokens[@]}" "$ap" >"$1"
+        wave "$capture_action" "${pin_tokens[@]}" "${capture_args[@]}" >"$1"
 }
 capture "$out/before"
+if [[ $proof == coldboot ]]; then
+    [[ $("$pin_tool" ap-identity-key "$out/before") == "$configured_identity" ]] ||
+        die 'live AP differs from original configuration'
+fi
 lab_profile=
 restore_lab_peer() {
     local profile=$lab_profile
@@ -351,6 +389,14 @@ cmp -s "$out/before" "$out/after" || die 'native AP owner changed during measure
     die 'native artifact identity changed'
 if [[ $proof == coldboot ]]; then
     [[ $("$pin_tool" hold-check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    [[ $("$pin_tool" ap-configured-identity "$pins" "$native" "$preflight" "$configured") == "$configured_identity" &&
+       $("$pin_tool" ap-identity-key "$out/after") == "$configured_identity" ]] ||
+        die 'configured AP identity changed during measurement'
+    if ! { cmp -s "$preflight/preflight.sha256" "$out/ap-preflight.sha256" &&
+           cmp -s "$configured/configure.sha256" "$out/ap-configure.sha256"; }; then
+        die 'AP configuration receipts changed during measurement'
+    fi
+
     if ! cmp -s "$native/observation.sha256" "$out/observation.sha256" ||
        ! cmp -s "$native/start-evidence.sha256" "$out/start-evidence.sha256"; then
         die 'diagnostic observation or start evidence changed during measurement'

@@ -1241,13 +1241,90 @@ coldboot_ap_config_idle() {
     current=$(iw dev) || return 1
     printf '%s\n' "$current" | awk 'NF && $0 !~ /^phy#[0-9]+$/ {bad=1} END{exit bad}'
 }
+
+# Read-only state of the original configured AP, not merely a visible
+# netdev. Used both at setup completion and at each traffic boundary.
+coldboot_ap_active_state() (
+    local ap="$1" phy="$2" freq="$3" country="$4" identity="$5"
+    local status net info parsed expected mac index report reg ssid
+    [ "$ap" = wave7-diag-ap0 ] || die 'not the original configured AP'
+    [ -d /tmp/wave7-coldboot-ap-configure ] && [ ! -L /tmp/wave7-coldboot-ap-configure ] &&
+        [ -d /tmp/wave7-coldboot-ap-attempt ] && [ ! -L /tmp/wave7-coldboot-ap-attempt ] ||
+        die 'original AP reservations absent'
+    coldboot_ap_policy "" >/dev/null || die 'qualified retained netifd owner absent'
+    net=$(ubus -t 2 call network.wireless status '{"device":"diag_radio"}') ||
+        die 'original netifd owner unavailable'
+    [ "$(printf '%s' "$net" | jsonfilter -e '@.diag_radio.up')" = true ] &&
+        [ "$(printf '%s' "$net" | jsonfilter -e '@.diag_radio.coldboot_attempted')" = true ] &&
+        [ "$(printf '%s' "$net" | jsonfilter -e '@.diag_radio.pending')" = false ] &&
+        [ "$(printf '%s' "$net" | jsonfilter -e '@.diag_radio.retry_setup_failed')" = false ] ||
+        die 'original netifd attempt is not active'
+    status=$(ubus -t 2 call "hostapd.$ap" get_status) ||
+        die 'original hostapd owner unavailable'
+    mac=$(printf '%s\n' "$identity" | awk -F= '$1=="mac"{print $2}')
+    index=$(printf '%s\n' "$identity" | awk -F= '$1=="wiphy_index"{print $2}')
+    ssid=$(uci -q get wireless.diag_bss.ssid) || die 'configured SSID unavailable'
+    [ "$(printf '%s' "$status" | jsonfilter -e '@.status')" = ENABLED ] &&
+        [ "$(printf '%s' "$status" | jsonfilter -e '@.driver')" = nl80211 ] &&
+        [ "$(printf '%s' "$status" | jsonfilter -e '@.phy')" = "$phy" ] &&
+        [ "$(printf '%s' "$status" | jsonfilter -e '@.freq')" = "$freq" ] &&
+        [ "$(printf '%s' "$status" | jsonfilter -e '@.ssid')" = "$ssid" ] &&
+        [ "$(printf '%s' "$status" | jsonfilter -e '@.bssid' | tr 'A-F' 'a-f')" = "$mac" ] &&
+        [ "$(printf '%s\n' "$identity" | awk -F= '$1=="wiphy_name"{print $2}')" = "$phy" ] ||
+        die 'hostapd does not own original active AP'
+    [ "$(uci -q get wireless.diag_radio.phy)" = "$phy" ] &&
+        [ "$(uci -q get wireless.diag_radio.country)" = "$country" ] &&
+        [ "$(uci -q get wireless.diag_bss.ifname)" = "$ap" ] &&
+        [ "$(uci -q get wireless.diag_bss.encryption)" = sae+ccmp ] &&
+        [ "$(uci -q get wireless.diag_bss.ieee80211w)" = 2 ] ||
+        die 'original AP configuration differs'
+    info=$(iw dev "$ap" info) || return 1
+    printf '%s\n' "$info" | awk -v freq="$freq" '
+        /MLD with links:|^[[:space:]]*(- )?link ID[[:space:]]/ {bad=1}
+        $1=="channel" {n++; if($3!="("freq || $4!="MHz)," || $5!="width:" || $6!=20 || $7!~/^MHz[,]?$/) bad=1}
+        END{exit(bad || n!=1)}' || die 'unexpected AP channel width or MLD'
+    parsed=$(printf '%s\n' "$info" | native_iw_identity "$ap" AP) ||
+        die 'ambiguous active AP identity'
+    expected=$(printf '%s\n' "$identity" | awk -F= '
+        $1=="ifindex"{i=$2;ni++} $1=="wiphy_index"{p=$2;np++}
+        $1=="mac"{a=$2;na++} $1=="wdev"{w=$2;nw++}
+        END {if(ni!=1||np!=1||na!=1||nw!=1)exit 1;print i,p,a,w}') || return 1
+    [ "$parsed" = "$expected" ] || die 'AP owner changed during active-state observation'
+    report=$(iw phy "$phy" info) || return 1
+    printf '%s\n' "$report" | coldboot_ap_channel /dev/stdin "$phy" "$index" "$freq" >/dev/null ||
+        die 'active AP channel not admitted'
+    reg=$(iw reg get) || return 1
+    printf '%s\n' "$reg" | coldboot_ap_country /dev/stdin "$index" "$country" ||
+        die 'active AP country changed'
+)
+coldboot_ap_active_identity() (
+    local stock="$1" id="$2" release="$3" knote="$4" module="$5"
+    local modhash="$6" mnote="$7" config="$8" payload="$9"
+    shift 9
+    local ap phy freq country result
+    case "$#" in
+        4)
+            ap="$1"; phy="$2"; freq="$3"; country="$4"
+            result=$(coldboot_ap_identity "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" "$ap") || return 1
+            ;;
+        6)
+            ap="$3"; phy="$4"; freq="$5"; country="$6"
+            result=$(coldboot_ap_identity "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" "$1" "$2" "$ap") || return 1
+            ;;
+        *) die 'invalid active AP identity arguments' ;;
+    esac
+    coldboot_ap_active_state "$ap" "$phy" "$freq" "$country" "$result" || return 1
+    [ "$(boot_id)" = "$id" ] && [ "$(digest /sys/kernel/notes)" = "$knote" ] ||
+        die 'original boot changed during active-state observation'
+    printf '%s\n' "$result"
+)
 coldboot_ap_configure() (
     local stock="$1" id="$2" release="$3" knote="$4" module="$5"
     local modhash="$6" mnote="$7" config="$8" payload="$9"
     shift 9
     local phy freq country mode preflight_key replacement_hash="" replacement_note=""
     local preflight channel channel_line current_channel wired network_hash attempt=/tmp/wave7-coldboot-ap-configure
-    local ap=wave7-diag-ap0 result index parent mac host_status info _ net_status enabled=0 staged=0
+    local ap=wave7-diag-ap0 result index parent host_status _ net_status enabled=0 staged=0
     case "$#" in
         5) phy="$1"; freq="$2"; country="$3"; mode="$4"; preflight_key="$5" ;;
         7) replacement_hash="$1"; replacement_note="$2"; phy="$3"; freq="$4"; country="$5"; mode="$6"; preflight_key="$7" ;;
@@ -1352,26 +1429,14 @@ coldboot_ap_configure() (
         break
     done
     [ "$enabled" = 1 ] || die 'AP enablement not observed; original attempt retained'
-    [ -d /tmp/wave7-coldboot-ap-attempt ] && [ ! -L /tmp/wave7-coldboot-ap-attempt ] ||
-        die 'netifd original attempt not active'
-    info=$(iw dev "$ap" info) || return 1
-    printf '%s\n' "$info" | awk -v freq="$freq" '
-        /MLD with links:|^[[:space:]]*(- )?link ID[[:space:]]/ {bad=1}
-        $1=="channel" {n++; if($3!="("freq || $4!="MHz)," || $5!="width:" || $6!=20 || $7!~/^MHz[,]?$/) bad=1}
-        END{exit(bad || n!=1)}' || die 'unexpected AP channel width or MLD'
     if [ -n "$replacement_hash" ]; then
-        result=$(coldboot_ap_identity "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" \
-            "$replacement_hash" "$replacement_note" "$ap") || return 1
+        result=$(coldboot_ap_active_identity "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" \
+            "$replacement_hash" "$replacement_note" "$ap" "$phy" "$freq" "$country") || return 1
     else
-        result=$(coldboot_ap_identity "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" "$ap") || return 1
+        result=$(coldboot_ap_active_identity "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" \
+            "$ap" "$phy" "$freq" "$country") || return 1
     fi
-    mac=$(printf '%s\n' "$result" | awk -F= '$1=="mac"{print $2}')
-    [ "$(printf '%s' "$host_status" | jsonfilter -e '@.driver')" = nl80211 ] &&
-        [ "$(printf '%s' "$host_status" | jsonfilter -e '@.phy')" = "$phy" ] &&
-        [ "$(printf '%s' "$host_status" | jsonfilter -e '@.freq')" = "$freq" ] &&
-        [ "$(printf '%s' "$host_status" | jsonfilter -e '@.ssid')" = "$(uci -q get wireless.diag_bss.ssid)" ] &&
-        [ "$(printf '%s' "$host_status" | jsonfilter -e '@.bssid' | tr 'A-F' 'a-f')" = "$mac" ] &&
-        [ "$(printf '%s\n' "$result" | awk -F= '$1=="physical_parent"{print $2}')" = "$parent" ] &&
+    [ "$(printf '%s\n' "$result" | awk -F= '$1=="physical_parent"{print $2}')" = "$parent" ] &&
         [ "$(printf '%s\n' "$result" | awk -F= '$1=="wiphy_index"{print $2}')" = "$index" ] &&
         [ "$(digest /etc/config/network)" = "$network_hash" ] &&
         [ "$(wired_path)" = "$wired" ] || die 'AP or wired management owner differs'
@@ -1452,6 +1517,11 @@ case "${1:-}" in
         [ "$#" -eq 4 ] || die 'coldboot-ap-country-test REPORT INDEX COUNTRY'
         shift
         coldboot_ap_country "$@"
+        ;;
+    coldboot-ap-active-identity)
+        { [ "$#" -eq 14 ] || [ "$#" -eq 16 ]; } || die 'coldboot-ap-active-identity requires diagnostic artifact and configured AP selection'
+        shift
+        coldboot_ap_active_identity "$@"
         ;;
     coldboot-ap-identity)
         { [ "$#" -eq 11 ] || [ "$#" -eq 13 ]; } || die 'coldboot-ap-identity requires diagnostic artifact and original AP'
