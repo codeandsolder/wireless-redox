@@ -217,6 +217,43 @@ impl DatapathPause {
         Ok(radios)
     }
 
+    /// Lend the actual original mapping and software producer pause to a
+    /// bounded external recovery service. Both firmware owners are powered
+    /// throughout the borrow. No independent pause may be substituted.
+    /// A pre-reset pass may still own staged producer leases; later stages
+    /// require the exact original pause to have drained. This is not a
+    /// physical exclusion proof. The callback must not reenter power or
+    /// resource locks, wait on the group worker, or retain the mapping.
+    #[inline(never)]
+    pub(crate) fn with_mapping<P: htc::Protocol, T>(
+        &self,
+        members: &Members<'_, P>,
+        permit: &StagePermit,
+        setup: Setup,
+        action: impl FnOnce(&crate::ce::Mapping, &datapath::ProducerPause) -> Result<T>,
+    ) -> Result<T> {
+        self.check(members, permit, permit.stage())?;
+        if self.joined != [true; 2]
+            || self.resumed
+            || (permit.stage() != Stage::PreReset && !self.pause.drained())
+        {
+            return Err(EBUSY);
+        }
+        if setup != permit.setup() && setup != permit.peer() {
+            return Err(EINVAL);
+        }
+        let hif = &members.hifs[members.index(setup)?];
+        let result = members.powered(|| {
+            hif.0
+                .resources
+                .with(|armed| action(armed.fixed_mapping()?, &self.pause))
+        })?;
+        if now_ns()? >= permit.deadline_ns() {
+            return Err(ETIMEDOUT);
+        }
+        Ok(result)
+    }
+
     /// Join the original IRQ/NAPI/delayed-process callbacks once. Pending
     /// software leases (including prepared TX) wake the original pair
     /// worker on their final return. No polling of producer counters.
@@ -421,6 +458,7 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         &mut self,
         permit: &StagePermit,
         members: &Members<'_, P>,
+        pause: &DatapathPause,
     ) -> Result<HostProgress<()>>;
 
     /// Establish actual firmware and external producer exclusion after
@@ -432,6 +470,7 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         &mut self,
         permit: &StagePermit,
         members: &Members<'_, P>,
+        pause: &DatapathPause,
         group_ready_ns: u64,
     ) -> Result<HostProgress<()>>;
 
@@ -443,6 +482,7 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         &mut self,
         permit: &StagePermit,
         members: &Members<'_, P>,
+        pause: &DatapathPause,
         group_ready_ns: u64,
     ) -> Result;
 
@@ -456,7 +496,20 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         &mut self,
         permit: &StagePermit,
         members: &Members<'_, P>,
+        pause: &DatapathPause,
         group_ready_ns: u64,
+    ) -> Result<HostProgress<()>>;
+
+    /// Reconstruct and prime external service rings only after BOTH native
+    /// ring namespaces and old shared RX references are reconciled. The
+    /// preceding reconcile callback must join the external TX cohort
+    /// without rebuilding its rings. A pending result retains the same
+    /// external owner and arranges its next bounded pass.
+    fn repopulate(
+        &mut self,
+        permit: &StagePermit,
+        members: &Members<'_, P>,
+        pause: &DatapathPause,
     ) -> Result<HostProgress<()>>;
 
     /// Reconcile one actual upper REO owner after both physical command
@@ -467,6 +520,7 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         &mut self,
         permit: &StagePermit,
         members: &Members<'_, P>,
+        pause: &DatapathPause,
         receipt: &wireless_ath12k::reo::RecoveryAbort<wireless_ath12k::reo::Ticket>,
     ) -> Result;
 
@@ -476,6 +530,7 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         &mut self,
         permit: &StagePermit,
         members: &Members<'_, P>,
+        pause: &DatapathPause,
     ) -> Result<HostProgress<()>>;
 
     /// Finish restoring the external host services. Both members' rings
@@ -485,6 +540,7 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         &mut self,
         permit: &StagePermit,
         members: &Members<'_, P>,
+        pause: &DatapathPause,
     ) -> Result<HostProgress<()>>;
 
     /// Reopen original upper software admissions only after both firmware
@@ -496,6 +552,7 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
 struct PhysicalState {
     pause: Option<KBox<DatapathPause>>,
     reo_resumed: [bool; 2],
+    refill_repopulated: [bool; 2],
 }
 
 #[derive(Default)]
@@ -588,7 +645,7 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
         {
             return Ok(HostProgress::AwaitEvent);
         }
-        self.host.pre_reset(permit, self.members)
+        self.host.pre_reset(permit, self.members, pause)
     }
 
     fn drained(&mut self, permit: &StagePermit) -> Result<bool> {
@@ -628,12 +685,16 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
     }
 
     fn exclude(&mut self, permit: &StagePermit, ready: u64) -> Result<HostProgress<()>> {
-        self.host.exclude(permit, self.members, ready)
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        pause.check(self.members, permit, Stage::PostResetStart)?;
+        self.host.exclude(permit, self.members, pause, ready)
     }
 
     fn verify_excluded(&mut self, permit: &StagePermit, ready: u64) -> Result {
-        self.members.stage(permit)?;
-        self.host.verify_excluded(permit, self.members, ready)
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        pause.check(self.members, permit, Stage::PostResetStart)?;
+        self.host
+            .verify_excluded(permit, self.members, pause, ready)
     }
 
     #[inline(never)]
@@ -665,7 +726,7 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
         {
             return Ok(HostProgress::AwaitEvent);
         }
-        self.host.reconcile(permit, self.members, ready)
+        self.host.reconcile(permit, self.members, pause, ready)
     }
 
     fn reconcile_local(&mut self, permit: &StagePermit) -> Result {
@@ -689,18 +750,25 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
     }
 
     fn repopulate(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
+        let index = self.members.index(permit.setup())?;
         let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
         let radios = pause.check(self.members, permit, Stage::PostResetStart)?;
-        self.members.powered(|| {
-            // SAFETY: both original packet/reference reconciliations and
-            // both physical restores completed in the paired sequence.
-            unsafe {
-                pause
-                    .pause
-                    .repopulate_refill([&radios[0], &radios[1]], permit)
-            }
-        })?;
-        Ok(HostProgress::Complete(()))
+        if !self.physical.refill_repopulated[index] {
+            self.members.powered(|| {
+                // SAFETY: both original packet/reference reconciliations and
+                // both physical restores completed in the paired sequence.
+                unsafe {
+                    pause
+                        .pause
+                        .repopulate_refill([&radios[0], &radios[1]], permit)
+                }
+            })?;
+            self.physical.refill_repopulated[index] = true;
+        }
+        // Both shared RX owner reconciliations and original host ring
+        // restorations already passed. External recovery can now rebase
+        // its original rings without repeating native refill publication.
+        self.host.repopulate(permit, self.members, pause)
     }
 
     #[inline(never)]
@@ -717,7 +785,8 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
             let Some(receipt) = command.next()? else {
                 break;
             };
-            self.host.reconcile_reo(permit, self.members, &receipt)?;
+            self.host
+                .reconcile_reo(permit, self.members, pause, &receipt)?;
             command.acknowledge(&receipt)?;
         }
         if command.reconciled()? {
@@ -728,7 +797,9 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
     }
 
     fn restore_peers(&mut self, permit: &StagePermit) -> Result<HostProgress<()>> {
-        self.host.restore_peers(permit, self.members)
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        pause.check(self.members, permit, Stage::PostResetStart)?;
+        self.host.restore_peers(permit, self.members, pause)
     }
 
     fn verify_retained(&mut self, permit: &StagePermit) -> Result {
@@ -747,7 +818,9 @@ impl<P: htc::Protocol> Operations for HostBackend<'_, '_, P> {
             pause.pause.resume_reo([&radios[0], &radios[1]], permit)?;
             self.physical.reo_resumed[index] = true;
         }
-        self.host.complete(permit, self.members)
+        let pause = self.physical.pause.as_ref().ok_or(EINVAL)?;
+        pause.check(self.members, permit, Stage::PostResetComplete)?;
+        self.host.complete(permit, self.members, pause)
     }
 
     fn resume(&mut self, permit: &StagePermit) -> Result {
