@@ -29,6 +29,7 @@ pub const ACK_OFFSET: u32 = 8;
 pub const TEST_COMMAND_BYTES: usize = 36;
 
 /// Encode the exact WBE1.4 WAL debug request for ordinary UMAC recovery.
+///
 /// The original handler requires an existing VDEV and a configured mailbox.
 /// QCN6432 dispatch: module 0x48 -> d01a945c, group 2 index 0x8e ->
 /// d01acb30; option 1 calls d0168db0(4). No MLO teardown or error injection.
