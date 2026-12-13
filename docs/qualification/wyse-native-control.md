@@ -3159,7 +3159,11 @@ paused queues and include both descriptors and token ownership.
 Partial or ambiguous resume cannot admit an event window.
 
 All 111 focused tests (ten suites) and strict all-target/all-feature
-Clippy passed on the code checkpoint. Receipt directory:
+Clippy passed on the code checkpoint. Exact native Kbuild/modpost passed,
+all 44 input ABI checks passed, and the final linked ELF covered 2852
+functions with a 2040-byte maximum stack frame (2048-byte limit).
+Module SHA256 f602c1a8193475676a3619f6e70a5417e343eb7b015d398c8ed95f83425be0d1.
+Receipt directory:
 `/home/jan/build/wireless-redox/quality/mt7925-control-event-window-20261213-d86ba971/`.
 This closes the software event-processing admission gap, not physical
 producer exclusion or WCID reuse authority. The next stock capture
