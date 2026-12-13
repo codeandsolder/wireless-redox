@@ -372,8 +372,7 @@ pub(crate) struct Cursor {
     progressed: [bool; 4],
     selected: Option<QueueId>,
     pending: Option<Pending>,
-    retired: Option<mac::Packet<HostSkb>>,
-    joined: Option<(HostSkb, mac::Terminal, bool)>,
+    retired: status::SoftwareTerminal,
 }
 
 impl Cursor {
@@ -383,51 +382,20 @@ impl Cursor {
             progressed: [false; 4],
             selected: None,
             pending: None,
-            retired: None,
-            joined: None,
+            retired: status::SoftwareTerminal::new(),
         }
-    }
-
-    fn take_retired(
-        &mut self,
-        statuses: &status::Queue,
-    ) -> core::result::Result<Option<mac::Packet<HostSkb>>, Failure> {
-        if let Some(packet) = self.retired.as_ref() {
-            statuses.awaiting(packet.route(), packet.status_cookie())?;
-        }
-        Ok(self.retired.take())
     }
 
     pub(crate) fn idle(&self) -> bool {
-        self.selected.is_none()
-            && self.pending.is_none()
-            && self.retired.is_none()
-            && self.joined.is_none()
+        self.selected.is_none() && self.pending.is_none() && self.retired.empty()
     }
 
-    /// Retire the software packet exactly once. A failed status join retains
-    /// the already retired original skb, never another scheduler receipt.
     pub(crate) fn finish_retired(
         &mut self,
         statuses: &mut status::Queue,
         accounting: &dyn status::Accounting,
     ) -> core::result::Result<Option<HostSkb>, Failure> {
-        if self.joined.is_none() {
-            if let Some(packet) = self.take_retired(statuses)? {
-                let (skb, terminal) = packet.retire();
-                self.joined = Some((skb, terminal, false));
-            }
-        }
-        let Some((skb, terminal, acked)) = self.joined.take() else {
-            return Ok(None);
-        };
-        match status::complete(statuses, accounting, skb, terminal, acked) {
-            Ok(returned) => Ok(returned),
-            Err(retained) => {
-                self.joined = Some(retained);
-                Err(Failure::Ownership)
-            }
-        }
+        self.retired.finish(statuses, accounting)
     }
 
     fn release(
@@ -448,11 +416,11 @@ impl Cursor {
         how: Cancel,
         now: u64,
     ) -> core::result::Result<(), Failure> {
-        if self.retired.is_some() || self.joined.is_some() {
+        if !self.retired.empty() {
             return Err(Failure::Ownership);
         }
         let pending = self.pending.as_mut().ok_or(Failure::Ownership)?;
-        self.retired = pending.cancel(radio, how, now)?;
+        let _ = self.retired.take(|| pending.cancel(radio, how, now))?;
         self.pending = None;
         self.release(radio, now)
     }
@@ -668,7 +636,7 @@ impl Cursor {
         {
             return Err(Failure::RecoveryRequired);
         }
-        if self.retired.is_some() {
+        if !self.retired.empty() {
             self.progressed[ac.index()] = true;
             Ok(Step::Retired(error))
         } else if replan {

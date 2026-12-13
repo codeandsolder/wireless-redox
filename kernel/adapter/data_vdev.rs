@@ -381,11 +381,11 @@ impl Owner {
     }
 
     /// Release process ownership only with original fenced group proof.
-    pub(crate) fn retire_fenced<P: htc::Protocol>(
+    pub(crate) fn retire_fenced(
         &mut self,
-        proof: &super::hif_start::Drained<'_, P>,
+        proof: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
     ) -> Result {
-        if proof.boot() != self.session.target().radio.boot {
+        if !proof.quiesced().contains(self.session.target().radio.boot) {
             return Err(EINVAL);
         }
         self.mapped = None;

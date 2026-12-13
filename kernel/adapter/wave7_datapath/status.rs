@@ -80,3 +80,62 @@ pub(crate) fn prepare<I: ProfileSource>(
         output,
     )
 }
+
+/// Retain a single original software packet and its joined terminal until
+/// accounting/status ownership accepts it. Both scheduler cancellation and
+/// ordered interface drain use this same transition, with no second FIFO.
+pub(crate) struct SoftwareTerminal {
+    packet: Option<mac::Packet<HostSkb>>,
+    joined: Option<(HostSkb, mac::Terminal, bool)>,
+}
+
+impl SoftwareTerminal {
+    pub(crate) const fn new() -> Self {
+        Self {
+            packet: None,
+            joined: None,
+        }
+    }
+
+    pub(crate) fn empty(&self) -> bool {
+        self.packet.is_none() && self.joined.is_none()
+    }
+
+    /// Take one packet from its original queue only while the scratch is empty.
+    pub(crate) fn take(
+        &mut self,
+        drain: impl FnOnce() -> core::result::Result<Option<mac::Packet<HostSkb>>, super::Failure>,
+    ) -> core::result::Result<bool, super::Failure> {
+        if !self.empty() {
+            return Err(super::Failure::Ownership);
+        }
+        self.packet = drain()?;
+        Ok(self.packet.is_some())
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        statuses: &mut Queue,
+        accounting: &dyn Accounting,
+    ) -> core::result::Result<Option<HostSkb>, super::Failure> {
+        if self.joined.is_none() {
+            if let Some(packet) = self.packet.as_ref() {
+                statuses.awaiting(packet.route(), packet.status_cookie())?;
+            }
+            if let Some(packet) = self.packet.take() {
+                let (skb, terminal) = packet.retire();
+                self.joined = Some((skb, terminal, false));
+            }
+        }
+        let Some((skb, terminal, acked)) = self.joined.take() else {
+            return Ok(None);
+        };
+        match complete(statuses, accounting, skb, terminal, acked) {
+            Ok(returned) => Ok(returned),
+            Err(retained) => {
+                self.joined = Some(retained);
+                Err(super::Failure::Ownership)
+            }
+        }
+    }
+}

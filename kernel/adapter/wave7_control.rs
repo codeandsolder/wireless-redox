@@ -533,6 +533,29 @@ impl Ap {
         Ok(retired)
     }
 
+    /// The original firmware/packet producers have all drained. Do not
+    /// synthesize a VDEV stop acknowledgement: reclaim the original shared
+    /// configuration and return its RF grants for fenced regulatory retirement.
+    pub(crate) fn reclaim_fenced(
+        &mut self,
+        proof: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> Outcome<Retired> {
+        if !proof.quiesced().contains(self.target().radio.boot)
+            || self.shared.has_associations()
+            || self.group.pending()
+        {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        let retained = self
+            .shared
+            .reclaim_link_quiesced(self.identity)
+            .map_err(invalid)?;
+        self.pending = None;
+        self.intent = None;
+        self.port_policy = None;
+        Ok(retained)
+    }
+
     /// Abort unpublished operations or fault published ones. Faulted owners
     /// remain resident and require recovery; do not retry an uncertain start.
     pub(crate) fn abort<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Outcome<Retired> {
@@ -990,10 +1013,10 @@ impl ApPeer {
         self.release_shared(ap, pool)
     }
 
-    pub(crate) fn retire_fenced<P: htc::Protocol, B>(
+    pub(crate) fn retire_fenced<B>(
         &mut self,
         ap: &mut Ap,
-        proof: &super::hif_start::Drained<'_, P>,
+        proof: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
         pool: &mut wireless_core::ApPackets<B>,
     ) -> Outcome<()> {
         self.check(ap)?;

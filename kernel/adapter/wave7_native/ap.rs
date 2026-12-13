@@ -7,11 +7,13 @@
 //! together with the shared scheduler attachments.
 
 use kernel::{prelude::*, sync::Arc};
-use wireless_ath12k::{transport::VifTarget, wmi_vdev::DataFormat};
+use wireless_ath12k::{
+    platform_lifecycle::DevicesDrained, transport::VifTarget, wmi_vdev::DataFormat,
+};
 use wireless_cfg80211::{
     dispatch::{Socket, Target},
     inventory::{InterfaceId, LinkId, Physical, ProfileSource, Registry, capability::Role},
-    regulatory::PolicyProvider,
+    regulatory::{self as rf, PolicyProvider},
 };
 use wireless_mac80211::runtime::tx::{SequenceSource, ap::Spec};
 
@@ -23,7 +25,7 @@ use crate::{
     host_skb::HostSkb,
     htc,
     netdev::TxStats,
-    wave7_control::{Ap, ApPeer},
+    wave7_control::{Ap, ApPeer, Retired},
     wave7_datapath::{ap_owner, group_owner},
     wireless_core,
 };
@@ -46,6 +48,7 @@ pub(super) struct Bss {
     vdev: KBox<data_vdev::Owner>,
     local: Option<KBox<data_peer::Owner>>,
     ap: Option<KBox<Ap>>,
+    retained: Option<KBox<Retired>>,
     pub(super) group: Option<group_owner::Owner>,
     stats: Arc<TxStats>,
 }
@@ -88,6 +91,7 @@ impl Bss {
             vdev,
             local: None,
             ap: None,
+            retained: None,
             group: None,
             stats,
         }))
@@ -216,6 +220,72 @@ impl Bss {
             .map_err(Failure::Dispatch)
     }
 
+    pub(super) fn close(&mut self, radio: &mut wireless_core::Radio<HostSkb>) -> Outcome<()> {
+        self.vdev.close();
+        if let Some(local) = self.local.as_deref_mut() {
+            local.close();
+        }
+        if let Some(group) = self.group.as_mut() {
+            group.close(radio).map_err(Failure::Dispatch)?;
+        }
+        Ok(())
+    }
+
+    /// Retire the local VDEV and self peer only after the actual group
+    /// fence and every remote association and software terminal join.
+    #[inline(never)]
+    pub(super) fn retire_fenced<R: PolicyProvider>(
+        &mut self,
+        proof: &DevicesDrained<'_>,
+        radio: &mut wireless_core::Radio<HostSkb>,
+        mut authority: Option<&mut rf::Owner<'_, R>>,
+    ) -> Outcome<()> {
+        if !proof.quiesced().contains(self.target().radio.boot) {
+            return Err(Failure::Kernel(EINVAL));
+        }
+        if self.group.is_some() {
+            group_owner::Owner::retire(&mut self.group, radio).map_err(Failure::Dispatch)?;
+        }
+        if let Some(ap) = self.ap.as_deref_mut() {
+            // Reserve storage before taking the original RF and template owners.
+            let slot =
+                KBox::new_uninit(GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
+            let local = self.local.as_deref_mut().ok_or(Failure::Kernel(ENODEV))?;
+            ap.join_group_key_fenced(proof, local)?;
+            self.retained = Some(slot.write(ap.reclaim_fenced(proof)?));
+            self.ap = None;
+        }
+        if let Some(local) = self.local.as_deref_mut() {
+            local.retire_fenced(proof).map_err(Failure::Kernel)?;
+            self.local = None;
+        }
+        self.vdev.retire_fenced(proof).map_err(Failure::Kernel)?;
+        if let Some(retained) = self.retained.as_deref_mut() {
+            if let Some(config) = &retained.active {
+                let owner = authority.as_deref_mut().ok_or(Failure::Kernel(ENODEV))?;
+                owner
+                    .release_after_uncertain_drain(
+                        config.channel.ticket,
+                        crate::monitor_control::now_ms(),
+                    )
+                    .map_err(|_| Failure::Kernel(EIO))?;
+                retained.active = None;
+            }
+            if let Some(switch) = &retained.target {
+                let owner = authority.as_deref_mut().ok_or(Failure::Kernel(ENODEV))?;
+                owner
+                    .release_after_uncertain_drain(
+                        switch.target.channel.ticket,
+                        crate::monitor_control::now_ms(),
+                    )
+                    .map_err(|_| Failure::Kernel(EIO))?;
+                retained.target = None;
+            }
+            self.retained = None;
+        }
+        Ok(())
+    }
+
     pub(super) fn vdev_receipt(&mut self, receipt: wireless_ath12k::vdev::Receipt) -> Outcome<()> {
         use wireless_ath12k::vdev::Operation;
         if receipt.ticket.target() != self.target() {
@@ -262,6 +332,43 @@ impl Remote {
             control,
             data: None,
         }))
+    }
+
+    pub(super) fn close(
+        &mut self,
+        radio: &mut wireless_core::Radio<HostSkb>,
+        pool: &mut wireless_core::ApPackets<HostSkb>,
+    ) -> Outcome<()> {
+        self.control.close(pool)?;
+        if let Some(data) = self.data.as_deref_mut() {
+            data.close(radio).map_err(Failure::Dispatch)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(super) fn retire_fenced(
+        &mut self,
+        bss: &mut Bss,
+        proof: &DevicesDrained<'_>,
+        radio: &mut wireless_core::Radio<HostSkb>,
+        statuses: &crate::wave7_datapath::status::Queue,
+        pool: &mut wireless_core::ApPackets<HostSkb>,
+    ) -> Outcome<()> {
+        let keys = self
+            .data
+            .as_deref_mut()
+            .map(ap_owner::Owner::keys_mut)
+            .transpose()
+            .map_err(Failure::Dispatch)?;
+        self.control.join_pairwise_key_fenced(proof, keys)?;
+        if let Some(data) = self.data.as_deref_mut() {
+            // The complete device fence allows the installed material
+            // to retire with the original scheduler/key owner.
+            drop(data.retire(radio, statuses).map_err(Failure::Dispatch)?);
+            self.data = None;
+        }
+        self.control.retire_fenced(bss.ap_mut()?, proof, pool)
     }
 
     /// Prepare the original association's scheduler and sole pairwise

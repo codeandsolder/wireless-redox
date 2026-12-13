@@ -20,7 +20,7 @@ use wireless_mac80211::rx_security::{
 
 use super::super::{
     crypto::{Key, Suite},
-    data_key, data_peer, hif_start,
+    data_key, data_peer,
 };
 use super::{Ap, ApError, ApPeer, Authority, Failure, Outcome, Runtime, htc};
 
@@ -183,13 +183,16 @@ impl DataRequest {
         Ok(())
     }
 
-    fn fail_fenced<P: htc::Protocol>(
+    fn fail_fenced(
         &mut self,
-        proof: &hif_start::Drained<'_, P>,
+        proof: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
         physical: &mut data_peer::Owner,
         keys: &mut Keys<Key>,
     ) -> Outcome<Completion> {
-        self.check(proof.boot(), physical, keys)?;
+        if !proof.quiesced().contains(self.boot) {
+            return Err(Failure::Kernel(EINVAL));
+        }
+        self.check(self.boot, physical, keys)?;
         physical
             .fail_key_fenced(proof, keys)
             .map_err(Failure::Kernel)?;
@@ -303,9 +306,9 @@ impl Ap {
             .abort(physical)
     }
 
-    pub(crate) fn fail_group_key<P: htc::Protocol>(
+    pub(crate) fn fail_group_key(
         &mut self,
-        proof: &hif_start::Drained<'_, P>,
+        proof: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
         physical: &mut data_peer::Owner,
     ) -> Outcome<Completion> {
         let result = self
@@ -318,6 +321,20 @@ impl Ap {
         self.group.default_data = None;
         self.group.default_management = None;
         Ok(result)
+    }
+
+    /// Retire the pending original group mutation, if any, after the
+    /// group-wide physical fence. Stable installed material is retained
+    /// until the original AP owner itself is dropped.
+    pub(crate) fn join_group_key_fenced(
+        &mut self,
+        proof: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+        physical: &mut data_peer::Owner,
+    ) -> Outcome<()> {
+        if self.group.pending() {
+            let _ = self.fail_group_key(proof, physical)?;
+        }
+        Ok(())
     }
 
     /// Host-only management key operation under the same AP serialization.
@@ -513,6 +530,10 @@ impl Group {
         })
     }
 
+    pub(super) const fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub(super) fn drained(&self) -> bool {
         self.pending.is_none()
             && self.data.stable()
@@ -592,9 +613,9 @@ impl ApPeer {
             .abort(&mut self.physical)
     }
 
-    pub(crate) fn fail_pairwise_key<P: htc::Protocol>(
+    pub(crate) fn fail_pairwise_key(
         &mut self,
-        proof: &hif_start::Drained<'_, P>,
+        proof: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
         keys: &mut Keys<Key>,
     ) -> Outcome<Completion> {
         let result = self
@@ -608,6 +629,18 @@ impl ApPeer {
             association.port.close();
         }
         Ok(result)
+    }
+
+    pub(crate) fn join_pairwise_key_fenced(
+        &mut self,
+        proof: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+        keys: Option<&mut Keys<Key>>,
+    ) -> Outcome<()> {
+        if self.key_request.is_some() {
+            let keys = keys.ok_or_else(busy)?;
+            let _ = self.fail_pairwise_key(proof, keys)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn pairwise_snapshot<P: htc::Protocol>(

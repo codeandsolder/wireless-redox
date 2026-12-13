@@ -902,7 +902,7 @@ mod startup_codegen {
     #[used]
     static DATA_PEER_KEY_FAIL: fn(
         &mut DataPeer,
-        &hif_start::Drained<'_, ProbeProtocol>,
+        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
         &mut DataKeys,
     ) -> Result = DataPeer::fail_key_fenced;
     #[used]
@@ -911,8 +911,10 @@ mod startup_codegen {
         &wireless_ath12k::reo::Completion<wireless_ath12k::reo::Ticket>,
     ) -> Result = DataPeer::reo_complete;
     #[used]
-    static DATA_PEER_FENCED: fn(&mut DataPeer, &hif_start::Drained<'_, ProbeProtocol>) -> Result =
-        DataPeer::retire_fenced;
+    static DATA_PEER_FENCED: fn(
+        &mut DataPeer,
+        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> Result = DataPeer::retire_fenced;
 
     type DataVdev = super::data_vdev::Owner;
     type DataRegistry<'a> =
@@ -944,8 +946,10 @@ mod startup_codegen {
     static DATA_VDEV_RELEASE: unsafe fn(&mut DataVdev, &Live<'_>) -> Result =
         DataVdev::release_drained;
     #[used]
-    static DATA_VDEV_FENCED: fn(&mut DataVdev, &hif_start::Drained<'_, ProbeProtocol>) -> Result =
-        DataVdev::retire_fenced;
+    static DATA_VDEV_FENCED: fn(
+        &mut DataVdev,
+        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> Result = DataVdev::retire_fenced;
 
     type Ap = super::ap_control::Owner;
     type ApFailure = super::ap_control::Failure;
