@@ -93,7 +93,7 @@ def verify(p, root):
         subprocess.run(["clang", "--target=riscv32-linux-gnu", "-march=rv32imac",
                         "-nostdlib", "-static", "-fuse-ld=lld",
                         "-Wl,--section-start=.fwdata=0x02200000",
-                        str(root / "timestamp-correction-oracle.S"), "-o", str(exe)], check=True)
+                        str(root / "timestamp-correction-oracle.S"), "-o", str(exe)], cwd=root, check=True)
         oracle_report = bytes((0,)) + report[1:40]
         oracle_input = oracle_report + struct.pack(
             "<11I", 0, phy[7] >> 24 & 15, 0, 0, phy[2] >> 8 & 32767,

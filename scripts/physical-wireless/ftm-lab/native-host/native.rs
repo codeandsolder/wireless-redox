@@ -5,7 +5,7 @@
 
 use core::{
     ffi::c_void,
-    mem::size_of,
+    mem::{MaybeUninit, size_of},
     num::{NonZeroU32, NonZeroU64},
     ptr, slice,
 };
@@ -64,7 +64,8 @@ struct State {
     next: u64,
     terminal: bool,
     receipt: Option<ingress::Receipt>,
-    transaction: Option<route::Transaction>,
+    transaction: MaybeUninit<route::Transaction>,
+    transaction_live: bool,
 }
 
 // All fields are fixed-width, little-endian on the qualified Wyse x86_64.
@@ -172,7 +173,8 @@ unsafe extern "C" fn ftm_host_init(
         ptr::addr_of_mut!((*state).next).write(0);
         ptr::addr_of_mut!((*state).terminal).write(false);
         ptr::addr_of_mut!((*state).receipt).write(None);
-        ptr::addr_of_mut!((*state).transaction).write(None);
+        ptr::addr_of_mut!((*state).transaction).write(MaybeUninit::uninit());
+        ptr::addr_of_mut!((*state).transaction_live).write(false);
     }
     0
 }
@@ -264,6 +266,26 @@ unsafe extern "C" fn ftm_host_rx(state: *mut State, data: *const u8, len: usize,
     }
 }
 
+// Keep the large by-value admission result out of the frame that
+// observes hardware and formats the diagnostic receipt. The transaction
+// lives in preallocated storage until its explicit retirement or recovery.
+#[inline(never)]
+fn admit_transaction(
+    owner: &mut route::Owner,
+    table: &ingress::Table<&mut [ingress::Slot]>,
+    storage: &mut MaybeUninit<route::Transaction>,
+    snapshot: route::Snapshot,
+    now: u64,
+) -> Result<ingress::Receipt, i32> {
+    match owner.admit_capture(SERIAL, now, snapshot, table, 30_000) {
+        Ok((tx, receipt)) => {
+            storage.write(tx);
+            Ok(receipt)
+        }
+        Err(_) => Err(-6),
+    }
+}
+
 #[inline(never)]
 fn admit(s: &mut State, out: &mut Output, now: u64) -> Result<bool, i32> {
     let Some(snapshot) = s
@@ -273,10 +295,8 @@ fn admit(s: &mut State, out: &mut Output, now: u64) -> Result<bool, i32> {
     else {
         return Ok(false);
     };
-    let (tx, receipt) = s
-        .owner
-        .admit_capture(SERIAL, now, snapshot, &s.table, 30_000)
-        .map_err(|_| -6)?;
+    let receipt = admit_transaction(&mut s.owner, &s.table, &mut s.transaction, snapshot, now)?;
+    s.transaction_live = true;
     let frame = receipt.frame();
     out.frame_ns = frame.stamp.ticks;
     out.vector = u32::from(frame.vector.get());
@@ -285,7 +305,6 @@ fn admit(s: &mut State, out: &mut Output, now: u64) -> Result<bool, i32> {
     out.report_serial = snapshot.owner().report.get();
     out.service_start = unsafe { ftm_host_now() };
     s.receipt = Some(receipt);
-    s.transaction = Some(tx);
     Ok(true)
 }
 
@@ -303,16 +322,19 @@ unsafe extern "C" fn ftm_host_step(state: *mut State, out: *mut Output) -> i32 {
         return 0;
     }
     let now = unsafe { ftm_host_now() };
-    if s.transaction.is_none() {
+    if !s.transaction_live {
         match admit(s, out, now) {
             Ok(true) => {}
             Ok(false) => return 0,
             Err(rc) => return rc,
         }
     }
-    let (Some(tx), Some(receipt)) = (s.transaction.as_mut(), s.receipt.as_ref()) else {
+    let Some(receipt) = s.receipt.as_ref() else {
         return -7;
     };
+    // SAFETY: admit_transaction initialized the storage before publishing
+    // transaction_live; no concurrent writer can enter the stop_machine owner.
+    let tx = unsafe { s.transaction.assume_init_mut() };
     if !s.table.retained(receipt.frame().vector) {
         return -7;
     }
@@ -380,7 +402,9 @@ unsafe extern "C" fn ftm_host_step(state: *mut State, out: *mut Output) -> i32 {
     } else {
         -10
     };
-    s.transaction = None;
+    // SAFETY: the live transaction was initialized exactly once.
+    unsafe { s.transaction.assume_init_drop() };
+    s.transaction_live = false;
     // Even absent peer feedback cannot justify discarding the physical
     // route journal. Restore only via the original owner's exact idle guard.
     if s.owner.restore(&mut s.registers, SERIAL).is_err() {
@@ -394,5 +418,11 @@ unsafe extern "C" fn ftm_host_step(state: *mut State, out: *mut Output) -> i32 {
 unsafe extern "C" fn ftm_host_drop(state: *mut State) {
     // The diagnostic's external recovery hold persists on every error.
     // Freeing observation storage is explicitly not a physical reset fence.
+    let s = unsafe { &mut *state };
+    if s.transaction_live {
+        // SAFETY: the original diagnostic state still owns initialized storage.
+        unsafe { s.transaction.assume_init_drop() };
+        s.transaction_live = false;
+    }
     unsafe { ptr::drop_in_place(state) };
 }
