@@ -5075,6 +5075,7 @@ impl Transport {
         length: usize,
     ) -> Result<(ControlTicket, Reservation), Error> {
         let expected = match operation {
+            Operation::PdevSuspend if self.mlo_teardown.is_some() => Lane::MloTornDown,
             Operation::WmiInit(_)
             | Operation::MloSetup(_)
             | Operation::MloReady(_)
@@ -5091,9 +5092,8 @@ impl Transport {
             | Operation::Country { .. }
             | Operation::ScanBatch { .. }
             | Operation::ScanStart { .. }
-            | Operation::ScanStop(_) => Lane::Running,
-            Operation::PdevSuspend if self.mlo_teardown.is_some() => Lane::MloTornDown,
-            Operation::PdevSuspend => Lane::Running,
+            | Operation::ScanStop(_)
+            | Operation::PdevSuspend => Lane::Running,
             _ => Lane::Connecting,
         };
         if self.lane != expected {
