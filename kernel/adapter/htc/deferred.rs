@@ -157,7 +157,9 @@ impl<P: Protocol> Controller<P> {
         let (received, closed) = {
             let mut ingress = self.shared.ingress.lock();
             if self.suspend_admission().is_err()
-                || !ingress.transport_mut().is_ok_and(|transport| transport.terminal_suspend_active())
+                || !ingress
+                    .transport_mut()
+                    .is_ok_and(|transport| transport.terminal_control_active())
             {
                 return None;
             }
@@ -167,7 +169,11 @@ impl<P: Protocol> Controller<P> {
             (received, closed)
         };
         if let Ok(Event::Control(control)) = received.result {
-            pr_info!("Wave7 terminal HTC control: boot={:?} event={:?}\n", self.shared.boot, control);
+            pr_info!(
+                "Wave7 terminal HTC control: boot={:?} event={:?}\n",
+                self.shared.boot,
+                control
+            );
         }
         if closed {
             let reason = received.result.err().unwrap_or(htc_ingress::Error::Closed);

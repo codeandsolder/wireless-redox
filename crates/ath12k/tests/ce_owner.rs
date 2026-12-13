@@ -5833,3 +5833,131 @@ fn mlo_setup_rejects_unsolicited_rejected_wrong_pdev_and_late_receipts() -> Resu
     }
     Ok(())
 }
+
+fn mlo_running_pair() -> Result<[(Transport, Endpoint); 2], String> {
+    let (a, ea) = mlo_initialized(PIPE.boot, 0, 1)?;
+    let (b, eb) = mlo_initialized(MLO_PEER_BOOT, 1, 1)?;
+    let mut group = mlo_group(&a, &b)?;
+    let mut members = [(a, ea), (b, eb)];
+    for (transport, endpoint) in &mut members {
+        let boot = transport.radio_ready().ok_or("radio")?.radio().boot;
+        let setup = check(transport.prepare_mlo_setup(check(group.command(boot))?))?;
+        check(transport.published(setup.into_reservation(), None))?;
+        check(transport.receive(boot, 2, &mlo_setup_reply(*endpoint, 1, 0)?, None))?;
+        check(group.complete_setup(transport.mlo_setup().ok_or("setup")?))?;
+    }
+    for (transport, _) in &mut members {
+        let boot = transport.radio_ready().ok_or("radio")?.radio().boot;
+        let ready = check(transport.prepare_mlo_ready(check(group.ready(boot))?))?;
+        check(transport.published(ready.into_reservation(), None))?;
+        check(group.published(transport.mlo_ready().ok_or("ready")?))?;
+    }
+    Ok(members)
+}
+
+fn mlo_teardown_reply(endpoint: Endpoint, pdev: u32, status: u32) -> Result<Vec<u8>, String> {
+    let payload: Vec<u8> = [0x48003_u32, 0x03cd_0008, pdev, status]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    wmi_fixture::htc_event(endpoint, &payload)
+}
+
+#[test]
+fn mlo_retirement_requires_original_teardown_before_suspend() -> Result<(), String> {
+    let mut members = mlo_running_pair()?;
+    for (transport, endpoint) in &mut members {
+        assert!(transport.prepare_pdev_suspend().is_err());
+        let frame = check(transport.prepare_mlo_teardown())?;
+        assert_eq!(
+            &frame.bytes()[8..],
+            &[
+                4, 128, 4, 0, 16, 0, 204, 3, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+        let ticket = frame.ticket();
+        assert!(!transport.mlo_teardown_acknowledged(ticket));
+        assert!(transport.prepare_echo().is_err());
+        check(transport.published(frame.into_reservation(), None))?;
+        assert_eq!(transport.awaiting_control(), Some(ticket));
+        assert_eq!(
+            transport.receive(STALE.boot, 2, &mlo_teardown_reply(*endpoint, 1, 0)?, None),
+            Err(transport::Error::WrongBoot)
+        );
+        check(transport.receive(
+            ticket.boot(),
+            2,
+            &mlo_teardown_reply(*endpoint, 1, 0)?,
+            None,
+        ))?;
+        assert!(transport.mlo_teardown_acknowledged(ticket));
+        assert_eq!(
+            transport.control_phase(),
+            transport::ControlPhase::MloTornDown
+        );
+        assert!(transport.radio_ready().is_none());
+        assert!(transport.prepare_echo().is_err());
+        assert!(transport.prepare_mlo_teardown().is_err());
+        let suspend = check(transport.prepare_pdev_suspend())?;
+        check(transport.cancel(suspend.into_reservation(), None))?;
+        assert!(transport.mlo_teardown_acknowledged(ticket));
+        let suspend = check(transport.prepare_pdev_suspend())?;
+        let suspend_ticket = suspend.ticket();
+        check(transport.published(suspend.into_reservation(), None))?;
+        check(transport.receive(
+            ticket.boot(),
+            1,
+            &[0, 0, 4, 0, 0, 0, 0, 0, 6, 0, 0, 0],
+            None,
+        ))?;
+        assert!(transport.suspend_acknowledged(suspend_ticket));
+    }
+    Ok(())
+}
+
+#[test]
+fn mlo_retirement_faults_on_unpublished_rejected_malformed_or_duplicate_completion()
+-> Result<(), String> {
+    use wireless_ath12k::wmi_mlo_setup;
+    for (mode, expected) in [
+        (0, transport::Error::ControlState),
+        (1, transport::Error::MloSetup(wmi_mlo_setup::Error::Foreign)),
+        (
+            2,
+            transport::Error::MloSetup(wmi_mlo_setup::Error::Rejected(9)),
+        ),
+        (3, transport::Error::MloSetup(wmi_mlo_setup::Error::Wire)),
+        (4, transport::Error::ControlState),
+        (5, transport::Error::ControlState),
+    ] {
+        let [(mut transport, endpoint), _] = mlo_running_pair()?;
+        let frame = check(transport.prepare_mlo_teardown())?;
+        let ticket = frame.ticket();
+        if mode != 0 {
+            check(transport.published(frame.into_reservation(), None))?;
+        }
+        let mut reply = mlo_teardown_reply(
+            endpoint,
+            if mode == 1 { 2 } else { 1 },
+            if mode == 2 { 9 } else { 0 },
+        )?;
+        if mode == 3 {
+            reply[14] = 0xff;
+        }
+        if mode == 4 {
+            check(transport.timeout(ticket))?;
+        }
+        if mode == 5 {
+            check(transport.receive(ticket.boot(), 2, &reply, None))?;
+        }
+        assert_eq!(
+            transport.receive(ticket.boot(), 2, &reply, None),
+            Err(expected)
+        );
+        assert_eq!(transport.control_phase(), transport::ControlPhase::Faulted);
+        assert!(!transport.mlo_teardown_acknowledged(ticket));
+        assert!(transport.prepare_pdev_suspend().is_err());
+        assert!(transport.prepare_mlo_teardown().is_err());
+    }
+    Ok(())
+}

@@ -15,7 +15,7 @@ use wireless_ath12k::{
         },
         tqm,
     },
-    firmware_boot::Off,
+    firmware_boot::{Off, PairOffError, PairedOff},
     platform_lifecycle::Inventory,
     qmi::diagnostic::{Command, PeerMlo, ReadResult, RegisterWord, Reply, TqmPrefetch},
     qmi_session::Identity,
@@ -486,7 +486,7 @@ pub(crate) struct Owner {
     #[cfg(wireless_redox_powered_idle_trial)]
     early_gate_attempted: bool,
     off_started: bool,
-    off: [Option<Off>; 2],
+    off: Option<PairedOff>,
 }
 
 impl Owner {
@@ -507,7 +507,7 @@ impl Owner {
             #[cfg(wireless_redox_powered_idle_trial)]
             early_gate_attempted: false,
             off_started: false,
-            off: [None, None],
+            off: Some(PairedOff::new(pair.origins()?, CHIPS)),
         })
     }
 
@@ -913,17 +913,70 @@ impl Owner {
             self.verify_cache_restored(pair)?;
             self.off_started = true;
         }
-        for (member, origin) in self.origins.into_iter().enumerate() {
-            self.host_held(pair)?;
-            if self.off[member].is_none() {
+        let mut sequence = self.off.take().ok_or(EINVAL)?;
+        let result = sequence.stop(
+            || self.host_held(pair),
+            |member, origin| {
+                self.verify_peer_member(pair, member, origin)?;
+                // Expensive peer observations precede the final live gate
+                // readback rather than widening the last read-to-OFF window.
                 #[cfg(wireless_redox_powered_idle_trial)]
                 self.verify_early_member(pair, member, origin)?;
-                self.verify_peer_member(pair, member, origin)?;
-                self.off[member] = Some(pair.off(member, origin)?);
-            }
-            self.host_held(pair)?;
+                Ok(())
+            },
+            |member, origin| {
+                let receipt = pair.off(member, origin)?;
+                pr_info!(
+                    "Wave7 original WLAN OFF acknowledged: member={} receipt={:?}\n",
+                    member,
+                    receipt
+                );
+                Ok(receipt)
+            },
+        );
+        let attempted = sequence.attempted();
+        let receipts = sequence.receipts();
+        self.off = Some(sequence);
+        if let Err(reason) = result {
+            pr_warn!(
+                "Wave7 paired OFF failed: attempted={:?} receipts={:?} reason={:?}\n",
+                attempted,
+                receipts,
+                reason
+            );
+            #[cfg(wireless_redox_powered_idle_trial)]
+            self.observe_live_off_failure(pair, attempted);
+            return Err(match reason {
+                PairOffError::Backend(error) => error,
+                PairOffError::Foreign => EINVAL,
+                PairOffError::Faulted => EBUSY,
+            });
         }
         self.verify_after_off(pair)
+    }
+
+    #[cfg(wireless_redox_powered_idle_trial)]
+    #[inline(never)]
+    fn observe_live_off_failure<P: htc::Protocol>(&self, pair: &Pair<'_, P>, attempted: [bool; 2]) {
+        use wireless_ath12k::qmi::diagnostic::WsiInterruptSample;
+        for (member, (origin, chip)) in self.origins.into_iter().zip(CHIPS).enumerate() {
+            if attempted[member] {
+                // Even a missing reply may mean the firmware stopped.
+                continue;
+            }
+            let sample = WsiInterruptSample::read(chip, |register| {
+                let command = Command::Read(register);
+                match pair.diagnostic(member, origin, command) {
+                    Ok(Reply::Read(value)) => Ok(value),
+                    result => Err(diagnostic_failure(member, command, result)),
+                }
+            });
+            pr_warn!(
+                "Wave7 surviving WLAN lane WSI observation: member={} sample={:?}\n",
+                member,
+                sample
+            );
+        }
     }
 
     /// Recheck the exact retained original OFF witnesses and all accessible
@@ -934,7 +987,11 @@ impl Owner {
         pair: &Pair<'_, P>,
     ) -> Result<[Off; 2]> {
         self.matches(pair)?;
-        let off = [self.off[0].ok_or(EINVAL)?, self.off[1].ok_or(EINVAL)?];
+        let off = self
+            .off
+            .as_ref()
+            .and_then(PairedOff::completed)
+            .ok_or(EINVAL)?;
         self.prefetch
             .as_ref()
             .ok_or(EINVAL)?
