@@ -24,14 +24,14 @@ impl Accounting {
         let remote = offset
             .saturating_sub(self.bsses.len())
             .min(self.peers.len());
-        self.bsses[local..]
-            .iter_mut()
-            .map(|slot| slot.as_mut().and_then(|bss| bss.local_mut()))
-            .chain(
-                self.peers[remote..]
-                    .iter_mut()
-                    .map(|slot| slot.as_mut().map(|peer| peer.control.owners().0)),
-            )
+        Iterator::chain(
+            self.bsses[local..]
+                .iter_mut()
+                .map(|slot| slot.as_mut().and_then(|bss| bss.local_mut())),
+            self.peers[remote..]
+                .iter_mut()
+                .map(|slot| slot.as_mut().map(|peer| peer.control.owners().0)),
+        )
     }
 
     fn physical_slots(&self) -> Result<usize> {

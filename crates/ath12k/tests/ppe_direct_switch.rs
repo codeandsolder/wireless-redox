@@ -1136,6 +1136,11 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
         drop(check(Owner::retire(&mut owner, &mut ()))?);
         assert_eq!(trace.borrow().events.last(), Some(&Step::Drop));
     }
+    Ok(())
+}
+
+#[test]
+fn invalid_registration_geometry_retains_original_owner_until_fence() -> Result<(), String> {
     let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
     trace.borrow_mut().indices.tcl_head = 4;
     assert_eq!(
@@ -2436,6 +2441,28 @@ fn nonterminal_records_are_bounded_work_without_packet_transfer() -> Result<(), 
     Ok(())
 }
 
+fn assert_retained_recovery_trace(trace: &Rc<RefCell<Trace>>) {
+    let events = trace.borrow().events.clone();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Step::Recover(_)))
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Step::Restart(_)))
+            .count(),
+        2
+    );
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        Step::Register | Step::Start(..) | Step::Allocate(_) | Step::ReleaseAll
+    )));
+}
+
 #[test]
 fn retained_ppe_recovery_joins_owners_and_waits_for_both_final_acks() -> Result<(), String> {
     use std::cell::Cell;
@@ -2536,25 +2563,7 @@ fn retained_ppe_recovery_joins_owners_and_waits_for_both_final_acks() -> Result<
         }
         Ok(true)
     })?;
-    let events = trace.borrow().events.clone();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|e| matches!(e, Step::Recover(_)))
-            .count(),
-        2
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|e| matches!(e, Step::Restart(_)))
-            .count(),
-        2
-    );
-    assert!(!events.iter().any(|e| matches!(
-        e,
-        Step::Register | Step::Start(..) | Step::Allocate(_) | Step::ReleaseAll
-    )));
+    assert_retained_recovery_trace(&trace);
     check(owner.stop(&mut ()))?;
     assert!(check(owner.poll_fence(&mut ()))?);
     check(owner.drain_tx(DrainMode::Restart, drop))?;
@@ -2659,9 +2668,10 @@ fn retained_tx_reconciliation_requires_fresh_fence_for_each_prefix() -> Result<(
             // The real external fence was lost after the first prefix.
             trace.borrow_mut().fenced = false;
             assert_eq!(
-                owner.recover(&mut (), permit, usize::MAX, |_| panic!(
-                    "retired without fence"
-                )),
+                owner.recover(&mut (), permit, usize::MAX, |buffer| {
+                    retired.push(buffer.owner);
+                    Err(buffer)
+                }),
                 Err(OperationError::Local(Error::Phase))
             );
             assert_eq!(owner.tx_free(), capacity - 1);
@@ -2670,18 +2680,17 @@ fn retained_tx_reconciliation_requires_fresh_fence_for_each_prefix() -> Result<(
             check(owner.stop(&mut ()))?;
             assert!(check(owner.poll_fence(&mut ()))?);
             assert_eq!(
-                owner.recover(&mut (), permit, usize::MAX, |_| panic!(
-                    "replayed failed epoch"
-                )),
+                owner.recover(&mut (), permit, usize::MAX, |buffer| {
+                    retired.push(buffer.owner);
+                    Err(buffer)
+                }),
                 Err(OperationError::Local(Error::Identity))
             );
         }
         Ok(true)
     })?;
     assert_eq!(
-        owner.drain_tx(DrainMode::Restart, |_| panic!(
-            "incomplete recovery cannot restart"
-        )),
+        owner.drain_tx(DrainMode::Restart, |packet| retired.push(packet.owner)),
         Err(wireless_ath12k::cookie_pool::Error::Inactive)
     );
     let recovery = check(quiescence::fenced_group(&[BOOT, PARTNER]))?;
@@ -2738,18 +2747,17 @@ fn rejected_retained_tx_owner_stays_in_original_cookie_slot() -> Result<(), Stri
             check(owner.stop(&mut ()))?;
             assert!(check(owner.poll_fence(&mut ()))?);
             assert_eq!(
-                owner.recover(&mut (), permit, usize::MAX, |_| panic!(
-                    "replayed rejected owner"
-                )),
+                owner.recover(&mut (), permit, usize::MAX, |buffer| {
+                    retired.push(buffer.owner);
+                    Err(buffer)
+                }),
                 Err(OperationError::Local(Error::Identity))
             );
         }
         Ok(true)
     })?;
     assert_eq!(
-        owner.drain_tx(DrainMode::Restart, |_| panic!(
-            "incomplete recovery cannot restart"
-        )),
+        owner.drain_tx(DrainMode::Restart, |packet| retired.push(packet.owner)),
         Err(wireless_ath12k::cookie_pool::Error::Inactive)
     );
     let recovery = check(quiescence::fenced_group(&[BOOT, PARTNER]))?;
