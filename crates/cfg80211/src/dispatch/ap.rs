@@ -131,6 +131,17 @@ pub(super) fn start<'a>(
         ApState::Running => return Err(Error::ALREADY),
         ApState::Idle => (),
     }
+    start_fields(attrs, target, link, limits)
+}
+
+/// Decode the immutable fields of an already accepted original start.
+/// Only the owner can revalidate the current activation and phase.
+pub(crate) fn start_fields<'a>(
+    attrs: &Request<'a, '_>,
+    target: Target,
+    link: LinkTarget,
+    limits: Limits<'_>,
+) -> Result<Start<'a>> {
     let interval = u16::try_from(required(attrs.u32(u::NL80211_ATTR_BEACON_INTERVAL)?)?)
         .map_err(|_| Error::INVALID)?;
     let dtim = u8::try_from(required(attrs.u32(u::NL80211_ATTR_DTIM_PERIOD)?)?)
@@ -172,6 +183,10 @@ pub(super) fn start<'a>(
     })
 }
 
+pub(crate) fn update_fields<'a>(attrs: &Request<'a, '_>) -> Beacon<'a> {
+    beacon(attrs)
+}
+
 pub(super) fn update<'a>(
     attrs: &Request<'a, '_>,
     target: Target,
@@ -182,7 +197,7 @@ pub(super) fn update<'a>(
     if policy.ap_state(target, link) != ApState::Running {
         return Err(Error::INVALID);
     }
-    Ok(beacon(attrs))
+    Ok(update_fields(attrs))
 }
 fn offsets<'a>(attr: Option<Attribute<'a>>, region: Option<&[u8]>, count: u8) -> Result<&'a [u8]> {
     let bytes = attr.map_or(&[][..], Attribute::bytes);

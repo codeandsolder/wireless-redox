@@ -231,6 +231,45 @@ impl<B: Io> Worker<B> {
         })
     }
 
+    /// Disable this actual destination ring without discarding its cursor
+    /// or cumulative statistics. The caller has joined both producers.
+    /// # Errors
+    /// Foreign stage or original hardware failure.
+    pub fn disable_for_recovery<C: ?Sized>(
+        &mut self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        context: &C,
+    ) -> Result<u64, crate::srng_hw::restore::Error<B::ResetError>>
+    where
+        B: srng::ResetIo<C>,
+    {
+        if permit.setup().boot() != self.boot {
+            return Err(crate::srng_hw::restore::Error::Authority);
+        }
+        self.ring.disable_for_recovery(permit, context)
+    }
+
+    /// Rebase the original destination cursor only after the hardware
+    /// ring is restored. The upper completion owner must reconcile all
+    /// retained packet/status records before this operation.
+    /// # Errors
+    /// Foreign stage or original hardware failure.
+    pub fn restore_for_recovery<C: ?Sized>(
+        &mut self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        context: &C,
+    ) -> Result<crate::srng_hw::restore::Progress, crate::srng_hw::restore::Error<B::ResetError>>
+    where
+        B: srng::ResetIo<C>,
+    {
+        if permit.setup().boot() != self.boot {
+            return Err(crate::srng_hw::restore::Error::Authority);
+        }
+        self.ring
+            .restore_for_recovery(permit, group_ready_ns, context)
+    }
+
     /// Return the original backend only after group DMA quiescence.
     ///
     /// # Errors

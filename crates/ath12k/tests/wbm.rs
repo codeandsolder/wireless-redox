@@ -472,7 +472,7 @@ fn owned_slots_move_and_drain_the_complete_inventory() -> Result<(), String> {
     let prepared = check(pool.reserve(22u32))?;
     let old = check(quiescence::fenced(boot(2)?))?;
     assert_eq!(
-        pool.drain_all(old.quiesced().ok_or("missing fence")?, |_| {}),
+        pool.drain_all(old.quiesced().ok_or("missing fence")?, |_| Ok(())),
         Err(cookie_pool::Error::WrongBoot)
     );
     assert_eq!(pool.free(), 510);
@@ -480,7 +480,10 @@ fn owned_slots_move_and_drain_the_complete_inventory() -> Result<(), String> {
         let recovery = check(quiescence::fenced(epoch))?;
         let proof = recovery.quiesced().ok_or("missing fence")?;
         let mut retired = Vec::new();
-        check(pool.drain_all(proof, |owner| retired.push(owner)))?;
+        check(pool.drain_all(proof, |owner| {
+            retired.push(owner);
+            Ok(())
+        }))?;
         assert_eq!(retired, [11, 22]);
         assert_eq!(pool.free(), 512);
         assert_eq!(
@@ -490,9 +493,313 @@ fn owned_slots_move_and_drain_the_complete_inventory() -> Result<(), String> {
                 .reason,
             cookie_pool::Error::Inactive
         );
-        check(pool.drain_all(proof, |owner| retired.push(owner)))?;
+        check(pool.drain_all(proof, |owner| {
+            retired.push(owner);
+            Ok(())
+        }))?;
         assert_eq!(retired, [11, 22]);
         Ok(())
     });
     worker.join().map_err(|_| "worker panicked".to_owned())?
+}
+
+#[test]
+fn rejected_fenced_handoff_retains_original_owners_until_accepted() -> Result<(), String> {
+    let epoch = boot(3)?;
+    let layout = check(Layout::new(10, nz16(1)?, nz16(1)?))?;
+    let dropped = Cell::new(0);
+    let mut storage = Some((0..512).map(|_| Slot::vacant()).collect::<Vec<_>>());
+    let mut pool = check(Pool::new(epoch, layout, 0, &mut storage))?;
+    let first = check(pool.reserve((11, Tracked(&dropped))))?;
+    check(pool.publish(first))?;
+    let second = check(pool.reserve((22, Tracked(&dropped))))?;
+    check(pool.publish(second))?;
+    let third = check(pool.reserve((33, Tracked(&dropped))))?;
+    let recovery = check(quiescence::fenced(epoch))?;
+    let proof = recovery.quiesced().ok_or("missing fence")?;
+    let mut retired = Vec::new();
+    assert_eq!(
+        pool.drain_all(proof, |owner| {
+            if owner.0 == 22 {
+                return Err(owner);
+            }
+            retired.push(owner.0);
+            drop(owner);
+            Ok(())
+        }),
+        Err(cookie_pool::Error::RetirementRejected),
+    );
+    assert_eq!(retired, [11]);
+    assert_eq!(dropped.get(), 1);
+    assert_eq!(pool.free(), 510);
+    assert_eq!(
+        pool.publish(third).err().ok_or("retired pool")?.reason,
+        cookie_pool::Error::Inactive
+    );
+    assert_eq!(
+        pool.drain_all(proof, |owner| {
+            if owner.0 == 33 {
+                return Err(owner);
+            }
+            retired.push(owner.0);
+            drop(owner);
+            Ok(())
+        }),
+        Err(cookie_pool::Error::RetirementRejected),
+    );
+    assert_eq!(retired, [11, 22]);
+    assert_eq!(dropped.get(), 2);
+    assert_eq!(pool.free(), 511);
+    check(pool.drain_all(proof, |owner| {
+        retired.push(owner.0);
+        drop(owner);
+        Ok(())
+    }))?;
+    assert_eq!(retired, [11, 22, 33]);
+    assert_eq!(dropped.get(), 3);
+    assert_eq!(pool.free(), 512);
+    check(pool.drain_all(proof, |owner| {
+        retired.push(owner.0);
+        drop(owner);
+        Ok(())
+    }))?;
+    assert_eq!(retired, [11, 22, 33]);
+    Ok(())
+}
+
+#[test]
+fn rejected_terminal_handoff_preserves_exact_detached_receipt() -> Result<(), String> {
+    use tx_owner::Handoff;
+    let epoch = boot(3)?;
+    let layout = check(Layout::new(0, nz16(1)?, nz16(1)?))?;
+    let pages = [page(0, 0x10000, 128)?];
+    let directory = check(Directory::new(epoch, pages.as_slice()))?;
+    let dropped = Cell::new(0);
+    let mut storage = Some((0..512).map(|_| Slot::vacant()).collect::<Vec<_>>());
+    let mut pool = check(Pool::new(epoch, layout, 0, &mut storage))?;
+    let first = check(pool.reserve((11, Tracked(&dropped))))?;
+    let first = check(pool.publish(first))?;
+    let second = check(pool.reserve((22, Tracked(&dropped))))?;
+    let second = check(pool.publish(second))?;
+    let make = |identity: cookie_pool::Identity| {
+        terminal(&directory, epoch, Reference::Unconverted(identity.cookie))
+    };
+    let original = make(first)?;
+    let mut records = [Some(make(first)?), Some(make(second)?), Some(make(first)?)];
+    let mut output = [None, None, None];
+    assert_eq!(
+        check(pool.claim_batch(&mut records, &mut output, |_| true))?,
+        2
+    );
+    assert_eq!(pool.free(), 512);
+    assert_eq!(
+        tx_owner::handoff(&mut output[0], |result| result.map_or_else(|_| Ok(()), Err)),
+        Err(cookie_pool::Error::RetirementRejected),
+    );
+    assert_eq!(dropped.get(), 0);
+    let retained = output[0]
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .ok_or("lost terminal owner")?;
+    assert_eq!(retained.identity, first);
+    assert_eq!(retained.terminal, original);
+    assert_eq!(retained.owner.0, 11);
+    assert!(matches!(&output[1], Some(Ok(owner)) if owner.identity == second));
+    assert!(matches!(
+        &output[2],
+        Some(Err(cookie_pool::Error::NotPublished))
+    ));
+    let mut accepted = Vec::new();
+    for slot in &mut output {
+        let outcome = check(tx_owner::handoff(slot, |result| {
+            if let Ok(owner) = result {
+                accepted.push(owner.owner.0);
+            }
+            Ok(())
+        }))?;
+        assert_ne!(outcome, Handoff::Empty);
+    }
+    assert_eq!(accepted, [11, 22]);
+    assert_eq!(dropped.get(), 2);
+    let mut unexpected = 0;
+    for slot in &mut output {
+        assert_eq!(
+            check(tx_owner::handoff(slot, |_| {
+                unexpected += 1;
+                Ok(())
+            }))?,
+            Handoff::Empty
+        );
+    }
+    assert_eq!(unexpected, 0);
+    Ok(())
+}
+
+#[path = "support/umac_recovery_runner.rs"]
+mod recovery_fixture;
+
+fn paired_boots() -> Result<[BootIdentity; 2], String> {
+    let a = boot(3)?;
+    Ok([
+        a,
+        BootIdentity {
+            device: nz64(2)?,
+            ..a
+        },
+    ])
+}
+
+#[test]
+fn same_boot_tx_recovery_preserves_namespace_and_new_allocations() -> Result<(), String> {
+    use std::rc::Rc;
+    use wireless_ath12k::htt::umac_recovery::Stage;
+    let [a, b] = paired_boots()?;
+    let layout = check(Layout::new(10, nz16(1)?, nz16(1)?))?;
+    let dropped = Cell::new(0);
+    let mut storage = Some((0..512).map(|_| Slot::vacant()).collect::<Vec<_>>());
+    let mut pool = check(Pool::new(a, layout, 0, &mut storage))?;
+    let original = check(pool.reserve((11, Tracked(&dropped))))?;
+    let original = check(pool.publish(original))?;
+    let mut retired = Vec::new();
+    let mut round = 0_u32;
+    recovery_fixture::run_recoveries([a, b], &Rc::new(Cell::new(0)), 2, |permit| {
+        if permit.setup().boot() != a {
+            assert_eq!(
+                pool.reconcile_tx(permit, 1, Err),
+                Err(cookie_pool::Error::WrongBoot)
+            );
+            return Ok(true);
+        }
+        if permit.stage() != Stage::PostResetStart {
+            assert_eq!(
+                pool.reconcile_tx(permit, 1, Err),
+                Err(cookie_pool::Error::StaleReservation)
+            );
+            return Ok(true);
+        }
+        assert!(!check(pool.reconcile_tx(permit, 1, |owner| {
+            retired.push(owner.0);
+            Ok(())
+        }))?);
+        assert_eq!(
+            pool.reserve((99, Tracked(&dropped)))
+                .err()
+                .ok_or("pool active during scan")?
+                .reason,
+            cookie_pool::Error::Inactive
+        );
+        while !check(pool.reconcile_tx(permit, 32, |owner| {
+            retired.push(owner.0);
+            Ok(())
+        }))? {}
+        assert_eq!(pool.free(), 512);
+        round += 1;
+        let next = check(pool.reserve((11 + round, Tracked(&dropped))))?;
+        let next = check(pool.publish(next))?;
+        assert_eq!(next.boot, original.boot);
+        assert_eq!(next.serial.get(), original.serial.get() + u64::from(round));
+        assert!(check(pool.reconcile_tx(permit, 32, Err))?);
+        assert_eq!(pool.free(), 511);
+        Ok(true)
+    })?;
+    assert_eq!(retired, [11, 12]);
+    let recovery = check(quiescence::fenced(a))?;
+    check(
+        pool.drain_all(recovery.quiesced().ok_or("fence")?, |owner| {
+            retired.push(owner.0);
+            Ok(())
+        }),
+    )?;
+    assert_eq!(retired, [11, 12, 13]);
+    // Two rejected reservations plus the three published original owners.
+    assert_eq!(dropped.get(), 5);
+    Ok(())
+}
+
+#[test]
+fn rejected_tx_recovery_retains_original_suffix_and_disallows_replay() -> Result<(), String> {
+    use std::rc::Rc;
+    use wireless_ath12k::htt::umac_recovery::Stage;
+    let [a, b] = paired_boots()?;
+    let layout = check(Layout::new(10, nz16(1)?, nz16(1)?))?;
+    let dropped = Cell::new(0);
+    let mut storage = Some((0..512).map(|_| Slot::vacant()).collect::<Vec<_>>());
+    let mut pool = check(Pool::new(a, layout, 0, &mut storage))?;
+    for number in [11, 22, 33] {
+        let reservation = check(pool.reserve((number, Tracked(&dropped))))?;
+        check(pool.publish(reservation))?;
+    }
+    let mut accepted = Vec::new();
+    recovery_fixture::run_recoveries([a, b], &Rc::new(Cell::new(0)), 2, |permit| {
+        if permit.stage() == Stage::PostResetStart && permit.setup().boot() == a {
+            if accepted.is_empty() {
+                assert_eq!(
+                    pool.reconcile_tx(permit, 3, |owner| {
+                        if owner.0 == 22 {
+                            return Err(owner);
+                        }
+                        accepted.push(owner.0);
+                        Ok(())
+                    }),
+                    Err(cookie_pool::Error::RetirementRejected)
+                );
+            }
+            assert_eq!(accepted, [11]);
+            assert_eq!(pool.free(), 510);
+            assert_eq!(dropped.get(), 1);
+            assert_eq!(
+                pool.reconcile_tx(permit, 512, |_| Ok(())),
+                Err(cookie_pool::Error::Inactive)
+            );
+        }
+        Ok(true)
+    })?;
+    let recovery = check(quiescence::fenced(a))?;
+    check(
+        pool.drain_all(recovery.quiesced().ok_or("fence")?, |owner| {
+            accepted.push(owner.0);
+            Ok(())
+        }),
+    )?;
+    assert_eq!(accepted, [11, 22, 33]);
+    assert_eq!(dropped.get(), 3);
+    Ok(())
+}
+
+#[test]
+fn prepared_tx_reservation_prevents_recovery_join() -> Result<(), String> {
+    use std::rc::Rc;
+    use wireless_ath12k::htt::umac_recovery::Stage;
+    let [a, b] = paired_boots()?;
+    let layout = check(Layout::new(10, nz16(1)?, nz16(1)?))?;
+    let mut storage = Some((0..512).map(|_| Slot::vacant()).collect::<Vec<_>>());
+    let mut pool = check(Pool::new(a, layout, 0, &mut storage))?;
+    let reservation = check(pool.reserve(42))?;
+    recovery_fixture::run_recoveries([a, b], &Rc::new(Cell::new(0)), 1, |permit| {
+        if permit.stage() == Stage::PostResetStart && permit.setup().boot() == a {
+            assert_eq!(
+                pool.reconcile_tx(permit, 512, Err),
+                Err(cookie_pool::Error::OccupiedStorage)
+            );
+            assert_eq!(pool.free(), 511);
+        }
+        Ok(true)
+    })?;
+    assert_eq!(
+        pool.publish(reservation)
+            .err()
+            .ok_or("recovery admitted reservation")?
+            .reason,
+        cookie_pool::Error::Inactive
+    );
+    let recovery = check(quiescence::fenced(a))?;
+    let mut retired = Vec::new();
+    check(
+        pool.drain_all(recovery.quiesced().ok_or("fence")?, |owner| {
+            retired.push(owner);
+            Ok(())
+        }),
+    )?;
+    assert_eq!(retired, [42]);
+    Ok(())
 }

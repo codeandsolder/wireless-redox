@@ -17,6 +17,10 @@ fn tlv(tag: Tag, value: &[u8]) -> Result<Vec<u8>, String> {
     Ok(buffer)
 }
 
+/// Encode a word-aligned WMI TLV record.
+///
+/// # Errors
+/// The encoded TLV exceeds its wire-format length.
 pub fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
     tlv(
         tag,
@@ -27,6 +31,8 @@ pub fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
     )
 }
 
+/// Concatenate encoded TLVs after the WMI event header.
+#[must_use = "the encoded event must be passed to the test transport"]
 pub fn event(id: MessageId, records: &[Vec<u8>]) -> Vec<u8> {
     let mut out = wmi::Header { id, upper: 0 }.to_wire().to_vec();
     for record in records {
@@ -35,10 +41,18 @@ pub fn event(id: MessageId, records: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// Build the default QCN6432 low-memory initialization plan.
+///
+/// # Errors
+/// Discovery or resource planning rejects the fixture.
 pub fn plan(boot: BootIdentity, endpoint: Endpoint) -> Result<Plan, String> {
     profile_plan(boot, endpoint, Chip::Qcn6432, MemoryProfile::Low256)
 }
 
+/// Build a plan for the selected hardware and memory profile.
+///
+/// # Errors
+/// Discovery or resource planning rejects the fixture.
 pub fn profile_plan(
     boot: BootIdentity,
     endpoint: Endpoint,
@@ -48,6 +62,10 @@ pub fn profile_plan(
     profile_plan_with_link(boot, endpoint, chip, profile, 1)
 }
 
+/// Build a plan with the selected hardware link identifier.
+///
+/// # Errors
+/// Discovery or resource planning rejects the fixture.
 pub fn profile_plan_with_link(
     boot: BootIdentity,
     endpoint: Endpoint,
@@ -58,6 +76,10 @@ pub fn profile_plan_with_link(
     profile_plan_with_pdev(boot, endpoint, chip, profile, link, 42)
 }
 
+/// Drive the real startup parser with link and PDEV identities.
+///
+/// # Errors
+/// A discovery record or resource plan is rejected.
 pub fn profile_plan_with_pdev(
     boot: BootIdentity,
     endpoint: Endpoint,
@@ -73,14 +95,26 @@ pub fn profile_plan_with_pdev(
     check(startup.plan(chip, profile, Decap::NativeWifi))
 }
 
+/// Create the default service-ready discovery event pair.
+///
+/// # Errors
+/// A TLV cannot be encoded.
 pub fn discovery_events() -> Result<[Vec<u8>; 2], String> {
     discovery_events_with_link(1)
 }
 
+/// Create the discovery event pair for a hardware link.
+///
+/// # Errors
+/// A TLV cannot be encoded.
 pub fn discovery_events_with_link(link: u16) -> Result<[Vec<u8>; 2], String> {
     discovery_events_with_pdev(link, 42)
 }
 
+/// Create discovery events with explicit hardware link and PDEV.
+///
+/// # Errors
+/// A TLV cannot be encoded.
 pub fn discovery_events_with_pdev(link: u16, pdev: u16) -> Result<[Vec<u8>; 2], String> {
     let mut fields = [0; 32];
     fields[9] = 4;
@@ -121,6 +155,10 @@ pub fn discovery_events_with_pdev(link: u16, pdev: u16) -> Result<[Vec<u8>; 2], 
     Ok([base, ext])
 }
 
+/// Frame a firmware event on its actual HTC endpoint.
+///
+/// # Errors
+/// The payload cannot be represented in the HTC header.
 pub fn htc_event(endpoint: Endpoint, payload: &[u8]) -> Result<Vec<u8>, String> {
     let header = check(wireless_ath12k::htc::Header::tx(
         endpoint,
@@ -133,6 +171,10 @@ pub fn htc_event(endpoint: Endpoint, payload: &[u8]) -> Result<Vec<u8>, String> 
     Ok(frame)
 }
 
+/// Deliver the service-ready pair to the original transport.
+///
+/// # Errors
+/// Event encoding or transport ingestion fails.
 pub fn discover(
     transport: &mut wireless_ath12k::transport::Transport,
     boot: BootIdentity,
@@ -144,6 +186,10 @@ pub fn discover(
     Ok(())
 }
 
+/// Obtain the initialization plan from the live transport.
+///
+/// # Errors
+/// Discovery fails or the expected complete plan is absent.
 pub fn live_plan(
     transport: &mut wireless_ath12k::transport::Transport,
     boot: BootIdentity,
@@ -155,6 +201,10 @@ pub fn live_plan(
         .ok_or_else(|| "complete discovery".into())
 }
 
+/// Obtain the live plan for a selected hardware link.
+///
+/// # Errors
+/// Discovery fails or the expected complete plan is absent.
 pub fn live_plan_on(
     transport: &mut wireless_ath12k::transport::Transport,
     boot: BootIdentity,
@@ -169,10 +219,18 @@ pub fn live_plan_on(
         .ok_or_else(|| "complete discovery".into())
 }
 
+/// Create a READY event with the default peer capacity.
+///
+/// # Errors
+/// WMI or HTC framing fails.
 pub fn ready(endpoint: Endpoint, status: u32) -> Result<Vec<u8>, String> {
     ready_with_peers(endpoint, status, 137)
 }
 
+/// Create a READY event with explicit firmware status and capacity.
+///
+/// # Errors
+/// WMI or HTC framing fails.
 pub fn ready_with_peers(endpoint: Endpoint, status: u32, peers: u32) -> Result<Vec<u8>, String> {
     let mut fields = [0; 13];
     fields[6] = 0x4433_2202;
@@ -195,6 +253,10 @@ pub fn ready_with_peers(endpoint: Endpoint, status: u32, peers: u32) -> Result<V
     Ok(bytes)
 }
 
+/// Lay out non-overlapping test datapath DMA regions.
+///
+/// # Errors
+/// An address extent, vector or geometry is invalid.
 pub fn dp_memory(chip: Chip) -> Result<wireless_ath12k::dp_hw::Memory, String> {
     use wireless_ath12k::{
         dp_hw,
@@ -217,6 +279,10 @@ pub fn dp_memory(chip: Chip) -> Result<wireless_ath12k::dp_hw::Memory, String> {
     })
 }
 
+/// Initialize the actual datapath plan in the test register backend.
+///
+/// # Errors
+/// CMEM, ring planning or publication fails.
 pub fn hardware(plan: Plan) -> Result<wireless_ath12k::dp_hw::Initialized, String> {
     use wireless_ath12k::{dp_hw, qmi_target::DeviceMemory};
     let cmem = check(dp_hw::Cmem::new(
@@ -254,6 +320,10 @@ impl wireless_ath12k::srng_hw::Io for Hardware {
     }
 }
 
+/// Initialize the idle-list owner using caller-owned link slots.
+///
+/// # Errors
+/// Link-bank geometry, preparation or publication fails.
 pub fn idle<'a>(
     hardware: &wireless_ath12k::dp_hw::Initialized,
     slots: &'a mut [wireless_ath12k::rx_link::State; 2],
@@ -282,6 +352,10 @@ impl wireless_ath12k::dp_idle::Io for Hardware {
     }
 }
 
+/// Initialize the retained REO lookup owner with test DMA tables.
+///
+/// # Errors
+/// Lookup geometry or initialization fails.
 pub fn lookup(
     hardware: &wireless_ath12k::dp_hw::Initialized,
 ) -> Result<
@@ -312,6 +386,10 @@ impl wireless_ath12k::reo_lookup::Io for Hardware {
     }
 }
 
+/// Publish the datapath plan through the supplied register backend.
+///
+/// # Errors
+/// Initialization fails or no initialization receipt is produced.
 pub fn publish<I: wireless_ath12k::srng_hw::Io>(
     plan: wireless_ath12k::dp_hw::Plan,
     io: &mut I,
@@ -324,6 +402,10 @@ where
     output.ok_or_else(|| "missing UMAC initialization receipt".into())
 }
 
+/// Prepare idle-bank ownership from the supplied storage.
+///
+/// # Errors
+/// Preparation fails or no prepared owner is produced.
 pub fn prepare_idle<S: wireless_ath12k::rx_link::StateStorage>(
     plan: wireless_ath12k::dp_idle::Plan,
     slots: &mut [Option<S>; wireless_ath12k::dp_idle::MAX_BANKS],

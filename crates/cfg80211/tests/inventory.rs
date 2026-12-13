@@ -835,16 +835,21 @@ fn drained_channel_release_preserves_link_and_rejects_replacement_context() -> R
     registry.stage_change(stage, link, next)?;
     registry.prepare_change(stage)?;
     assert_eq!(
-        registry.release_channel_drained(link, old),
+        registry.release_channel_drained(link, old, || Ok::<(), Error>(())),
         Err(Error::Busy)
     );
     registry.commit_change(stage)?;
     assert_eq!(
-        registry.release_channel_drained(link, old),
+        registry.release_channel_drained(link, old, || Ok::<(), Error>(())),
         Err(Error::Stale)
     );
     assert_eq!(registry.live_link(link)?.channel, next.channel);
-    registry.release_channel_drained(link, next)?;
+    assert_eq!(
+        registry.release_channel_drained(link, next, || Err::<(), _>(Error::Busy)),
+        Err(Error::Busy)
+    );
+    assert_eq!(registry.live_link(link)?.channel, next.channel);
+    registry.release_channel_drained(link, next, || Ok::<(), Error>(()))?;
     assert_eq!(registry.live_link(link)?.channel, None);
     assert_eq!(registry.live_link(link)?.beacon_interval, None);
     assert_eq!(registry.resolve_link(id, LinkNumber::Legacy)?, link);
@@ -854,7 +859,7 @@ fn drained_channel_release_preserves_link_and_rejects_replacement_context() -> R
     registry.commit_change(stage)?;
     registry.close_interface(id)?;
     registry.close_wiphy(wiphy)?;
-    registry.release_channel_drained(link, old)?;
+    registry.release_channel_drained(link, old, || Ok::<(), Error>(()))?;
     registry.close_link(link)?;
     registry.retire_link_drained(link)?;
     registry.stopped_drained(activation)?;
@@ -891,6 +896,45 @@ fn staged_channel_can_join_after_wiphy_closes() -> Result<(), Error> {
     registry.retire_link_drained(link)?;
     registry.stopped_drained(activation)?;
     registry.retire_interface_drained(id)?;
+    registry.retire_wiphy_drained(wiphy)?;
+    Ok(())
+}
+
+#[test]
+fn discovery_only_radio_has_no_creatable_interface_roles() -> Result<(), Error> {
+    let radios = [Radio {
+        id: RADIO,
+        common: Common {
+            roles: 0,
+            features: 0,
+            extended: [0; 4],
+            mlo_roles: 0,
+            max_links: 1,
+            netns: false,
+        },
+        frequencies: &FREQUENCIES,
+        combinations: &[],
+    }];
+    let profile = Profile {
+        radios: &radios,
+        combinations: &[],
+        software_roles: 0,
+    };
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let wiphy = register(&mut registry, NS, profile)?;
+    assert_eq!(registry.resolve_wiphy(NS, wiphy.index()), Ok(wiphy));
+    assert_eq!(
+        registry.profile(NS, wiphy)?.common().map(|c| c.roles),
+        Some(0)
+    );
+    for role in [Role::Station, Role::Ap, Role::Monitor, Role::P2pDevice] {
+        assert_eq!(
+            registry.reserve_interface(wiphy, spec(1, role).registration()),
+            Err(Error::Unsupported)
+        );
+    }
+    registry.close_wiphy(wiphy)?;
     registry.retire_wiphy_drained(wiphy)?;
     Ok(())
 }

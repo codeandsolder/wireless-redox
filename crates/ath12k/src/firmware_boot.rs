@@ -11,7 +11,7 @@ use crate::{
     board_data, ce_hw, ce_profile,
     firmware_memory::{self, FixedLayout, Span},
     htc,
-    qmi::{self, Datagram, FirmwareResult, MemoryGrant, MemoryRequest, MessageId},
+    qmi::{self, Datagram, FirmwareResult, MemoryGrant, MemoryRequest, MessageId, diagnostic},
     qmi_boot::{self, PhyResponse, Ready, RegistrationResponse},
     qmi_download::{self, BoardKind, File, Receipt, Transfer},
     qmi_group::{self, Group, Observation},
@@ -75,6 +75,129 @@ pub enum Phase {
     Faulted,
     /// The original firmware service incarnation was lost.
     Lost,
+}
+
+/// Correlated acknowledgement of WLAN OFF for one original service.
+/// Retain it when closing the QMI lane. It is not a DMA fence or
+/// a guarantee that the hardware is still powered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Off {
+    origin: Identity,
+    chip: ce_hw::Chip,
+}
+
+impl Off {
+    /// Original acknowledged service and physical boot.
+    #[must_use = "retain the original correlated service or program identity"]
+    pub const fn identity(self) -> Identity {
+        self.origin
+    }
+
+    /// Physical chip that acknowledged the request.
+    #[must_use = "bind the operation to the actual physical chip"]
+    pub const fn chip(self) -> ce_hw::Chip {
+        self.chip
+    }
+}
+
+/// Paired WLAN OFF admission on the two original firmware lanes.
+/// Local readback is not proof of durable producer exclusion or DMA idle.
+#[derive(Debug)]
+pub struct PairedOff {
+    origins: [Identity; 2],
+    chips: [ce_hw::Chip; 2],
+    attempted: [bool; 2],
+    receipts: [Option<Off>; 2],
+    complete: bool,
+    started: bool,
+}
+
+/// Failure of the one-shot paired OFF operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PairOffError<E> {
+    /// Original readback or transport failed.
+    Backend(E),
+    /// A response belongs to a different firmware service or chip.
+    Foreign,
+    /// An incomplete or failed operation cannot be replayed.
+    Faulted,
+}
+
+impl PairedOff {
+    /// Bind the original two identities before any gate changes.
+    #[must_use = "retain the original two identities through OFF"]
+    pub const fn new(origins: [Identity; 2], chips: [ce_hw::Chip; 2]) -> Self {
+        Self {
+            origins,
+            chips,
+            attempted: [false; 2],
+            receipts: [None; 2],
+            complete: false,
+            started: false,
+        }
+    }
+
+    /// Retained acknowledgement inventory, including a partial OFF.
+    #[must_use = "retain partial OFF acknowledgement evidence"]
+    pub const fn receipts(&self) -> [Option<Off>; 2] {
+        self.receipts
+    }
+
+    /// Whether a member's original OFF may have reached firmware.
+    #[must_use = "account for uncertain OFF publication"]
+    pub const fn attempted(&self) -> [bool; 2] {
+        self.attempted
+    }
+
+    /// A completed pair, not a physical DMA-fence witness.
+    #[must_use = "require both original OFF receipts"]
+    pub fn completed(&self) -> Option<[Off; 2]> {
+        self.complete.then_some(())?;
+        Some([self.receipts[0]?, self.receipts[1]?])
+    }
+
+    /// Verify both live members before either OFF. Recheck the surviving
+    /// live member after the first correlated OFF and reobserve host gates
+    /// around irreversible operations. Never replay a failed pair.
+    ///
+    /// # Errors
+    /// Any failed check or ambiguous OFF preserves the original receipts
+    /// and permanently stops the sequence.
+    pub fn stop<E>(
+        &mut self,
+        mut host_held: impl FnMut() -> Result<(), E>,
+        mut live_held: impl FnMut(usize, Identity) -> Result<(), E>,
+        mut off: impl FnMut(usize, Identity) -> Result<Off, E>,
+    ) -> Result<[Off; 2], PairOffError<E>> {
+        if let Some(receipts) = self.completed() {
+            return Ok(receipts);
+        }
+        if self.started {
+            return Err(PairOffError::Faulted);
+        }
+        self.started = true;
+        if self.origins[0].boot == self.origins[1].boot {
+            return Err(PairOffError::Foreign);
+        }
+        host_held().map_err(PairOffError::Backend)?;
+        for (member, origin) in self.origins.into_iter().enumerate() {
+            live_held(member, origin).map_err(PairOffError::Backend)?;
+        }
+        for (member, origin) in self.origins.into_iter().enumerate() {
+            // The first OFF can itself change partner state.
+            host_held().map_err(PairOffError::Backend)?;
+            live_held(member, origin).map_err(PairOffError::Backend)?;
+            self.attempted[member] = true;
+            let receipt = off(member, origin).map_err(PairOffError::Backend)?;
+            if receipt.identity() != origin || receipt.chip() != self.chips[member] {
+                return Err(PairOffError::Foreign);
+            }
+            self.receipts[member] = Some(receipt);
+            host_held().map_err(PairOffError::Backend)?;
+        }
+        self.complete = true;
+        self.completed().ok_or(PairOffError::Faulted)
+    }
 }
 
 /// Whether calibration data must be transferred before starting firmware.
@@ -196,6 +319,8 @@ pub enum Error {
     WrongBar,
     /// Started HIF witness does not match this physical boot and chip.
     WrongHif,
+    /// A diagnostic operation names another chip's register layout.
+    WrongDiagnosticLayout,
     /// The transport ownership witness has already been consumed.
     TransportStarted,
     /// Service-to-pipe mapping is invalid.
@@ -403,6 +528,7 @@ pub struct Boot<B> {
     bar: Option<Span>,
     memory_serial: u32,
     pending: Option<Pending>,
+    diagnostic_reply: Option<(Ticket, diagnostic::Reply)>,
     transfer: Option<Transfer<B>>,
     board: Option<(B, Receipt)>,
     calibration: Option<B>,
@@ -426,6 +552,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
             bar: None,
             memory_serial: 0,
             pending: None,
+            diagnostic_reply: None,
             transfer: None,
             board: None,
             calibration: None,
@@ -449,6 +576,20 @@ impl<B: AsRef<[u8]>> Boot<B> {
     #[must_use = "match platform resources to the firmware boot policy"]
     pub const fn policy(&self) -> Policy {
         self.policy
+    }
+
+    /// Obtain the original OFF acknowledgement before closing the lane.
+    /// A prepared, rejected, timed-out or lost command cannot issue it.
+    #[must_use = "require the actual correlated OFF acknowledgement"]
+    pub const fn off(&self) -> Option<Off> {
+        if matches!(self.phase, Phase::Stopped) {
+            Some(Off {
+                origin: self.identity(),
+                chip: self.policy.chip,
+            })
+        } else {
+            None
+        }
     }
 
     /// Whether a retained file still needs acknowledged segments.
@@ -598,7 +739,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
         encode: impl FnOnce(u16) -> Result<usize, qmi::Error>,
     ) -> Result<(Ticket, usize), Error> {
         self.require(phase)?;
-        if self.pending.is_some() || self.transfer.is_some() {
+        if self.pending.is_some() || self.transfer.is_some() || self.diagnostic_reply.is_some() {
             return Err(Error::Busy);
         }
         let ticket = self.session.prepare(message)?;
@@ -1099,6 +1240,46 @@ impl<B: AsRef<[u8]>> Boot<B> {
         Ok(())
     }
 
+    /// Reserve a diagnostic request while the original firmware is running.
+    ///
+    /// Wave7 diagnostics stop responding after WLAN OFF. Admission
+    /// control is a separate hardware operation, not a phase transition.
+    /// # Errors
+    /// Requires the running original service, an idle lane and no unconsumed
+    /// diagnostic response.
+    pub fn prepare_diagnostic(
+        &mut self,
+        command: diagnostic::Command,
+        out: &mut [u8],
+    ) -> Result<(Ticket, usize), Error> {
+        if let diagnostic::Command::Mlo(control) = command
+            && !control.ring().valid_on(self.policy.chip)
+        {
+            return Err(Error::WrongDiagnosticLayout);
+        }
+        if let diagnostic::Command::MloFetch(control) = command {
+            if !control.ring().valid_on(self.policy.chip) {
+                return Err(Error::WrongDiagnosticLayout);
+            }
+            if control.origin() != self.identity() {
+                return Err(Error::WrongRequest);
+            }
+        }
+        self.reserve(Phase::Running, command.message(), false, |id| {
+            command.encode(id, out)
+        })
+    }
+
+    /// Consume the response of exactly the supplied diagnostic ticket.
+    /// A stale ticket cannot consume a newer response.
+    #[must_use = "retire exactly the original diagnostic response"]
+    pub fn take_diagnostic_reply(&mut self, ticket: Ticket) -> Option<diagnostic::Reply> {
+        if self.phase != Phase::Running || self.diagnostic_reply.as_ref()?.0 != ticket {
+            return None;
+        }
+        self.diagnostic_reply.take().map(|(_, reply)| reply)
+    }
+
     /// Request firmware shutdown without resetting the session identity.
     ///
     /// # Errors
@@ -1263,6 +1444,18 @@ impl<B: AsRef<[u8]>> Boot<B> {
         let pending = self
             .pending
             .ok_or(Error::Session(qmi_session::Error::NoPending))?;
+        if matches!(
+            pending.ticket.header().message,
+            MessageId::ATHDIAG_READ | MessageId::ATHDIAG_WRITE
+        ) {
+            self.require(Phase::Running)?;
+            let reply = self
+                .session
+                .response(origin, datagram, diagnostic::Reply::response)?;
+            self.pending = None;
+            self.diagnostic_reply = Some((pending.ticket, reply));
+            return Ok(None);
+        }
         match self.phase {
             Phase::Phy => {
                 self.phy = Some(
@@ -1360,6 +1553,165 @@ impl<B: AsRef<[u8]>> Boot<B> {
     pub fn service_lost(&mut self, origin: Identity) -> Result<(), Error> {
         self.session.service_lost(origin)?;
         self.phase = Phase::Lost;
+        self.diagnostic_reply = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod paired_off_tests {
+    use super::*;
+    use core::cell::Cell;
+
+    fn origins() -> [Identity; 2] {
+        [NonZeroU64::MIN, NonZeroU64::MIN.saturating_add(1)].map(|device| Identity {
+            boot: transport::BootIdentity {
+                device,
+                generation: NonZeroU64::MIN,
+            },
+            endpoint: crate::qmi_session::Endpoint { node: 1, port: 3 },
+            incarnation: NonZeroU64::MIN,
+        })
+    }
+
+    const CHIPS: [ce_hw::Chip; 2] = [ce_hw::Chip::Ipq5332, ce_hw::Chip::Qcn6432];
+
+    #[test]
+    fn lost_partner_gate_before_first_off_prevents_either_off() {
+        let origins = origins();
+        let mut pair = PairedOff::new(origins, CHIPS);
+        let issued = Cell::new(0);
+        let result = pair.stop(
+            || Ok(()),
+            |member, _| {
+                if member == 0 {
+                    Ok(())
+                } else {
+                    Err("partner gate lost")
+                }
+            },
+            |member, origin| {
+                issued.set(issued.get() + 1);
+                Ok(Off {
+                    origin,
+                    chip: CHIPS[member],
+                })
+            },
+        );
+        assert_eq!(result, Err(PairOffError::Backend("partner gate lost")));
+        assert_eq!(issued.get(), 0);
+        assert_eq!(pair.attempted(), [false; 2]);
+        assert_eq!(pair.receipts(), [None; 2]);
+        assert!(pair.completed().is_none());
+        assert_eq!(
+            pair.stop(|| Ok(()), |_, _| Ok(()), |_, _| Err("replayed")),
+            Err(PairOffError::Faulted)
+        );
+    }
+
+    #[test]
+    fn first_off_can_invalidate_surviving_member_without_replaying() {
+        let origins = origins();
+        let mut pair = PairedOff::new(origins, CHIPS);
+        let partner_open = Cell::new(false);
+        let issued = Cell::new(0_u8);
+        let result = pair.stop(
+            || Ok(()),
+            |member, _| {
+                if member == 1 && partner_open.get() {
+                    Err("PMAC reopened")
+                } else {
+                    Ok(())
+                }
+            },
+            |member, origin| {
+                issued.set(issued.get() | (1 << member));
+                partner_open.set(true);
+                Ok(Off {
+                    origin,
+                    chip: CHIPS[member],
+                })
+            },
+        );
+        assert_eq!(result, Err(PairOffError::Backend("PMAC reopened")));
+        assert_eq!(issued.get(), 1);
+        assert_eq!(pair.attempted(), [true, false]);
+        assert_eq!(pair.receipts()[0].map(Off::identity), Some(origins[0]));
+        assert_eq!(pair.receipts()[1], None);
+        partner_open.set(false);
+        assert_eq!(
+            pair.stop(|| Ok(()), |_, _| Ok(()), |_, _| Err("replayed")),
+            Err(PairOffError::Faulted)
+        );
+        assert!(pair.completed().is_none());
+    }
+
+    #[test]
+    fn ambiguous_publication_or_foreign_receipt_cannot_start_partner() {
+        let origins = origins();
+        for foreign in [false, true] {
+            let mut pair = PairedOff::new(origins, CHIPS);
+            let result = pair.stop(
+                || Ok(()),
+                |_, _| Ok(()),
+                |member, _| {
+                    assert_eq!(member, 0);
+                    if foreign {
+                        Ok(Off {
+                            origin: origins[1],
+                            chip: CHIPS[1],
+                        })
+                    } else {
+                        Err("lost reply")
+                    }
+                },
+            );
+            assert_eq!(
+                result,
+                Err(if foreign {
+                    PairOffError::Foreign
+                } else {
+                    PairOffError::Backend("lost reply")
+                })
+            );
+            assert_eq!(pair.attempted(), [true, false]);
+            assert_eq!(pair.receipts(), [None; 2]);
+            assert!(pair.completed().is_none());
+        }
+    }
+
+    #[test]
+    fn success_retains_original_pair_without_reissuing_off()
+    -> Result<(), PairOffError<&'static str>> {
+        let origins = origins();
+        let mut pair = PairedOff::new(origins, CHIPS);
+        let checked = Cell::new([false; 2]);
+        let receipts = pair.stop(
+            || Ok(()),
+            |member, _| {
+                let mut values = checked.get();
+                values[member] = true;
+                checked.set(values);
+                Ok(())
+            },
+            |member, origin| {
+                assert_eq!(checked.get(), [true; 2]);
+                Ok(Off {
+                    origin,
+                    chip: CHIPS[member],
+                })
+            },
+        )?;
+        assert_eq!(receipts.map(Off::identity), origins);
+        assert_eq!(pair.completed(), Some(receipts));
+        assert_eq!(
+            pair.stop(
+                || Err("replayed"),
+                |_, _| Err("replayed"),
+                |_, _| Err("replayed")
+            )?,
+            receipts
+        );
         Ok(())
     }
 }

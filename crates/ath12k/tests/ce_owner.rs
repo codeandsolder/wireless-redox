@@ -1434,6 +1434,24 @@ fn radio_initialized_on_with_snapshot_service(
     radio_initialized_from_on(transport, wmi, boot, hardware_link)
 }
 
+fn radio_initialized_with_recovery(recovery: bool) -> Result<(Transport, Endpoint), String> {
+    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    if recovery {
+        // Original WMI service-available event: extension bitmap begins
+        // at 256, service 340 is bit 84 (word 2, bit 20).
+        let available = [
+            3, 0, 0, 0, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0,
+        ];
+        check(transport.receive(
+            PIPE.boot,
+            2,
+            &wmi_fixture::htc_event(wmi, &available)?,
+            None,
+        ))?;
+    }
+    radio_initialized_from(transport, wmi)
+}
+
 fn radio_initialized_with_ul(manual_ul: bool) -> Result<(Transport, Endpoint), String> {
     let (transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
     radio_initialized_from_with_ul(transport, wmi, manual_ul)
@@ -1961,6 +1979,23 @@ fn lmac_memory() -> Result<wireless_ath12k::dp_lmac::Memory, String> {
     })
 }
 
+fn verify_lmac_watermark(
+    setup: wireless_ath12k::htt::RingSetup,
+    kind: wireless_ath12k::dp_lmac::Kind,
+    profile: wireless_ath12k::wmi_init::MemoryProfile,
+) -> Result<(), String> {
+    let wire = check(setup.encode())?;
+    assert_eq!(
+        u32::from(u16::from_le_bytes([wire[48], wire[49]])),
+        if kind.source() {
+            kind.entries(profile) / 8 * (kind.entry_bytes() / 4)
+        } else {
+            0
+        }
+    );
+    Ok(())
+}
+
 #[test]
 fn lmac_profiles_preserve_exact_geometry_and_pointer_slots() -> Result<(), String> {
     use wireless_ath12k::{
@@ -2031,6 +2066,7 @@ fn lmac_profiles_preserve_exact_geometry_and_pointer_slots() -> Result<(), Strin
                         Some(check(u16::try_from(kind.entries(profile) / 8))?)
                     }
                 );
+                verify_lmac_watermark(setup, kind, profile)?;
                 expected.extend([
                     DpWrite::Zero(ring.memory),
                     DpWrite::Zero(ring.remote),
@@ -4429,10 +4465,23 @@ mod group_registry {
     struct Fences;
     impl Ops for Fences {
         type Error = String;
+        fn shutdown_group(
+            &mut self,
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), String> {
             Ok(())
         }
         fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), String> {
+            Ok(())
+        }
+        fn join_producers(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
         fn drain_group(&mut self, _: &DevicesDrained<'_>) -> Result<(), String> {
@@ -4449,10 +4498,23 @@ mod group_registry {
 
     impl Ops for GroupOps<'_> {
         type Error = peer::Error;
+        fn shutdown_group(
+            &mut self,
+            _: &wireless_ath12k::platform_lifecycle::Inventory,
+            _: wireless_ath12k::platform_lifecycle::GroupShutdown,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), Self::Error> {
             Ok(())
         }
         fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn join_producers(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn join_group_callbacks(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
         fn drain_group(&mut self, proof: &DevicesDrained<'_>) -> Result<(), Self::Error> {
@@ -4491,7 +4553,12 @@ mod group_registry {
             .advance(&mut ops)
             .err()
             .ok_or("premature retirement")?;
-        assert_eq!(failure.step, platform_lifecycle::Progress::Group);
+        assert_eq!(
+            failure.step,
+            platform_lifecycle::Progress::Group {
+                phase: Phase::DrainGroup
+            }
+        );
         assert_eq!(failure.reason, peer::Error::Busy);
         assert_eq!(recovery.phase(), Phase::DrainGroup);
         assert_eq!(ops.released, 0);
@@ -4500,7 +4567,9 @@ mod group_registry {
         retire(ops.owner, proof.quiesced(), &[(station, link)])?;
         assert_eq!(
             check(recovery.advance(&mut ops))?,
-            Some(platform_lifecycle::Progress::Group)
+            Some(platform_lifecycle::Progress::Group {
+                phase: Phase::DrainGroup
+            })
         );
         assert_eq!(ops.released, 0);
         while recovery.phase() != Phase::Retired {
@@ -6229,6 +6298,190 @@ fn ppdu_inspection_requires_committed_subscription_and_current_boot() -> Result<
 }
 
 #[test]
+fn umac_recovery_setup_follows_original_ce_publication_and_survives_fault() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        htt::{MetadataVersion, umac_recovery::Setup},
+        srng_hw::DmaRegion,
+    };
+    let (mut transport, endpoint) = radio_initialized_with_recovery(true)?;
+    let region = check(DmaRegion::new(0x1234_8000, 12))?;
+    let setup = check(Setup::new(PIPE.boot, region, Chip::Qcn6432))?;
+    let other = check(Setup::new(STALE.boot, region, Chip::Qcn6432))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(setup).err(),
+        Some(transport::Error::HttNotReady)
+    );
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(version.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 5, &[0, 7, 3, 0], None))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(other).err(),
+        Some(transport::Error::WrongBoot)
+    );
+    let wrong_chip = check(Setup::new(PIPE.boot, region, Chip::Ipq5332))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(wrong_chip).err(),
+        Some(transport::Error::UmacRecoveryWrongChip)
+    );
+    for command in [0x21, 0x22] {
+        assert_eq!(
+            transport.prepare(endpoint, &[command, 0, 0, 0]).err(),
+            Some(transport::Error::ControlState)
+        );
+    }
+    let frame = check(transport.prepare_umac_recovery_setup(setup))?;
+    assert_eq!(transport.published_umac_recovery_setup(), None);
+    check(transport.cancel(frame.into_reservation(), None))?;
+
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let frame = check(transport.prepare_umac_recovery_setup(setup))?;
+    assert_eq!(&frame.bytes()[8..], &setup.encode());
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, 28)?.ok_or("recovery setup buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.published_umac_recovery_setup(), None);
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert_eq!(transport.published_umac_recovery_setup(), Some(setup));
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(setup).err(),
+        Some(transport::Error::UmacRecoveryAlreadyPublished)
+    );
+    // An unsolicited duplicate version response faults the boot, but the
+    // original DMA extent is still exposed to the retirement owner.
+    assert_eq!(
+        transport.receive(PIPE.boot, 5, &[0, 7, 3, 0], None),
+        Err(transport::Error::ControlState)
+    );
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Faulted);
+    assert_eq!(transport.published_umac_recovery_setup(), Some(setup));
+    Ok(())
+}
+
+#[test]
+fn umac_recovery_setup_requires_original_firmware_service() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        htt::{MetadataVersion, umac_recovery::Setup},
+        srng_hw::DmaRegion,
+    };
+    let (mut transport, _) = radio_initialized()?;
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(version.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 5, &[0, 7, 3, 0], None))?;
+    let setup = check(Setup::new(
+        PIPE.boot,
+        check(DmaRegion::new(0x1234_8000, 12))?,
+        Chip::Qcn6432,
+    ))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_setup(setup).err(),
+        Some(transport::Error::UmacRecoveryUnsupported)
+    );
+    assert_eq!(transport.published_umac_recovery_setup(), None);
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Running);
+    Ok(())
+}
+
+#[path = "support/umac_recovery.rs"]
+mod recovery_fixture;
+
+#[test]
+fn paired_umac_start_reaches_original_ce_only_once_after_setup() -> Result<(), String> {
+    use recovery_fixture::{Event as RecoveryEvent, Firmware};
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        htt::{
+            MetadataVersion,
+            umac_recovery::{Pair, PairProgress, Setup},
+        },
+        srng_hw::DmaRegion,
+    };
+    let (mut transport, endpoint) = radio_initialized_with_recovery(true)?;
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(version.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 5, &[0, 7, 3, 0], None))?;
+    let hybrid = check(Setup::new(
+        PIPE.boot,
+        check(DmaRegion::new(0x1234_8000, 12))?,
+        Chip::Qcn6432,
+    ))?;
+    let integrated = check(Setup::new(
+        BootIdentity {
+            device: PIPE.boot.device.saturating_add(1),
+            ..PIPE.boot
+        },
+        check(DmaRegion::new(0x1234_9000, 12))?,
+        Chip::Ipq5332,
+    ))?;
+    let mut pair = check(Pair::new(integrated, hybrid, core::num::NonZeroU64::MIN))?;
+    let mut fw = Firmware::new([integrated, hybrid]);
+    fw.request(0, 16);
+    assert_eq!(check(pair.advance(&mut fw))?, PairProgress::Started);
+    let [RecoveryEvent::Start(foreign), RecoveryEvent::Start(start)] = fw.events[1..3] else {
+        return Err("missing paired starts".into());
+    };
+    assert_eq!(start.encode(), [0x22, 0, 0, 0]);
+    assert_eq!(
+        transport.prepare_umac_recovery_start(start).err(),
+        Some(transport::Error::UmacRecoverySetupMismatch)
+    );
+    let setup = check(transport.prepare_umac_recovery_setup(hybrid))?;
+    check(transport.published(setup.into_reservation(), None))?;
+    assert_eq!(
+        transport.prepare_umac_recovery_start(foreign).err(),
+        Some(transport::Error::UmacRecoverySetupMismatch)
+    );
+    assert_eq!(
+        transport.prepare(endpoint, &start.encode()).err(),
+        Some(transport::Error::ControlState)
+    );
+
+    let frame = check(transport.prepare_umac_recovery_start(start))?;
+    assert_eq!(&frame.bytes()[8..], &[0x22, 0, 0, 0]);
+    assert_eq!(transport.published_umac_recovery_start(), None);
+    check(transport.cancel(frame.into_reservation(), None))?;
+    let frame = check(transport.prepare_umac_recovery_start(start))?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, 12)?.ok_or("recovery start buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.published_umac_recovery_start(), None);
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert_eq!(transport.published_umac_recovery_start(), Some(start));
+    assert_eq!(
+        transport.prepare_umac_recovery_start(start).err(),
+        Some(transport::Error::UmacRecoveryStartReplay)
+    );
+    Ok(())
+}
+
+#[test]
 fn wmi_echo_receipt_requires_real_ce_publication_and_firmware_reply() -> Result<(), String> {
     use wireless_ath12k::{transport::Inbound, wmi_echo::State};
 
@@ -7916,3 +8169,493 @@ fn tx_monitor_selection_requires_original_tx_monitor_dma_owner() -> Result<(), S
 
 #[path = "support/tx_monitor_transport.rs"]
 mod tx_monitor_transport;
+#[test]
+fn terminal_suspend_requires_ce_doorbell_and_original_control_receive() -> Result<(), String> {
+    use wireless_ath12k::{
+        htc::Control,
+        transport::{ControlPhase, Inbound},
+    };
+
+    let (mut transport, endpoint) = mlo_initialized(PIPE.boot, 1, 1)?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let frame = check(transport.prepare_pdev_suspend())?;
+    let ticket = frame.ticket();
+    let mut pending = [vdev_packet(frame, 42)?];
+    let reserved = transport.reserved(endpoint);
+
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert!(pending[0].is_some());
+    assert_eq!(transport.reserved(endpoint), reserved);
+    assert_eq!(transport.control_phase(), ControlPhase::Prepared);
+    assert!(!transport.suspend_acknowledged(ticket));
+
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert!(pending[0].is_none());
+    assert_eq!(transport.reserved(endpoint), 0);
+    assert_eq!(transport.awaiting_control(), Some(ticket));
+    backend.remote(4);
+    check(tx.refresh(HTC_PIPE))?;
+    assert_eq!(
+        check(tx.complete(HTC_PIPE))?
+            .ok_or("completed suspend packet")?
+            .into_owner(),
+        42
+    );
+    assert!(!transport.suspend_acknowledged(ticket));
+
+    // Independently encoded four-byte HTC control notification with
+    // unspecified upper halfword, received on the actual control CE.
+    let bytes = vec![0, 0, 4, 0, 0, 0, 0, 0, 6, 0, 0x9a, 0x56];
+    let cpu = check(
+        receive_frame(PIPE, bytes, 12)?
+            .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
+    )?;
+    let result = cpu.dispatch(
+        &mut transport,
+        Vec::as_slice,
+        |event| {
+            assert_eq!(event, Inbound::Control(Control::SuspendAck));
+        },
+        None,
+    );
+    check(result.result)?;
+    assert!(transport.suspend_acknowledged(ticket));
+    assert_eq!(transport.control_phase(), ControlPhase::Suspended);
+    assert!(transport.prepare_pdev_suspend().is_err());
+    Ok(())
+}
+
+#[test]
+fn lost_original_control_completion_invalidates_suspend_receipt() -> Result<(), String> {
+    use wireless_ath12k::transport::ControlPhase;
+
+    for phase in [
+        ControlPhase::Prepared,
+        ControlPhase::Awaiting,
+        ControlPhase::Suspended,
+    ] {
+        let (mut transport, _) = mlo_initialized(PIPE.boot, 1, 1)?;
+        let frame = check(transport.prepare_pdev_suspend())?;
+        let ticket = frame.ticket();
+        let reservation = if phase == ControlPhase::Prepared {
+            Some(frame.into_reservation())
+        } else {
+            check(transport.published(frame.into_reservation(), None))?;
+            None
+        };
+        if phase == ControlPhase::Suspended {
+            check(transport.receive(
+                PIPE.boot,
+                PIPE.pipe,
+                &[0, 0, 4, 0, 0, 0, 0, 0, 6, 0, 0, 0],
+                None,
+            ))?;
+            assert!(transport.suspend_acknowledged(ticket));
+        }
+        // Bad lengths on unrelated origins must not change this receipt.
+        for origin in [
+            Identity {
+                boot: STALE.boot,
+                ..PIPE
+            },
+            Identity { pipe: 2, ..PIPE },
+            PIPE,
+        ] {
+            let received = receive_frame(origin, Vec::new(), 2049)?;
+            let cpu = check(received.sync(|owner, _, length| {
+                assert!(length.is_none());
+                Ok::<_, ce_owner::SyncFailure<_, String>>(owner)
+            }))?;
+            let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |_| (), None);
+            assert_eq!(delivered.result, Err(ce_owner::Error::Length));
+            assert_eq!(delivered.owner.len(), 2048);
+            assert_eq!(
+                transport.control_phase(),
+                if origin == PIPE {
+                    ControlPhase::Faulted
+                } else {
+                    phase
+                }
+            );
+        }
+        assert!(!transport.suspend_acknowledged(ticket));
+        if let Some(reservation) = reservation {
+            check(transport.cancel(reservation, None))?;
+        }
+        assert!(transport.prepare_pdev_suspend().is_err());
+    }
+    Ok(())
+}
+
+fn mlo_initialized(
+    boot: BootIdentity,
+    link: u16,
+    pdev: u16,
+) -> Result<(Transport, Endpoint), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        htt::MetadataVersion,
+        wmi_init::{Decap, MemoryProfile},
+    };
+    let (mut transport, endpoint) = htc_transport(boot, HTC_PIPE.pipe)?;
+    for payload in wmi_fixture::discovery_events_with_pdev(link, pdev)? {
+        check(transport.receive(boot, 2, &wmi_fixture::htc_event(endpoint, &payload)?, None))?;
+    }
+    let plan = check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
+        .ok_or("discovery")?;
+    let hardware = wmi_fixture::hardware(plan)?;
+    let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
+    let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
+    let lookup = wmi_fixture::lookup(&hardware)?;
+    let cookies = programmed_cookies(&hardware)?;
+    let init = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
+    check(transport.published(init.into_reservation(), None))?;
+    check(transport.receive(boot, 2, &wmi_fixture::ready(endpoint, 0)?, None))?;
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(version.into_reservation(), None))?;
+    check(transport.receive(boot, 5, &[0, 7, 3, 0], None))?;
+    Ok((transport, endpoint))
+}
+
+fn mlo_group(
+    a: &Transport,
+    b: &Transport,
+) -> Result<wireless_ath12k::wmi_mlo_setup::Group, String> {
+    use wireless_ath12k::{
+        platform_lifecycle::{Inventory, MAX_DEVICES},
+        wmi_mlo_setup::Group,
+    };
+    let a = a.radio_ready().ok_or("radio A")?;
+    let b = b.radio_ready().ok_or("radio B")?;
+    let mut boots = [None; MAX_DEVICES];
+    let mut links = [None; MAX_DEVICES];
+    boots[0] = Some(a.radio().boot);
+    boots[1] = Some(b.radio().boot);
+    links[0] = Some(a.plan().radio().hw_link());
+    links[1] = Some(b.plan().radio().hw_link());
+    let mut group = check(Group::new(&check(Inventory::new(&boots))?, 7, links))?;
+    check(group.observe(a.radio(), a.plan().radio().hw_link()))?;
+    assert!(group.command(a.radio().boot).is_err());
+    check(group.observe(b.radio(), b.plan().radio().hw_link()))?;
+    Ok(group)
+}
+
+const MLO_PEER_BOOT: BootIdentity = BootIdentity {
+    device: NonZeroU64::MIN.saturating_add(1),
+    generation: NonZeroU64::MIN,
+};
+
+fn mlo_setup_reply(endpoint: Endpoint, pdev: u32, status: u32) -> Result<Vec<u8>, String> {
+    let payload: Vec<u8> = [0x48002_u32, 0x03ca_000c, pdev, status, 137]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    wmi_fixture::htc_event(endpoint, &payload)
+}
+
+fn assert_raw_mlo_commands_rejected(transport: &mut Transport, endpoint: Endpoint) {
+    let before = (transport.available(endpoint), transport.reserved(endpoint));
+    for id in [0x48002_u32, 0x48003, 0x48004] {
+        assert_eq!(
+            transport.prepare(endpoint, &id.to_le_bytes()).err(),
+            Some(transport::Error::ControlState)
+        );
+        assert_eq!(
+            (transport.available(endpoint), transport.reserved(endpoint)),
+            before
+        );
+    }
+}
+
+#[test]
+fn mlo_ready_requires_both_original_setup_replies_and_ce_publication() -> Result<(), String> {
+    use wireless_ath12k::wmi_mlo_setup::Phase;
+    let (mut a, endpoint_a) = mlo_initialized(PIPE.boot, 0, 42)?;
+    let (mut b, endpoint_b) = mlo_initialized(MLO_PEER_BOOT, 1, 21)?;
+    let mut group = mlo_group(&a, &b)?;
+    let setup_a = check(group.command(PIPE.boot))?;
+    let setup_b = check(group.command(MLO_PEER_BOOT))?;
+    assert_eq!(group.phase(), Phase::Setup);
+    assert!(group.ready(PIPE.boot).is_err());
+    assert!(a.prepare_mlo_setup(setup_b).is_err());
+    assert_raw_mlo_commands_rejected(&mut a, endpoint_a);
+    let frame = check(a.prepare_mlo_setup(setup_a))?;
+    // Installed stock encoder: 8-byte fixed TLV + partner hardware-link array.
+    assert_eq!(
+        &frame.bytes()[8..],
+        &[
+            2, 128, 4, 0, 8, 0, 201, 3, 7, 0, 0, 0, 42, 0, 0, 0, 4, 0, 16, 0, 1, 0, 0, 0
+        ]
+    );
+    check(a.cancel(frame.into_reservation(), None))?;
+    let frame = check(a.prepare_mlo_setup(setup_a))?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, check(u16::try_from(frame.bytes().len()))?)?.ok_or("buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut a, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(a.mlo_setup(), None);
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut a, &mut pending, None))?,
+        1
+    );
+    let response = mlo_setup_reply(endpoint_a, 42, 0)?;
+    assert_eq!(
+        a.receive(STALE.boot, 2, &response, None),
+        Err(transport::Error::WrongBoot)
+    );
+    check(a.receive(PIPE.boot, 2, &response, None))?;
+    let receipt = a.mlo_setup().ok_or("setup A")?;
+    assert_eq!(receipt.max_ml_peer_ids(), 137);
+    check(group.complete_setup(receipt))?;
+    assert!(group.complete_setup(receipt).is_err());
+    assert!(group.ready(PIPE.boot).is_err());
+
+    let frame = check(b.prepare_mlo_setup(setup_b))?;
+    assert_eq!(
+        &frame.bytes()[8..],
+        &[
+            2, 128, 4, 0, 8, 0, 201, 3, 7, 0, 0, 0, 21, 0, 0, 0, 4, 0, 16, 0, 0, 0, 0, 0
+        ]
+    );
+    check(b.published(frame.into_reservation(), None))?;
+    check(b.receive(MLO_PEER_BOOT, 2, &mlo_setup_reply(endpoint_b, 21, 0)?, None))?;
+    check(group.complete_setup(b.mlo_setup().ok_or("setup B")?))?;
+    assert_eq!(group.phase(), Phase::Ready);
+    let permit = check(group.ready(PIPE.boot))?;
+    assert!(b.prepare_mlo_ready(permit).is_err());
+    let ready = check(a.prepare_mlo_ready(permit))?;
+    assert_eq!(
+        &ready.bytes()[8..],
+        &[3, 128, 4, 0, 4, 0, 203, 3, 42, 0, 0, 0]
+    );
+    check(a.cancel(ready.into_reservation(), None))?;
+    assert_eq!(a.mlo_ready(), None);
+    let ready = check(a.prepare_mlo_ready(permit))?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(2, check(u16::try_from(ready.bytes().len()))?)?.ok_or("buffer")?,
+        reservation: ready.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut a, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(a.mlo_ready(), None);
+    assert_eq!(group.phase(), Phase::Ready);
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut a, &mut pending, None))?,
+        1
+    );
+    let published = a.mlo_ready().ok_or("READY A")?;
+    check(group.published(published))?;
+    assert!(group.published(published).is_err());
+    assert!(a.prepare_mlo_ready(permit).is_err());
+    assert_eq!(group.phase(), Phase::Ready);
+    let ready = check(b.prepare_mlo_ready(check(group.ready(MLO_PEER_BOOT))?))?;
+    check(b.published(ready.into_reservation(), None))?;
+    check(group.published(b.mlo_ready().ok_or("READY B")?))?;
+    assert_eq!(group.phase(), Phase::Published);
+    Ok(())
+}
+
+#[test]
+fn mlo_setup_rejects_unsolicited_rejected_wrong_pdev_and_late_receipts() -> Result<(), String> {
+    use wireless_ath12k::wmi_mlo_setup;
+    for (mode, expected) in [
+        (0, transport::Error::ControlState),
+        (1, transport::Error::MloSetup(wmi_mlo_setup::Error::Foreign)),
+        (
+            2,
+            transport::Error::MloSetup(wmi_mlo_setup::Error::Rejected(9)),
+        ),
+        (3, transport::Error::MloSetup(wmi_mlo_setup::Error::Wire)),
+        (4, transport::Error::ControlState),
+    ] {
+        let (mut a, endpoint) = mlo_initialized(PIPE.boot, 0, 42)?;
+        let (b, _) = mlo_initialized(MLO_PEER_BOOT, 1, 21)?;
+        let group = mlo_group(&a, &b)?;
+        let frame = check(a.prepare_mlo_setup(check(group.command(PIPE.boot))?))?;
+        let ticket = frame.ticket();
+        if mode != 0 {
+            check(a.published(frame.into_reservation(), None))?;
+        }
+        if mode == 4 {
+            check(a.timeout(ticket))?;
+        }
+        let mut reply = mlo_setup_reply(
+            endpoint,
+            if mode == 1 { 21 } else { 42 },
+            if mode == 2 { 9 } else { 0 },
+        )?;
+        if mode == 3 {
+            reply[14] = 0xff;
+        }
+        assert_eq!(a.receive(PIPE.boot, 2, &reply, None), Err(expected));
+        assert_eq!(a.mlo_setup(), None);
+        assert!(group.ready(PIPE.boot).is_err());
+    }
+    Ok(())
+}
+
+fn mlo_member(boot: BootIdentity, link: u16) -> Result<(Box<Transport>, Endpoint), String> {
+    let (transport, endpoint) = mlo_initialized(boot, link, 1)?;
+    Ok((Box::new(transport), endpoint))
+}
+
+fn mlo_running_pair() -> Result<[(Box<Transport>, Endpoint); 2], String> {
+    let a = mlo_member(PIPE.boot, 0)?;
+    let b = mlo_member(MLO_PEER_BOOT, 1)?;
+    let mut group = mlo_group(&a.0, &b.0)?;
+    let mut members = [a, b];
+    for (transport, endpoint) in &mut members {
+        let boot = transport.radio_ready().ok_or("radio")?.radio().boot;
+        let setup = check(transport.prepare_mlo_setup(check(group.command(boot))?))?;
+        check(transport.published(setup.into_reservation(), None))?;
+        check(transport.receive(boot, 2, &mlo_setup_reply(*endpoint, 1, 0)?, None))?;
+        check(group.complete_setup(transport.mlo_setup().ok_or("setup")?))?;
+    }
+    for (transport, _) in &mut members {
+        let boot = transport.radio_ready().ok_or("radio")?.radio().boot;
+        let ready = check(transport.prepare_mlo_ready(check(group.ready(boot))?))?;
+        check(transport.published(ready.into_reservation(), None))?;
+        check(group.published(transport.mlo_ready().ok_or("ready")?))?;
+    }
+    Ok(members)
+}
+
+fn mlo_teardown_reply(endpoint: Endpoint, pdev: u32, status: u32) -> Result<Vec<u8>, String> {
+    let payload: Vec<u8> = [0x48003_u32, 0x03cd_0008, pdev, status]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    wmi_fixture::htc_event(endpoint, &payload)
+}
+
+#[test]
+fn mlo_retirement_requires_original_teardown_before_suspend() -> Result<(), String> {
+    let mut members = mlo_running_pair()?;
+    for (transport, endpoint) in &mut members {
+        assert!(transport.prepare_pdev_suspend().is_err());
+        let frame = check(transport.prepare_mlo_teardown())?;
+        assert_eq!(
+            &frame.bytes()[8..],
+            &[
+                4, 128, 4, 0, 16, 0, 204, 3, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+        let ticket = frame.ticket();
+        assert!(!transport.mlo_teardown_acknowledged(ticket));
+        assert!(transport.prepare_echo().is_err());
+        check(transport.published(frame.into_reservation(), None))?;
+        assert_eq!(transport.awaiting_control(), Some(ticket));
+        assert_eq!(
+            transport.receive(STALE.boot, 2, &mlo_teardown_reply(*endpoint, 1, 0)?, None),
+            Err(transport::Error::WrongBoot)
+        );
+        check(transport.receive(
+            ticket.boot(),
+            2,
+            &mlo_teardown_reply(*endpoint, 1, 0)?,
+            None,
+        ))?;
+        assert!(transport.mlo_teardown_acknowledged(ticket));
+        assert_eq!(
+            transport.control_phase(),
+            transport::ControlPhase::MloTornDown
+        );
+        assert!(transport.radio_ready().is_none());
+        assert!(transport.prepare_echo().is_err());
+        assert!(transport.prepare_mlo_teardown().is_err());
+        let suspend = check(transport.prepare_pdev_suspend())?;
+        check(transport.cancel(suspend.into_reservation(), None))?;
+        assert!(transport.mlo_teardown_acknowledged(ticket));
+        let suspend = check(transport.prepare_pdev_suspend())?;
+        let suspend_ticket = suspend.ticket();
+        check(transport.published(suspend.into_reservation(), None))?;
+        check(transport.receive(
+            ticket.boot(),
+            1,
+            &[0, 0, 4, 0, 0, 0, 0, 0, 6, 0, 0, 0],
+            None,
+        ))?;
+        assert!(transport.suspend_acknowledged(suspend_ticket));
+    }
+    Ok(())
+}
+
+#[test]
+fn mlo_retirement_faults_on_unpublished_rejected_malformed_or_duplicate_completion()
+-> Result<(), String> {
+    use wireless_ath12k::wmi_mlo_setup;
+    for (mode, expected) in [
+        (0, transport::Error::ControlState),
+        (1, transport::Error::MloSetup(wmi_mlo_setup::Error::Foreign)),
+        (
+            2,
+            transport::Error::MloSetup(wmi_mlo_setup::Error::Rejected(9)),
+        ),
+        (3, transport::Error::MloSetup(wmi_mlo_setup::Error::Wire)),
+        (4, transport::Error::ControlState),
+        (5, transport::Error::ControlState),
+    ] {
+        let [(mut transport, endpoint), _] = mlo_running_pair()?;
+        let frame = check(transport.prepare_mlo_teardown())?;
+        let ticket = frame.ticket();
+        if mode != 0 {
+            check(transport.published(frame.into_reservation(), None))?;
+        }
+        let mut reply = mlo_teardown_reply(
+            endpoint,
+            if mode == 1 { 2 } else { 1 },
+            if mode == 2 { 9 } else { 0 },
+        )?;
+        if mode == 3 {
+            reply[14] = 0xff;
+        }
+        if mode == 4 {
+            check(transport.timeout(ticket))?;
+        }
+        if mode == 5 {
+            check(transport.receive(ticket.boot(), 2, &reply, None))?;
+        }
+        assert_eq!(
+            transport.receive(ticket.boot(), 2, &reply, None),
+            Err(expected)
+        );
+        assert_eq!(transport.control_phase(), transport::ControlPhase::Faulted);
+        assert!(!transport.mlo_teardown_acknowledged(ticket));
+        assert!(transport.prepare_pdev_suspend().is_err());
+        assert!(transport.prepare_mlo_teardown().is_err());
+    }
+    Ok(())
+}

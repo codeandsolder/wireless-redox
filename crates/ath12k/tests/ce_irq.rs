@@ -489,3 +489,137 @@ fn fault_or_close_on_shared_vector_never_rearms_a_sibling() -> Result<(), Error>
     }
     Ok(())
 }
+
+#[test]
+fn direct_ce_device_register_masks_match_physical_roles() {
+    use wireless_ath12k::{
+        ce_irq::direct::{self, Mask},
+        srng_hw::Space,
+    };
+    assert_eq!(direct::SOURCE_STATUS.space, Space::CopyEngine);
+    assert_eq!(direct::SOURCE_STATUS.offset, 0x1_804c);
+    assert_eq!(direct::DESTINATION.space, Space::CopyEngine);
+    assert_eq!(direct::DESTINATION.offset, 0x1_8050);
+    // Source CE0/3, destination and status CE1/2/5/9. CE4 is polled.
+    assert_eq!(
+        Mask::all(),
+        Mask {
+            source_status: 0x22_6009,
+            destination: 0x226,
+        }
+    );
+    let expected = [
+        (1, 0),
+        (0x2000, 2),
+        (0x4000, 4),
+        (8, 0),
+        (0, 0),
+        (0x2_0000, 0x20),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (0x20_0000, 0x200),
+        (0, 0),
+        (0, 0),
+    ];
+    for (pipe, (source_status, destination)) in (0u8..).zip(expected) {
+        assert_eq!(
+            Mask::pipe(pipe),
+            Mask {
+                source_status,
+                destination
+            }
+        );
+    }
+    assert_eq!(Mask::pipe(255), Mask::EMPTY);
+}
+
+#[derive(Debug)]
+struct DirectBackend {
+    gic: Backend,
+    device: wireless_ath12k::ce_irq::direct::Mask,
+    unrelated: wireless_ath12k::ce_irq::direct::Mask,
+}
+
+impl DirectBackend {
+    fn registered() -> Self {
+        use wireless_ath12k::ce_irq::direct::Mask;
+        // Include unrelated firmware/unused bits that the host must retain.
+        let unrelated = Mask {
+            source_status: 0xa040_0010,
+            destination: 0x8000_0010,
+        };
+        Self {
+            gic: Backend::registered(),
+            device: unrelated,
+            unrelated,
+        }
+    }
+
+    fn mask(line: NonZeroU32) -> wireless_ath12k::ce_irq::direct::Mask {
+        inventory()
+            .iter()
+            .zip(0u8..)
+            .find_map(|(candidate, pipe)| {
+                (*candidate == Some(line))
+                    .then_some(wireless_ath12k::ce_irq::direct::Mask::pipe(pipe))
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl Io for DirectBackend {
+    fn mask_nosync(&mut self, line: NonZeroU32) {
+        self.gic.mask_nosync(line);
+        self.device = Self::mask(line).apply(self.device, false);
+    }
+    fn unmask(&mut self, line: NonZeroU32) {
+        self.device = Self::mask(line).apply(self.device, true);
+        self.gic.unmask(line);
+    }
+}
+
+#[test]
+fn direct_host_gate_masks_only_owned_bits_and_does_not_rearm_after_close() -> Result<(), Error> {
+    use wireless_ath12k::ce_irq::direct::Mask;
+    let mut io = DirectBackend::registered();
+    let mut gate = Gate::new(BOOT, Lines::direct(inventory())?);
+    gate.start(&mut io)?;
+    assert_eq!(io.device, Mask::all().apply(io.unrelated, true));
+    let line = inventory()[1].ok_or(Error::Inventory)?;
+    let queued = gate.interrupt(BOOT, line, &mut io)?[1]
+        .take()
+        .ok_or(Error::State)?;
+    // CE1 interrupt affects destination and status, not other CE sources.
+    assert_eq!(
+        io.device,
+        Mask::pipe(1).apply(Mask::all().apply(io.unrelated, true), false)
+    );
+    let running = gate
+        .begin(queued)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    assert!(
+        gate.finish(running, Disposition::Rearm, &mut io)
+            .map_err(|failure| failure.reason)?
+            .is_none()
+    );
+    assert_eq!(io.device, Mask::all().apply(io.unrelated, true));
+    let queued = gate.interrupt(BOOT, line, &mut io)?[1]
+        .take()
+        .ok_or(Error::State)?;
+    let running = gate
+        .begin(queued)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    let _closed = gate.close(&mut io);
+    assert_eq!(io.device, io.unrelated);
+    assert!(
+        gate.finish(running, Disposition::Rearm, &mut io)
+            .map_err(|failure| failure.reason)?
+            .is_none()
+    );
+    assert_eq!(io.device, io.unrelated);
+    assert_eq!(io.gic.depth, [1; 12]);
+    Ok(())
+}

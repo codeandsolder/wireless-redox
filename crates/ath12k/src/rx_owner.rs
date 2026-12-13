@@ -354,7 +354,11 @@ impl<T> CpuBuffer<T> {
 pub struct Pool<T, S> {
     slots: CookiePool<Buffer<T>, S>,
     managers: RxManagers,
+    recovery: Option<recovery::Cursor>,
 }
+
+mod recovery;
+pub use recovery::Repost;
 
 impl<T, S: cookie_pool::Storage<Buffer<T>>> Pool<T, S> {
     /// # Errors
@@ -370,6 +374,7 @@ impl<T, S: cookie_pool::Storage<Buffer<T>>> Pool<T, S> {
         Ok(Self {
             slots: CookiePool::new(boot, layout, 0, slots)?,
             managers,
+            recovery: None,
         })
     }
 
@@ -386,9 +391,12 @@ impl<T, S: cookie_pool::Storage<Buffer<T>>> Pool<T, S> {
     pub fn drain_all(
         &mut self,
         proof: &crate::platform_lifecycle::Quiesced,
-        retire: impl FnMut(Buffer<T>),
+        mut retire: impl FnMut(Buffer<T>),
     ) -> Result<(), Error> {
-        Ok(self.slots.drain_all(proof, retire)?)
+        Ok(self.slots.drain_all(proof, |owner| {
+            retire(owner);
+            Ok(())
+        })?)
     }
 
     /// Number of free cookie ownership slots.

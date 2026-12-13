@@ -2,10 +2,11 @@
 //! The local PHY offer is retained through association response programming.
 //! AP capabilities are not copied into a station's transmit advertisement.
 use super::{Error, InitialPhy, word};
-use crate::profile::{BandProfile, Eht, He, Ht, Role, Vht, Width};
+use crate::profile::{BandProfile, Role, Width};
 use wireless_ieee80211::{
     channel::Band,
     element::{ElementId, Elements, write_element},
+    phy::capability::{Eht, He, Ht, Vht},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

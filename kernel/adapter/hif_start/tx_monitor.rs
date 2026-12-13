@@ -371,17 +371,47 @@ impl Session {
 }
 
 impl<P: htc::Protocol> Owner<P> {
+    /// Serialize diagnostic publication with the actual group recovery.
+    /// Input/diagnostic failures remain local to the capture. In particular
+    /// a paused group cannot start or advance a monitor even through debugfs.
+    fn monitor_runtime<T, E: From<Error>>(
+        &self,
+        group: &crate::wlfw_group::Group,
+        operation: impl FnOnce() -> core::result::Result<T, E>,
+    ) -> core::result::Result<T, E> {
+        if !self.uses_group(group) {
+            return Err(EINVAL.into());
+        }
+        let result = group.runtime(self.boot(), || {
+            Ok::<_, core::convert::Infallible>(operation())
+        })?;
+        match result {
+            Ok(Some(result)) => result,
+            Ok(None) => Err(EBUSY.into()),
+            Err(never) => match never {},
+        }
+    }
+
     /// Explicitly retain one finite diagnostic capture on this boot. The
     /// ordinary startup path never allocates or enables a TX-monitor ring.
     #[inline(never)]
-    pub(crate) fn begin_tx_monitor(&self, config: Config) -> Result {
+    pub(crate) fn begin_tx_monitor(
+        &self,
+        group: &crate::wlfw_group::Group,
+        config: Config,
+    ) -> Result {
+        self.monitor_runtime(group, || self.begin_tx_monitor_inner(config))
+    }
+
+    #[inline(never)]
+    fn begin_tx_monitor_inner(&self, config: Config) -> Result {
         let mut state = self.0.state.lock();
         if state.stage != Stage::Runtime || state.closed || !state.controller.group_open() {
             return Err(ENODEV);
         }
         let State {
             storage, datapath, ..
-        } = &mut *state;
+        } = &mut **state;
         let dp = datapath.as_mut().ok_or(EINVAL)?;
         if dp.tx_monitor.is_some() {
             return Err(EBUSY);
@@ -399,7 +429,16 @@ impl<P: htc::Protocol> Owner<P> {
     /// process mutex. Caller supplies scheduling; there is no hidden polling
     /// loop or firmware acknowledgement inferred from a publication.
     #[inline(never)]
-    pub(crate) fn advance_tx_monitor(&self, stop: bool) -> core::result::Result<Progress, Failure> {
+    pub(crate) fn advance_tx_monitor(
+        &self,
+        group: &crate::wlfw_group::Group,
+        stop: bool,
+    ) -> core::result::Result<Progress, Failure> {
+        self.monitor_runtime(group, || self.advance_tx_monitor_inner(stop))
+    }
+
+    #[inline(never)]
+    fn advance_tx_monitor_inner(&self, stop: bool) -> core::result::Result<Progress, Failure> {
         let mut state = self.0.state.lock();
         if state.stage != Stage::Runtime || state.closed || !state.controller.group_open() {
             return Err(ENODEV.into());
@@ -409,7 +448,7 @@ impl<P: htc::Protocol> Owner<P> {
             hif,
             datapath,
             ..
-        } = &mut *state;
+        } = &mut **state;
         let session = datapath
             .as_mut()
             .and_then(|dp| dp.tx_monitor.as_mut())

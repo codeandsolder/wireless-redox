@@ -112,8 +112,12 @@ impl Owner {
         self.tx.retire_wmi(receipt.ok_or(EIO)?).map_err(|_| EINVAL)
     }
 
+    pub(super) fn expects_wmi(&self, receipt: wmi_key::Receipt) -> bool {
+        self.awaiting.map(|(ticket, _)| ticket) == Some(receipt.ticket())
+    }
+
     pub(super) fn wmi_complete(&mut self, receipt: wmi_key::Receipt) -> Result {
-        if self.awaiting.map(|(ticket, _)| ticket) != Some(receipt.ticket()) {
+        if !self.expects_wmi(receipt) {
             return Err(EINVAL);
         }
         self.retire_wmi(Some(receipt))?;
@@ -126,18 +130,31 @@ impl Owner {
         arena: &mut ce::ReoArena,
         completion: &reo::Completion<reo::Ticket>,
     ) -> Result {
-        let queue = (0..=16)
-            .filter_map(Tid::new)
-            .find(|tid| {
-                arena
-                    .queue(*tid)
-                    .is_some_and(|queue| queue.allocation().id() == completion.owner.allocation())
-            })
+        let queue = arena
+            .allocation_tid(completion.owner.allocation())
             .and_then(|tid| arena.queue_mut(tid))
             .ok_or(EINVAL)?;
         self.tx
             .complete_reo(queue, completion, now_ms())
             .map_err(|_| EINVAL)
+    }
+
+    pub(super) fn reo_recovery_abort(
+        &mut self,
+        arena: &mut ce::ReoArena,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        receipt: &reo::RecoveryAbort<reo::Ticket>,
+    ) -> Result {
+        let allocation = receipt.aborted().owner.allocation();
+        let queue = arena
+            .allocation_tid(allocation)
+            .and_then(|tid| arena.queue_mut(tid))
+            .ok_or(EINVAL)?;
+        self.tx
+            .abort_reo(queue, permit, receipt, now_ms())
+            .map_err(|_| EINVAL)?;
+        self.abort();
+        Ok(())
     }
 
     #[inline(never)]

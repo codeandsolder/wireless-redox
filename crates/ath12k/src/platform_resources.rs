@@ -25,6 +25,8 @@ pub enum Error {
     Extent,
     /// Two independently owned register or memory apertures overlap.
     Overlap,
+    /// Members with shared MLO reservations disagree on the physical range.
+    SharedReservation,
     /// Firmware memory mode is unsupported.
     MemoryMode,
     /// BDF address is outside the actual DDR reservation.
@@ -135,6 +137,40 @@ pub struct Fixed {
 }
 
 impl Fixed {
+    /// Validate two original fixed-memory owners before firmware exposure.
+    ///
+    /// DDR and M3 are private to each member. Only an identical MLO
+    /// reservation may be shared; a member without MLO may still
+    /// participate in a non-MLO group.
+    /// # Errors
+    /// Rejects any private alias or inconsistent shared reservation.
+    pub fn check_peer(self, peer: Self) -> Result<(), Error> {
+        let a = self.reservations;
+        let b = peer.reservations;
+        for private in [Some(a.host_ddr), a.m3_dump].into_iter().flatten() {
+            if [Some(b.host_ddr), b.m3_dump, b.mlo_global]
+                .into_iter()
+                .flatten()
+                .any(|other| private.overlaps(other))
+            {
+                return Err(Error::Overlap);
+            }
+        }
+        if let Some(shared) = a.mlo_global {
+            if [Some(b.host_ddr), b.m3_dump]
+                .into_iter()
+                .flatten()
+                .any(|private| shared.overlaps(private))
+            {
+                return Err(Error::Overlap);
+            }
+            if b.mlo_global.is_some_and(|other| other != shared) {
+                return Err(Error::SharedReservation);
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve firmware reservations from the physical chip and DT mode.
     /// The BDF fallback is the chip-specific offset from host DDR, only
     /// used when the mode-specific property is absent.

@@ -35,7 +35,7 @@ impl Loader for DeviceRef {
 
     fn request(&mut self, path: &Name<PATH_BYTES>) -> Result<Option<Firmware>> {
         let name = CStr::from_bytes_with_nul(path.terminated()).map_err(|_| EINVAL)?;
-        match Firmware::request(self.device(), name) {
+        match Firmware::request_direct(self.device(), name) {
             Ok(firmware) => Ok(Some(firmware)),
             Err(ENOENT) => Ok(None),
             Err(error) => Err(error),

@@ -136,6 +136,45 @@ impl Control {
         )
     }
 
+    /// Reestablish the original SW6 conversion field after same-boot
+    /// reconstruction while the original acknowledged TCL halt is held.
+    /// The pre-exposure undo value is not replaced by reset register state.
+    ///
+    /// # Errors
+    /// Lost halt, missing original conversion ownership or uncertain access.
+    pub fn recover_conversion<I: Io>(&mut self, io: &mut I) -> Result<(), Error<I::Error>> {
+        if !self.conversion_touched || self.observe_halt(io)? != Halt::Acknowledged {
+            return Err(Error::State);
+        }
+        let old = io.read(WBM_CONVERSION).map_err(Error::Io)?;
+        if old & GLOBAL == 0 {
+            return Err(Error::State);
+        }
+        update(io, WBM_CONVERSION, old, SW6, true)
+    }
+
+    /// Release only the original TCL halt after same-boot reconstruction
+    /// and fresh refill. Both engines' steering remains externally closed.
+    /// Unlike terminal restore, retain the original SW6 undo obligation.
+    ///
+    /// # Errors
+    /// Missing original halt/conversion or ambiguous request release.
+    pub fn resume<I: Io>(&mut self, io: &mut I) -> Result<(), Error<I::Error>> {
+        if !self.conversion_touched || !self.halt_requested {
+            return Err(Error::State);
+        }
+        let conversion = io.read(WBM_CONVERSION).map_err(Error::Io)?;
+        let halt = io.read(TCL_CONTROL).map_err(Error::Io)?;
+        if conversion & (GLOBAL | SW6) != GLOBAL | SW6
+            || halt & (HALT_REQUEST | HALT_DONE) != HALT_REQUEST | HALT_DONE
+        {
+            return Err(Error::State);
+        }
+        update(io, TCL_CONTROL, halt, HALT_REQUEST, false)?;
+        self.halt_requested = false;
+        Ok(())
+    }
+
     /// Restore only the fields this original control owner touched.
     /// The caller has already established the full bilateral fence,
     /// joined packet and callback ownership, and disabled all three rings.

@@ -11,6 +11,18 @@ mod dfs_store;
 mod inventory;
 #[path = "dfs_store_test_reboot.rs"]
 mod reboot;
+#[path = "dfs_store_test_wave7.rs"]
+mod wave7;
+#[path = "../adapter/wave7_dfs_identity_key.rs"]
+mod wave7_dfs_identity;
+#[path = "../adapter/wave7_services.rs"]
+mod wave7_services;
+#[allow(
+    dead_code,
+    reason = "the DFS qualification uses the actual shared Arena"
+)]
+#[path = "../adapter/wireless_core.rs"]
+mod wireless_core;
 use wireless_cfg80211::regulatory::dfs_io::{Operation, RadioKey};
 
 module! {
@@ -25,6 +37,7 @@ struct DfsStoreTest {
 }
 impl Drop for DfsStoreTest {
     fn drop(&mut self) {
+        wave7::clear();
         deferred::clear();
     }
 }
@@ -43,6 +56,10 @@ impl kernel::Module for DfsStoreTest {
             return Err(EINVAL);
         }
         deferred::prepare(&broker)?;
+        if let Err(error) = wave7::prepare(&broker) {
+            deferred::clear();
+            return Err(error);
+        }
         Ok(Self {
             _registration: registration,
         })
@@ -86,6 +103,7 @@ fn run() -> Result {
     if clock.status != Status::Ok {
         return Err(EIO);
     }
+    wave7::recover(&broker)?;
     deferred::recover(&broker)?;
     recovery_roundtrip(&broker)?;
     reboot::exercise(&broker)?;
@@ -155,7 +173,9 @@ fn recovery_roundtrip(broker: &kernel::sync::Arc<dfs_store::Broker>) -> Result {
             history,
             policy: Policy {
                 channels: &channels,
-                kernel: Source::constraints(&rules),
+                kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::constraints(
+                    &rules,
+                )),
                 firmware: Source::constraints(&rules),
                 board: Source::constraints(&rules),
                 environment: Environment::Indoor,

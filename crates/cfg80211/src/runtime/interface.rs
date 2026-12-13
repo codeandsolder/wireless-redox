@@ -8,8 +8,165 @@
 
 use crate::{
     dispatch::{Error, Result, Socket},
-    inventory::InterfaceId,
+    inventory::{Activation, InterfaceId, ProfileSource, Registry},
 };
+
+/// Original administrative activation retained independently of Linux host
+/// registration and role-specific firmware resources.
+///
+/// The registry owns visibility and radio capacity; host join and physical
+/// drain are distinct.
+#[derive(Debug)]
+pub struct Admin {
+    id: InterfaceId,
+    activation: Option<Activation>,
+    stopping: bool,
+    host_joined: bool,
+    closed: bool,
+}
+
+impl Admin {
+    /// Start with the actual registered interface down.
+    #[must_use = "retain the original administrative activation owner"]
+    pub const fn new(id: InterfaceId) -> Self {
+        Self {
+            id,
+            activation: None,
+            stopping: false,
+            host_joined: true,
+            closed: false,
+        }
+    }
+
+    /// The original activation, including while its producers drain.
+    #[must_use = "retain the exact activation until physical retirement"]
+    pub const fn activation(&self) -> Option<Activation> {
+        self.activation
+    }
+
+    /// Whether the original host FIFO and callbacks joined.
+    #[must_use = "do not treat host drainage as physical retirement"]
+    pub const fn host_joined(&self) -> bool {
+        self.host_joined
+    }
+
+    /// Whether original inventory visibility has been closed.
+    #[must_use = "retain the original interface after closure"]
+    pub const fn closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Validate the actual original administrative owner before any
+    /// role-specific preparation.
+    ///
+    /// # Errors
+    /// Closed or still owns the previous activation/host join.
+    pub const fn check_start(&self) -> Result<()> {
+        if self.closed {
+            return Err(Error::NO_DEVICE);
+        }
+        if self.activation.is_some() || !self.host_joined || self.stopping {
+            return Err(Error::BUSY);
+        }
+        Ok(())
+    }
+
+    /// Reserve the original administrative activation before role setup.
+    ///
+    /// # Errors
+    /// Closed, still active or a registry capacity/identity failure.
+    pub fn start<P: ProfileSource>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+    ) -> Result<Activation> {
+        self.check_start()?;
+        let active = registry.start(self.id)?;
+        self.activation = Some(active);
+        Ok(active)
+    }
+
+    /// Commit only after the actual administrative role setup, not an
+    /// association or RF grant. The caller opens the host endpoint next.
+    ///
+    /// # Errors
+    /// No original reservation, closed or stale activation.
+    pub fn publish<P: ProfileSource>(&mut self, registry: &mut Registry<'_, P>) -> Result<()> {
+        if self.closed || self.stopping {
+            return Err(Error::BUSY);
+        }
+        registry.publish_start(self.activation.ok_or(Error::STALE)?)?;
+        self.host_joined = false;
+        Ok(())
+    }
+
+    /// Close ordinary activation admission before joining any producer.
+    /// Repeated host down callbacks retain the same original token.
+    ///
+    /// # Errors
+    /// Stale or inconsistent original inventory state.
+    pub fn stop<P: ProfileSource>(&mut self, registry: &mut Registry<'_, P>) -> Result<()> {
+        if let Some(active) = self.activation
+            && !self.stopping
+        {
+            registry.stop(active)?;
+            self.stopping = true;
+        }
+        Ok(())
+    }
+
+    /// Permanently hide this original interface; the host and physical
+    /// registrations remain owned until each independent join completes.
+    ///
+    /// # Errors
+    /// Stale or inconsistent original inventory state.
+    pub fn close<P: ProfileSource>(&mut self, registry: &mut Registry<'_, P>) -> Result<()> {
+        if !self.closed {
+            registry.close_interface(self.id)?;
+            self.closed = true;
+            self.stopping = self.activation.is_some();
+        }
+        Ok(())
+    }
+
+    /// Actual host FIFO/worker join, including an unpublished rollback.
+    pub const fn joined(&mut self) {
+        self.host_joined = true;
+    }
+
+    /// A role-specific owner may retire its dependent links only after
+    /// the original activation has closed and its host producers joined.
+    #[must_use = "do not retire dependencies of a live or unjoined activation"]
+    pub const fn can_finish(&self) -> bool {
+        self.activation.is_none() || (self.stopping && self.host_joined)
+    }
+
+    /// Release the original operational capacity only after the real
+    /// host join and all dependent role/physical owners have drained.
+    /// A still-retained link or incomplete join is pending, not success.
+    ///
+    /// # Errors
+    /// Stale or inconsistent original inventory state.
+    pub fn finish<P: ProfileSource>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        physical_drained: bool,
+    ) -> Result<bool> {
+        let Some(active) = self.activation else {
+            return Ok(true);
+        };
+        if !self.can_finish() || !physical_drained {
+            return Ok(false);
+        }
+        match registry.stopped_drained(active) {
+            Ok(()) => (),
+            Err(crate::inventory::Error::Busy) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        self.activation = None;
+        self.stopping = false;
+        Ok(true)
+    }
+}
 
 #[derive(Debug)]
 enum State<C, L> {

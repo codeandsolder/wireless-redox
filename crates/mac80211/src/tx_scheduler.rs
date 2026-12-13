@@ -33,7 +33,16 @@ use core::{
     num::{NonZeroU16, NonZeroU64},
     ops::DerefMut,
 };
-use storage::{Flight, FlightPhase, Identity, PacketState, RoundVisit};
+use storage::{Flight, FlightPhase, Identity, PacketState, PeerIdentity, RoundVisit};
+
+/// Original logical association owning the scheduler peer. Retain the
+/// actual role and incarnation, not a driver-supplied numeric alias.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeerAssociation {
+    Station(crate::mlme::ConnectionId),
+    Ap(crate::ap::lifecycle::Association),
+    Group(crate::ap::lifecycle::LinkIdentity),
+}
 
 /// One BA owner resides in its peer/TID, independent of link queues.
 #[derive(Debug)]
@@ -220,17 +229,22 @@ where
     /// Both leave the original slot unchanged.
     pub fn take_empty(slot: &mut Option<Self>) -> Result<(O, Q, S), Error> {
         let scheduler = slot.as_ref().ok_or(Error::Stale)?;
-        if scheduler.owners.iter().any(|slot| slot.id.is_some())
-            || scheduler.queues.iter().any(|slot| slot.id.is_some())
-            || scheduler
-                .packets
-                .iter()
-                .any(|slot| !matches!(slot.state, PacketState::Free))
-        {
+        if !scheduler.drained() {
             return Err(Error::Busy);
         }
         let scheduler = slot.take().ok_or(Error::Stale)?;
         Ok((scheduler.owners, scheduler.queues, scheduler.packets))
+    }
+
+    /// Every queue, peer and original packet receipt has retired.
+    #[must_use = "do not release live scheduler storage"]
+    pub fn drained(&self) -> bool {
+        self.owners.iter().all(|slot| slot.id.is_none())
+            && self.queues.iter().all(|slot| slot.id.is_none())
+            && self
+                .packets
+                .iter()
+                .all(|slot| matches!(slot.state, PacketState::Free))
     }
 
     fn identity(&mut self, index: usize) -> Result<Identity, Error> {
@@ -291,24 +305,51 @@ where
     pub(crate) fn add_peer(
         &mut self,
         lifetime: NonZeroU64,
+        association: PeerAssociation,
         sequences: [SequenceSource; 16],
     ) -> Result<OwnerId, Error> {
-        if self
-            .owners
-            .iter()
-            .any(|slot| slot.peer_lifetime == Some(lifetime))
-        {
+        if self.owners.iter().any(|slot| {
+            slot.peer
+                .is_some_and(|peer| peer.lifetime == lifetime || peer.association == association)
+        }) {
             return Err(Error::Duplicate);
         }
-        let id = self.register_owner(OwnerKind::Peer, Some(lifetime))?;
+        let id = self.register_owner(
+            OwnerKind::Peer,
+            Some(PeerIdentity {
+                lifetime,
+                association,
+            }),
+        )?;
         self.owners[id.0.index].sequences = sequences.map(sequence::State::from);
         Ok(id)
+    }
+
+    pub(crate) fn add_group(
+        &mut self,
+        lifetime: NonZeroU64,
+        link: crate::ap::lifecycle::LinkIdentity,
+    ) -> Result<OwnerId, Error> {
+        let association = PeerAssociation::Group(link);
+        if self.owners.iter().any(|slot| {
+            slot.peer
+                .is_some_and(|peer| peer.lifetime == lifetime || peer.association == association)
+        }) {
+            return Err(Error::Duplicate);
+        }
+        self.register_owner(
+            OwnerKind::Interface,
+            Some(PeerIdentity {
+                lifetime,
+                association,
+            }),
+        )
     }
 
     fn register_owner(
         &mut self,
         kind: OwnerKind,
-        peer_lifetime: Option<NonZeroU64>,
+        peer: Option<PeerIdentity>,
     ) -> Result<OwnerId, Error> {
         let index = self
             .owners
@@ -319,7 +360,7 @@ where
         self.owners[index] = OwnerSlot {
             id: Some(id),
             kind,
-            peer_lifetime,
+            peer,
             closing: false,
             weight: self.policy.weight.get(),
             airtime: [Airtime::new(self.policy.weight); 4],
@@ -414,7 +455,7 @@ where
         let domain = Self::domain_for(key)?;
         let owner = self.owner_index(domain.owner)?;
         let slot = &self.owners[owner];
-        let peer = slot.peer_lifetime.ok_or(Error::Invalid)?;
+        let peer = slot.peer.ok_or(Error::Invalid)?.lifetime;
         if slot.closing || slot.pause.is_some() || self.queues[index].closing {
             return Err(Error::Stopped);
         }
@@ -602,6 +643,23 @@ where
     /// Stale if the owner no longer exists.
     pub fn airtime(&self, id: OwnerId, ac: Ac) -> Result<Airtime, Error> {
         Ok(self.owners[self.owner_index(id)?].airtime[ac.index()])
+    }
+
+    /// All original selected queues and physical/private TX attempts
+    /// have joined. CPU-owned queued packets may survive a same-boot
+    /// recovery, including packets with zero airtime estimate.
+    #[must_use = "do not resume a radio with outstanding TX ownership"]
+    pub fn recovery_joined(&self) -> bool {
+        self.total == 0
+            && self.active.iter().all(|ac| ac.pending == 0)
+            && self
+                .queues
+                .iter()
+                .all(|queue| !queue.selected && queue.outstanding == 0)
+            && self
+                .packets
+                .iter()
+                .all(|packet| !matches!(packet.state, PacketState::Flight(_)))
     }
 
     /// Device-wide outstanding AQL estimate.

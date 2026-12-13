@@ -44,9 +44,9 @@ impl WiphyId {
         self.0
     }
 
-    /// Unique scan lane identity for the existing scan owner.
-    #[must_use = "use the stable scan-lane identity"]
-    pub const fn scan_identity(self) -> NonZeroU64 {
+    /// Non-reused identity for boot-local owners such as scan and TX.
+    #[must_use = "use the original wiphy incarnation"]
+    pub const fn incarnation(self) -> NonZeroU64 {
         // A wiphy index is at most i32::MAX.
         match NonZeroU64::new(self.0 as u64 + 1) {
             Some(id) => id,
