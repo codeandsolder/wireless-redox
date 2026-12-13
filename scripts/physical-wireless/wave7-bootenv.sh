@@ -11,7 +11,8 @@ source "$here/lib.sh"
 
 usage() {
     cat >&2 <<'HELP'
-wave7-bootenv.sh capture CAMPAIGN WORKER LEASE NEW_RECEIPT
+wave7-bootenv.sh capture CAMPAIGN WORKER LEASE NEW_RECEIPT [ORIGINAL_CONFIG_FOR_DIAGNOSTIC]
+wave7-bootenv.sh batch-state RAW_ENV NAND_PLAN COMPLETED_BOOTS
 wave7-bootenv.sh inspect RAW_ENV PRINTENV
 wave7-bootenv.sh plan RAW_ENV PRINTENV REVIEWED_FW_SETENV_SCRIPT NEW_RECEIPT
 wave7-bootenv.sh network-plan RAW_ENV PRINTENV ACTIVE_PORT NEW_RECEIPT
@@ -96,19 +97,33 @@ bootloader_check() {
         die 'boot environment NAND health no longer qualifies'
 }
 capture() (
-    local campaign=$1 worker=$2 lease=$3 out=$4 before after
+    local campaign=$1 worker=$2 lease=$3 out=$4 before after original_config=${5:-} config status=captured
     [[ -f $lease && ! -L $lease ]] || die 'canonical lease required'
     [[ $(rg -Fxc "owner=$worker" "$lease") == 1 && $(rg -Fxc issue=404 "$lease") == 1 ]] ||
         die 'bootloader capture requires a #404 lease'
-    mkdir -- "$out"
+    mkdir -- "$out" || die 'cannot create capture receipt'
     printf 'incomplete\n' >"$out/status"
-    run() { "$campaign" hardware-run "$worker" "$lease" ssh wave7-openwrt "$@"; }
+    run() { "$campaign" hardware-run "$worker" "$lease" ssh wave7-openwrt "$@" || die 'read-only bootloader capture failed'; }
     run 'cat /proc/sys/kernel/random/boot_id' >"$out/boot-id.before"
-    run 'cat /etc/fw_env.config' >"$out/fw_env.config"
+    if [[ -n $original_config ]]; then
+        # Diagnostic RAM images do not contain the stock fw_env.config.
+        # Use the exact archived geometry, never create a live config or
+        # invoke a writable environment utility on the diagnostic image.
+        [[ -s $original_config && -f $original_config && ! -L $original_config ]] ||
+            die 'original environment geometry required'
+        config="expected-fw_env.config"
+        cp -- "$original_config" "$out/$config" || die 'cannot retain original geometry'
+        status=captured-diagnostic
+    else
+        config=fw_env.config
+        run 'cat /etc/fw_env.config' >"$out/$config"
+    fi
     run 'cat /proc/mtd' >"$out/mtd.txt"
     run 'sha256sum /dev/mtd3 /dev/mtd4 /dev/mtd13 /dev/mtd14 /dev/mtd15' >"$out/mtd.sha256"
     run 'cat /dev/mtd13' >"$out/appsblenv.bin"
-    run 'fw_printenv' >"$out/fw_printenv.txt"
+    if [[ $status == captured ]]; then
+        run 'fw_printenv' >"$out/fw_printenv.txt"
+    fi
     run 'printf bad_blocks=; cat /sys/class/mtd/mtd13/bad_blocks; printf ecc_failures=; cat /sys/class/mtd/mtd13/ecc_failures; printf corrected_bits=; cat /sys/class/mtd/mtd13/corrected_bits' >"$out/health.txt"
     run 'sha256sum /dev/mtd3 /dev/mtd4 /dev/mtd13 /dev/mtd14 /dev/mtd15' >"$out/mtd.after.sha256"
     run 'cat /proc/sys/kernel/random/boot_id' >"$out/boot-id.after"
@@ -117,13 +132,49 @@ capture() (
     before=$(awk '$2=="/dev/mtd13" {print $1}' "$out/mtd.sha256")
     after=$(sha256sum "$out/appsblenv.bin")
     [[ ${after%% *} == "$before" ]] || die 'raw environment dump differs from live NAND'
-    bootloader_check "$out/fw_env.config" "$out/mtd.txt" "$out/mtd.sha256" "$out/health.txt"
-    decoded_env "$out/appsblenv.bin" "$out/fw_printenv.txt" >"$out/decoded.env"
-    cp "$lease" "$out/lease.txt"
-    git -C "$here" rev-parse HEAD >"$out/harness-revision"
-    (cd "$out"; sha256sum boot-id.before boot-id.after fw_env.config mtd.txt mtd.sha256 mtd.after.sha256 appsblenv.bin fw_printenv.txt health.txt decoded.env lease.txt harness-revision) >"$out/capture.sha256"
-    printf 'captured\n' >"$out/status"
+    bootloader_check "$out/$config" "$out/mtd.txt" "$out/mtd.sha256" "$out/health.txt" || die 'bootloader capture rejected'
+    local -a printenv=()
+    if [[ $status == captured ]]; then
+        decoded_env "$out/appsblenv.bin" "$out/fw_printenv.txt" >"$out/decoded.env" || die 'stock environment decode failed'
+        printenv=(fw_printenv.txt)
+    else
+        decode "$out/appsblenv.bin" | sort >"$out/decoded.env" || die 'diagnostic environment decode failed'
+    fi
+    cp "$lease" "$out/lease.txt" || die 'cannot retain lease'
+    git -C "$here" rev-parse HEAD >"$out/harness-revision" || die 'cannot identify harness'
+    (cd "$out"; sha256sum boot-id.before boot-id.after "$config" mtd.txt mtd.sha256 mtd.after.sha256 appsblenv.bin "${printenv[@]}" health.txt decoded.env lease.txt harness-revision) >"$out/capture.sha256" || die 'cannot seal environment capture'
+    printf '%s\n' "$status" >"$out/status"
     printf 'EXACT BOOTLOADER CAPTURE: %s\n' "$out"
+)
+
+# Exact persisted state after an expected number of completed launches.
+# The raw decoder checks CRC, duplicate variables and the erased half.
+# No live utility, env write or inference of physical power loss is needed.
+batch_state() (
+    local raw=$1 receipt=$2 completed=$3 count remaining current expected
+    [[ $(cat "$receipt/status") == planned ]] || die 'complete NAND plan required'
+    verify_seal "$receipt" || die 'environment plan seal mismatch'
+    [[ $(nand_plan_seal "$receipt") == "$(cat "$receipt/stage.sha256")" ]] ||
+        die 'NAND plan seal mismatch'
+    count=$(awk -F= '$1=="diagnostic_boots" {n++; count=$2} END {if(n!=1)exit 1;print count}' "$receipt/stage.txt")
+    if ! [[ $count =~ ^[1-8]$ && $completed =~ ^[1-8]$ ]] || ((completed>count)); then
+        die 'completed launches outside admitted batch'
+    fi
+    remaining=$((count-completed))
+    if ((remaining==0)); then
+        expected=$(cat "$receipt/original.env")
+    else
+        [[ $(rg -c '^wave7_diag_remaining=' "$receipt/trial.env") == 1 &&
+           $(rg '^wave7_diag_remaining=' "$receipt/trial.env") == "wave7_diag_remaining=$count" ]] ||
+            die 'invalid planned counter'
+        expected=$(sed "s/^wave7_diag_remaining=$count$/wave7_diag_remaining=$remaining/" "$receipt/trial.env")
+    fi
+    current=$(decode "$raw" | sort) || die 'raw environment rejected'
+    diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$current") >&2 ||
+        die 'persisted environment differs from the expected batch state'
+    printf 'diagnostic_boots=%s\ncompleted_boots=%s\nremaining_boots=%s\n' "$count" "$completed" "$remaining"
+    printf 'environment_sha256=%s\n' "$(sha256sum "$raw" | cut -d' ' -f1)"
+    printf 'WAVE7 EXACT BATCH ENVIRONMENT PASS\n'
 )
 
 # A plan permits changes only to the trial's network/boot command.
@@ -134,6 +185,11 @@ trial_key() {
         *) return 1 ;;
     esac
 }
+
+nand_plan_seal() (
+    cd "$1"
+    sha256sum plan.sha256 stage.txt
+)
 
 plan_seal() (
     cd "$1"
@@ -337,7 +393,7 @@ nand_plan() (
     printf 'diagnostic_boots=%s\n' "$count" >"$out/stage.txt"
     printf 'partition=acerdata\nsize=265027584\noffset=271843328\nerasesize=131072\nwritesize=2048\nfit_sha256=%s\nfit_bytes=%s\nfit_crc32=%08x\nerase_blocks=%s\nstaged_partition_sha256=%s\nerased_tail_sha256=%s\noriginal_partition_sha256=258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6\npins_sha256=%s\n' \
         "$hash" "$size" "$crc" "$blocks" "$partition_hash" "$tail_hash" "$(sha256sum "$pins/pins.sha256" | cut -d' ' -f1)" >>"$out/stage.txt"
-    (cd "$out"; sha256sum plan.sha256 stage.txt) >"$out/stage.sha256"
+    nand_plan_seal "$out" >"$out/stage.sha256"
 )
 
 # A layout check is not a FIT content verifier. The input pair MUST
@@ -694,6 +750,89 @@ BATCH_TEST
         printf '%s' "$invalid" >"$temp/batch-state/remaining"
         [[ $(bash "$temp/batch-command-test" transferred "$temp/batch-state" "$temp/batch-command") == $'SAVE bootipq \nSTOCK' ]] || die 'invalid counter launched diagnostic'
     done
+    # Independently construct a three-launch persisted variable set.
+    # The first and middle launches retain the exact trial command and
+    # change only the counter; the final launch restores every variable.
+    cp "$temp/original.bin" "$raw"
+    printf '%s\n' 'bootcmd reviewed batch command' 'wave7_diag_remaining 3' >"$temp/batch-updates"
+    plan "$raw" "$temp/original" "$temp/batch-updates" "$temp/batch-plan" 3
+    printf 'diagnostic_boots=3\n' >"$temp/batch-plan/stage.txt"
+    (cd "$temp/batch-plan"; sha256sum plan.sha256 stage.txt) >"$temp/batch-plan/stage.sha256"
+    for completed in 1 2; do
+        printf '%s\0' 'bootcmd=reviewed batch command' bootfail=0 ipaddr=192.168.10.10 ethaddr=70:5a:6f:5a:bb:14 eth1addr=70:5a:6f:5a:bb:15 'other=keep spaces' "wave7_diag_remaining=$((3-completed))" '' >"$temp/entries"
+        fixture "$temp/entries"
+        batch_state "$raw" "$temp/batch-plan" "$completed" >"$temp/batch-state-result"
+        rg -Fx "remaining_boots=$((3-completed))" "$temp/batch-state-result"
+        reject batch_state "$raw" "$temp/batch-plan" "$((completed+1))"
+    done
+    reject batch_state "$raw" "$temp/batch-plan" 0
+    reject batch_state "$raw" "$temp/batch-plan" 4
+    printf '%s\0' bootcmd=bootipq bootfail=0 ipaddr=192.168.10.10 ethaddr=70:5a:6f:5a:bb:14 eth1addr=70:5a:6f:5a:bb:15 'other=keep spaces' wave7_diag_remaining=1 '' >"$temp/entries"
+    fixture "$temp/entries"
+    reject batch_state "$raw" "$temp/batch-plan" 2
+    reject batch_state "$raw" "$temp/batch-plan" 3
+    printf '%s\0' bootcmd=bootipq bootfail=1 ipaddr=192.168.10.10 ethaddr=70:5a:6f:5a:bb:14 eth1addr=70:5a:6f:5a:bb:15 'other=keep spaces' '' >"$temp/entries"
+    fixture "$temp/entries"
+    reject batch_state "$raw" "$temp/batch-plan" 3
+    # Different entry order, same values: final diagnostic need not
+    # have stock's byte representation until the stock success commit.
+    printf '%s\0' bootfail=0 bootcmd=bootipq ipaddr=192.168.10.10 ethaddr=70:5a:6f:5a:bb:14 eth1addr=70:5a:6f:5a:bb:15 'other=keep spaces' '' >"$temp/entries"
+    fixture "$temp/entries"
+    ! cmp -s "$raw" "$temp/original.bin" || die 'fixture must reorder entries'
+    batch_state "$raw" "$temp/batch-plan" 3 >"$temp/batch-state-result"
+    rg -Fx 'remaining_boots=0' "$temp/batch-state-result"
+    printf 'x' | dd of="$raw" bs=1 seek=12 conv=notrunc status=none
+    reject batch_state "$raw" "$temp/batch-plan" 3
+    cp "$temp/original.bin" "$raw"
+    printf 'changed\n' >>"$temp/batch-plan/stage.txt"
+    reject batch_state "$raw" "$temp/batch-plan" 3
+    # Exercise the actual capture transport with an ordinary-file fixture.
+    # The diagnostic image lacks both the stock config and printenv output;
+    # the mock rejects any command beyond the bounded read-only inventory.
+    local capture_root="$temp/capture-fixture"
+    mkdir "$capture_root"
+    printf 'owner=fixture\nissue=404\n' >"$capture_root/lease"
+    printf '12345678-1234-1234-1234-123456789abc\n' >"$capture_root/boot"
+    printf '/dev/mtd13 0x0 0x40000 0x20000 0x2\n' >"$capture_root/original-config"
+    cp "$temp/mtd" "$capture_root/mtd"
+    cp "$temp/health" "$capture_root/health"
+    cp "$temp/original.bin" "$capture_root/raw"
+    cat "$temp/hashes" >"$capture_root/hashes"
+    printf '%s  /dev/mtd13\n' "$(sha256sum "$capture_root/raw" | cut -d' ' -f1)" >>"$capture_root/hashes"
+    cat >"$capture_root/campaign" <<'CAPTURE_FIXTURE'
+#!/bin/bash
+set -euo pipefail
+[[ $# == 6 && $1 == hardware-run && $2 == fixture && $4 == ssh && $5 == wave7-openwrt ]] || exit 99
+here=$(dirname -- "$0")
+case "$6" in
+    'cat /proc/sys/kernel/random/boot_id') cat "$here/boot" ;;
+    'cat /proc/mtd') cat "$here/mtd" ;;
+    'sha256sum /dev/mtd3 /dev/mtd4 /dev/mtd13 /dev/mtd14 /dev/mtd15') cat "$here/hashes" ;;
+    'cat /dev/mtd13') cat "$here/raw" ;;
+    'printf bad_blocks=; cat /sys/class/mtd/mtd13/bad_blocks; printf ecc_failures=; cat /sys/class/mtd/mtd13/ecc_failures; printf corrected_bits=; cat /sys/class/mtd/mtd13/corrected_bits') cat "$here/health" ;;
+    'cat /etc/fw_env.config') cat "$here/live-config" ;;
+    'fw_printenv') cat "$here/live-printenv" ;;
+    *) exit 99 ;;
+esac
+CAPTURE_FIXTURE
+    chmod +x "$capture_root/campaign"
+    capture "$capture_root/campaign" fixture "$capture_root/lease" "$temp/diagnostic-capture" "$capture_root/original-config"
+    [[ $(cat "$temp/diagnostic-capture/status") == captured-diagnostic &&
+       ! -e $temp/diagnostic-capture/fw_printenv.txt ]] || die 'diagnostic capture relied on stock utility'
+    cmp -s "$temp/original" "$temp/diagnostic-capture/decoded.env" || die 'diagnostic raw decode differs'
+    (cd "$temp/diagnostic-capture"; sha256sum -c --status capture.sha256)
+    cp "$capture_root/original-config" "$capture_root/live-config"
+    cp "$temp/original" "$capture_root/live-printenv"
+    capture "$capture_root/campaign" fixture "$capture_root/lease" "$temp/stock-capture"
+    [[ $(cat "$temp/stock-capture/status") == captured ]] || die 'stock capture status differs'
+    (cd "$temp/stock-capture"; sha256sum -c --status capture.sha256)
+    printf 'changed=value\n' >>"$capture_root/live-printenv"
+    reject capture "$capture_root/campaign" fixture "$capture_root/lease" "$temp/wrong-printenv"
+    printf 'x' | dd of="$capture_root/raw" bs=1 seek=12 conv=notrunc status=none
+    reject capture "$capture_root/campaign" fixture "$capture_root/lease" "$temp/wrong-raw" "$capture_root/original-config"
+    cp "$temp/original.bin" "$capture_root/raw"
+    printf 'bad_blocks=1\necc_failures=0\ncorrected_bits=0\n' >"$capture_root/health"
+    reject capture "$capture_root/campaign" fixture "$capture_root/lease" "$temp/wrong-health" "$capture_root/original-config"
     reject nand_command 2048 0 0
     reject nand_command 2048 0 9
     reject nand_command 2049 0
@@ -790,7 +929,8 @@ PACKETS
 )
 
 case "${1:-}" in
-    capture) [[ $# == 5 ]] || usage; capture "$2" "$3" "$4" "$5" ;;
+    capture) [[ $# == 5 || $# == 6 ]] || usage; shift; capture "$@" ;;
+    batch-state) [[ $# == 4 ]] || usage; shift; batch_state "$@" ;;
     inspect) [[ $# == 3 ]] || usage; decoded_env "$2" "$3" ;;
     plan) [[ $# == 5 ]] || usage; plan "$2" "$3" "$4" "$5" ;;
     network-plan) [[ $# == 5 ]] || usage; network_plan "$2" "$3" "$4" "$5" ;;

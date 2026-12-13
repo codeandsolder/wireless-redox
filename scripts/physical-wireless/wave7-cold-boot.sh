@@ -15,6 +15,7 @@ wave7-cold-boot.sh nand-stage CAMPAIGN WORKER LEASE PINS_RECEIPT FIT FLASH_ERASE
 wave7-cold-boot.sh nand-arm CAMPAIGN WORKER LEASE STAGE_RECEIPT NEW_RECEIPT [RESTORATION_RECEIPT]
 wave7-cold-boot.sh nand-arm-verify CAMPAIGN WORKER LEASE STAGE_RECEIPT INTERRUPTED_ARM_RECEIPT NEW_RECEIPT [RESTORATION_RECEIPT]
 wave7-cold-boot.sh nand-cleanup CAMPAIGN WORKER LEASE STAGE_RECEIPT RESTORATION_RECEIPT NEW_RECEIPT
+wave7-cold-boot.sh nand-batch-state CAMPAIGN WORKER LEASE PINS_RECEIPT STAGE_RECEIPT UNEXPOSED_RECEIPT COMPLETED_BOOTS NEW_RECEIPT
 wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
 wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT PREVIOUS_RECEIPT_OR_none NEW_RECEIPT
 wave7-cold-boot.sh start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE OBSERVATION_SECONDS NEW_RECEIPT
@@ -1395,6 +1396,42 @@ nand_arm_verify() (
     printf 'nand-arm-verified\n' >"$out/status"
     printf 'WAVE7 EXACT INTERRUPTED NAND ARM READBACK: %s (operator cold cycle required)\n' "$out"
 )
+# Record the persisted counter for the exact new diagnostic boot, not
+# merely the host's intended iteration count. This is read-only and does
+# not attest power loss, permit insertion or authorize hold release.
+nand_batch_state() (
+    [[ $# == 8 ]] || usage
+    local campaign=$1 worker=$2 lease=$3 pins=$4 stage=$5 obs=$6 completed=$7 out=$8 hold boot
+    lease_check "$worker" "$lease"
+    hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
+    read_pins "$pins" >/dev/null || die 'invalid observation pins'
+    [[ $(cat "$stage/status") == nand-staged ]] || die 'complete staged NAND receipt required'
+    nand_stage_inputs "$stage" "$hold" || die 'invalid staged NAND receipt'
+    if ! cmp -s "$stage/pins.txt" "$pins/pins.txt" || ! cmp -s "$stage/pins.sha256" "$pins/pins.sha256"; then
+        die 'batch stage artifact differs'
+    fi
+    boot=$(verify_unexposed "$pins" "$stage/stock" "$hold" "$obs") || die 'invalid unexposed receipt'
+    [[ $completed =~ ^[1-8]$ ]] || die 'invalid completed launch count'
+    mkdir -- "$out" || die 'cannot create batch observation receipt'
+    printf 'incomplete\n' >"$out/status"
+    digest "$stage/admission.sha256" >"$out/admission.sha256"
+    digest "$stage/operation.sha256" >"$out/stage-operation.sha256"
+    digest "$obs/observation.sha256" >"$out/observation.sha256"
+    printf '%s\n' "$boot" >"$out/boot-id"
+    cp "$lease" "$out/lease.txt"
+    printf '%s\n' "$hold" >"$out/hold.json"
+    git -C "$here" rev-parse HEAD >"$out/harness-revision"
+    "$here/wave7-bootenv.sh" capture "$campaign" "$worker" "$lease" "$out/environment" "$stage/original-env/fw_env.config" || die 'diagnostic environment capture failed'
+    [[ $(cat "$out/environment/status") == captured-diagnostic &&
+       $(cat "$out/environment/boot-id.before") == "$boot" &&
+       $(cat "$out/environment/boot-id.after") == "$boot" ]] || die 'batch observation boot changed'
+    "$here/wave7-bootenv.sh" batch-state "$out/environment/appsblenv.bin" "$stage/nand-plan" "$completed" >"$out/batch-state.txt" || die 'persisted batch state rejected'
+    lease_check "$worker" "$lease"
+    [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
+    (cd "$out"; sha256sum admission.sha256 stage-operation.sha256 observation.sha256 boot-id lease.txt hold.json harness-revision environment/capture.sha256 batch-state.txt) >"$out/batch-state.sha256" || die 'cannot seal batch observation'
+    printf 'nand-batch-observed\n' >"$out/status"
+    printf 'WAVE7 EXACT NAND BATCH STATE: %s\n' "$out"
+)
 nand_cleanup() (
     [[ $# == 6 ]] || usage
     local campaign=$1 worker=$2 lease=$3 stage=$4 restored=$5 out=$6 hold boot erase="$4/flash-erase"
@@ -2455,6 +2492,7 @@ case "${1:-}" in
     nand-arm) shift; nand_arm "$@" ;;
     nand-arm-verify) shift; nand_arm_verify "$@" ;;
     nand-cleanup) shift; nand_cleanup "$@" ;;
+    nand-batch-state) shift; nand_batch_state "$@" ;;
     observe) shift; observe "$@" ;;
     start) [[ $# == 10 ]] || usage; shift; start "$@" ;;
     development-start) [[ $# == 11 ]] || usage; shift; start "$@" ;;

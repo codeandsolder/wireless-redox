@@ -837,8 +837,30 @@ scripts/physical-wireless/wave7-cold-boot.sh observe unexposed \
 ```
 
 This binds the prior observation digest and rejects reuse of its boot
-ID. No extra stock boot, cleanup or NAND erase is required between
-iterations. After the last diagnostic launch the next cold cycle
+ID. Verify the actual persisted count on that exact diagnostic boot:
+
+```sh
+scripts/physical-wireless/wave7-cold-boot.sh nand-batch-state \
+    "$CAMPAIGN" "$WORKER" "$LEASE" "$PINS" "$STAGE" "$OUT/unexposed" \
+    "$COMPLETED_BOOTS" "$OUT/batch-state"
+```
+
+`COMPLETED_BOOTS` is the operator's expected ordinal (first launch is
+1). The command requires the complete sealed stage, original hold and
+unexposed receipt and validates the captured boot before and after the
+read. It compares all persisted variables against the exact stage plan
+with the expected decremented count, or the complete original variable
+set when the count reaches zero. The original verified geometry is used
+because the diagnostic RAM image lacks the stock fw_env.config; no
+live file creation or environment write is necessary. It verifies both
+bootloader copies, bootconfig, NAND geometry, health, raw CRC and erased
+half, and repeated live hashes. It emits `nand-batch-observed` and a
+separate seal only on an exact match. An observation does not attest
+power loss or authorize insertion or hold release. The offline verifier
+`wave7-bootenv.sh batch-state RAW_ENV NAND_PLAN COMPLETED_BOOTS` also
+works on retained captures; a final variable match is not a byte-for-byte
+stock recovery receipt. No extra stock boot, cleanup or NAND erase is
+required between iterations. After the last diagnostic launch the next cold cycle
 returns to stock; unused diagnostic boots can be consumed without
 insertion. Verify exact original raw environment, stock identity and
 bounded NAND cleanup once when leaving the batch. Never clear a hold
