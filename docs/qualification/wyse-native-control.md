@@ -3142,3 +3142,31 @@ capture; the WM flag was active in six views. No independent
 peer-specific callback or permanent exclusion is inferred from
 this observation. Per-peer cleanup and downstream joins remain
 separate.
+
+### HIF-held event processing and retirement receipt
+
+Code checkpoint `084853c8ada9190a48a26b612debae6e68086b96` separates
+qualified HIF hold from physical IRQ/DMA suspension. The borrowed
+event window is derived from the exact PM and HIF owners, accepted
+result, epoch, idle session, open original mailbox and live DMA.
+Ordinary MCU/TX publication remains closed. The existing finite-prefix
+join consumes both RX streams and the original mailbox under its
+existing locks; it checks the window before taking prefixes, before
+mailbox retirement and before minting the joined receipt. A lost
+dequeued event faults the session and closes the mailbox, so a retry
+cannot certify a dropped event. TX idle checks distinguish open and
+paused queues and include both descriptors and token ownership.
+Partial or ambiguous resume cannot admit an event window.
+
+All 111 focused tests (ten suites) and strict all-target/all-feature
+Clippy passed on the code checkpoint. Receipt directory:
+`/home/jan/build/wireless-redox/quality/mt7925-control-event-window-20261213-d86ba971/`.
+This closes the software event-processing admission gap, not physical
+producer exclusion or WCID reuse authority. The next stock capture
+observes actual infrastructure peer mapping, TDLS list/slot ownership
+and independent high-PID allocation before and after association
+removal. Read-only paired 568-word sampler, stock module build and
+synthetic analyzer cases are prepared in
+`/home/jan/analysis/mt7925-station-fence-20261210/feature-retirement-stock-20261213-d86ba971/`.
+Preparation manifest e386221e9d2603a021f2f492f5758dafb6bdbd0cebc4628db24b81113e4ee595.
+Physical capture requires local Asus sudo and both radio leases.
