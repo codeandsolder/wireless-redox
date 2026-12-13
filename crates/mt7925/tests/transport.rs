@@ -551,7 +551,10 @@ mod hif {
                 let mut view = capture.view();
                 let observed = check(check(harness.poll(|a| view.read(a)))?)?;
                 let TraceProgress::ReturnObserved(receipt) = observed else {
-                    return Err(format!("missing original return: {capture:?}"));
+                    return Err(format!(
+                        "missing original return for sequence {} suspended={}",
+                        capture.sequence, capture.suspended
+                    ));
                 };
                 assert_eq!(
                     receipt.ticket(),
@@ -674,6 +677,27 @@ mod hif {
                 harness.poll(|a| view.read(a)),
                 Ok(Err(TraceFailure::Admission))
             );
+            Ok(())
+        }
+
+        #[test]
+        fn outer_writer_reserved_slot_is_never_consumed() -> Result<(), String> {
+            for capture in captures()? {
+                let cursor = capture.registers[&OUTER_CURSOR];
+                let reserved = OUTER_BASE + ((cursor + 63) % 64) * 20;
+                let mut harness = Harness::new(&capture, 0)?;
+                let mut view = capture.view();
+                assert!(matches!(
+                    harness.poll(|a| {
+                        if (reserved..reserved + 20).contains(&a) {
+                            Err(a)
+                        } else {
+                            view.read(a)
+                        }
+                    }),
+                    Ok(Ok(TraceProgress::ReturnObserved(_)))
+                ));
+            }
             Ok(())
         }
 
