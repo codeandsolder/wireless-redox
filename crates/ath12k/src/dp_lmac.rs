@@ -140,6 +140,133 @@ impl Ring {
     }
 }
 
+/// Coherent access to the retained common refill ring, not an MMIO ring
+/// disable interface. The backend must bind every extent to its original owner.
+pub trait RefillRecoveryIo {
+    /// Physical access failure.
+    type Error;
+    /// Original DMA epoch.
+    fn boot(&self) -> crate::transport::BootIdentity;
+    /// Sample the pair's monotonic clock.
+    /// # Errors
+    /// Clock access failed.
+    fn now_ns(&mut self) -> Result<u64, Self::Error>;
+    /// Clear an original coherent extent.
+    /// # Errors
+    /// Extent or DMA access failed.
+    fn zero_dma(&mut self, region: DmaRegion) -> Result<(), Self::Error>;
+    /// Order coherent descriptor and pointer writes.
+    /// # Errors
+    /// DMA ordering failed.
+    fn publish_dma(&mut self) -> Result<(), Self::Error>;
+    /// Read one original coherent pointer after DMA ordering.
+    /// # Errors
+    /// Pointer access failed.
+    fn read_pointer(&mut self, region: DmaRegion) -> Result<u32, Self::Error>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RefillState {
+    Running,
+    Restored(core::num::NonZeroU64),
+    Faulted,
+}
+
+/// Original common RXDMA ring's reconstruction state. Retained by its
+/// sole worker; no replacement ring, HTT advertisement or terminal release.
+#[derive(Debug)]
+pub struct RefillReset {
+    boot: crate::transport::BootIdentity,
+    ring: Ring,
+    state: RefillState,
+}
+
+impl RefillReset {
+    /// Bind the common RXDMA ring, never either monitor ring.
+    #[must_use = "retain the original common ring recovery state"]
+    pub fn new(boot: crate::transport::BootIdentity, ring: Ring) -> Option<Self> {
+        (ring.kind == Kind::Refill).then_some(Self {
+            boot,
+            ring,
+            state: RefillState::Running,
+        })
+    }
+
+    /// The original ring and coherent pointer extents.
+    #[must_use]
+    pub const fn ring(&self) -> Ring {
+        self.ring
+    }
+
+    /// Reconstruct the common refill ring after the paired UMAC settle
+    /// barrier. QCA5332/QCN6432 HAL skips hardware disable for LMAC;
+    /// only the original coherent descriptor extent and RDP/WRP are reset.
+    ///
+    /// # Safety
+    /// Both members' firmware and external DMA producers must be excluded,
+    /// host workers joined and the original packet inventory reconciled.
+    /// A stage permit alone is not evidence of firmware exclusion. No
+    /// producer may access these extents until paired readmission.
+    ///
+    /// # Errors
+    /// Wrong epoch/stage, expired deadline or uncertain physical access.
+    pub unsafe fn restore<I: RefillRecoveryIo>(
+        &mut self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        io: &mut I,
+    ) -> Result<srng_hw::restore::Progress, srng_hw::restore::Error<I::Error>> {
+        use crate::htt::umac_recovery::Stage;
+        use srng_hw::restore::{Error, Progress};
+        if self.state == RefillState::Faulted {
+            return Err(Error::Faulted);
+        }
+        let result = (|| {
+            if io.boot() != self.boot
+                || permit.setup().boot() != self.boot
+                || permit.stage() != Stage::PostResetStart
+            {
+                return Err(Error::Authority);
+            }
+            let serial = permit.serial();
+            let now = io.now_ns().map_err(Error::Access)?;
+            if now >= permit.deadline_ns() || group_ready_ns >= permit.deadline_ns() {
+                return Err(Error::Deadline);
+            }
+            if let RefillState::Restored(previous) = self.state {
+                if previous == serial {
+                    return Ok(Progress::AlreadyRestored);
+                }
+                if previous > serial {
+                    return Err(Error::Authority);
+                }
+            }
+            if now < group_ready_ns {
+                return Ok(Progress::WaitUntil(group_ready_ns));
+            }
+            for region in [self.ring.memory, self.ring.remote, self.ring.host] {
+                io.zero_dma(region).map_err(Error::Access)?;
+            }
+            io.publish_dma().map_err(Error::Access)?;
+            if io.read_pointer(self.ring.remote).map_err(Error::Access)? != 0
+                || io.read_pointer(self.ring.host).map_err(Error::Access)? != 0
+            {
+                return Err(Error::Readback);
+            }
+            let completed = io.now_ns().map_err(Error::Access)?;
+            if completed < now || completed >= permit.deadline_ns() {
+                return Err(Error::Deadline);
+            }
+            self.state = RefillState::Restored(serial);
+            Ok(Progress::Restored)
+        })();
+        if result.is_err() {
+            self.state = RefillState::Faulted;
+        }
+        result
+    }
+}
+
 fn ring(
     kind: Kind,
     profile: MemoryProfile,

@@ -420,9 +420,12 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
 
     /// Verify the original hardware producer exclusion and reconcile all
     /// packet, cookie and link owners for this member. All original
-    /// rings on both members are disabled and the common settle time
-    /// has elapsed. Neither member's rings are reconstructed until both
-    /// reconciliations finish.
+    /// host-managed UMAC rings on both members are disabled and the common
+    /// settle time has elapsed. The implementation must separately establish
+    /// firmware exclusion from the original common RXDMA ring and both
+    /// coherent pointer slots; host MMIO disable does not cover LMAC.
+    /// Neither member's rings are reconstructed until both reconciliations
+    /// finish.
     fn reconcile(
         &mut self,
         permit: &StagePermit,
@@ -430,9 +433,9 @@ pub(crate) unsafe trait HostStages<P: htc::Protocol> {
         group_ready_ns: u64,
     ) -> Result<HostProgress<()>>;
 
-    /// Re-establish the original RX refill service after both host-managed
-    /// ring inventories have been reconstructed. Verify the actual RXDMA
-    /// refill cursor/firmware ownership before any retained-cookie repost.
+    /// Re-establish the original RX refill service after both UMAC and
+    /// common RXDMA ring inventories have been reconstructed. Repost the
+    /// retained original cookies without replacing their packet owners.
     fn repopulate(
         &mut self,
         permit: &StagePermit,

@@ -159,19 +159,10 @@ pub trait DestinationIo: RemoteIo {
 /// backend.
 ///
 /// The platform supplies its retained powered mapping, never a
-/// replacement allocation. Implemented only for host-managed UMAC rings.
-pub trait ResetIo<C: ?Sized> {
+/// replacement allocation. Shared by UMAC and firmware-owned rings.
+pub trait RestoreIo<C: ?Sized> {
     /// Physical access failure.
     type ResetError;
-
-    /// Disable the original ring, returning its earliest restoration time.
-    /// # Errors
-    /// Invalid or expired paired stage, or failed physical access.
-    fn disable_for_recovery(
-        &mut self,
-        permit: &crate::htt::umac_recovery::StagePermit,
-        context: &C,
-    ) -> Result<u64, crate::srng_hw::restore::Error<Self::ResetError>>;
 
     /// Rebuild the same allocation and writeback slot after paired host
     /// producers have joined and the upper owner reconciled descriptors.
@@ -183,6 +174,18 @@ pub trait ResetIo<C: ?Sized> {
         group_ready_ns: u64,
         context: &C,
     ) -> Result<crate::srng_hw::restore::Progress, crate::srng_hw::restore::Error<Self::ResetError>>;
+}
+
+/// Host-managed ring with a physical disable operation.
+pub trait ResetIo<C: ?Sized>: RestoreIo<C> {
+    /// Disable the original ring, returning its earliest restoration time.
+    /// # Errors
+    /// Invalid or expired paired stage, or failed physical access.
+    fn disable_for_recovery(
+        &mut self,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        context: &C,
+    ) -> Result<u64, crate::srng_hw::restore::Error<Self::ResetError>>;
 }
 
 /// Source ring with independent private head, published head, device tail
@@ -239,7 +242,7 @@ impl<B: SourceIo> Source<B> {
         context: &C,
     ) -> Result<crate::srng_hw::restore::Progress, crate::srng_hw::restore::Error<B::ResetError>>
     where
-        B: ResetIo<C>,
+        B: RestoreIo<C>,
     {
         let progress = self
             .io
@@ -462,7 +465,7 @@ impl<B: DestinationIo> Destination<B> {
         context: &C,
     ) -> Result<crate::srng_hw::restore::Progress, crate::srng_hw::restore::Error<B::ResetError>>
     where
-        B: ResetIo<C>,
+        B: RestoreIo<C>,
     {
         let progress = self
             .io

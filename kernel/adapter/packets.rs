@@ -249,6 +249,32 @@ impl Rx {
         Ok(self.refill.as_ref().ok_or(EINVAL)?.geometry().capacity())
     }
 
+    /// Reconstruct the retained common RXDMA ring, preserving all packet
+    /// and page-pool owners for the paired repopulation stage.
+    ///
+    /// # Safety
+    /// Original firmware/external producers must be excluded and all old
+    /// packet ownership reconciled for both members of this permit.
+    #[inline(never)]
+    pub(crate) unsafe fn restore_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> Result {
+        if self.boot != permit.setup().boot()
+            || self.retired
+            || self.scratch.iter().any(Option::is_some)
+        {
+            return Err(EINVAL);
+        }
+        let ring = self.refill.as_mut().ok_or(EINVAL)?;
+        // SAFETY: the caller holds the paired reconciliation barrier.
+        let progress = unsafe { ce::restore_refill(ring, permit, group_ready_ns, mapping) }
+            .map_err(super::datapath::recovery_access_error)?;
+        super::datapath::recovery_restored(progress)
+    }
+
     /// Report every successful publication even when a later allocation,
     /// pointer refresh or descriptor write fails in the same service pass.
     #[inline(never)]

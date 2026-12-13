@@ -107,18 +107,9 @@ impl<M: Words> Descriptors<M> {
 
 /// Reset through the original pointer and its exclusive descriptor storage.
 /// The actual platform validates both original allocations and mapping.
-pub trait Reset<M, C: ?Sized> {
+pub trait Restore<M, C: ?Sized> {
     /// Platform access failure.
     type Error;
-
-    /// # Errors
-    /// Invalid original owner or uncertain physical access.
-    fn disable_for_recovery(
-        &mut self,
-        memory: &mut M,
-        permit: &crate::htt::umac_recovery::StagePermit,
-        context: &C,
-    ) -> Result<u64, crate::srng_hw::restore::Error<Self::Error>>;
 
     /// # Errors
     /// Failed reconstruction retains the original memory and pointer.
@@ -129,6 +120,18 @@ pub trait Reset<M, C: ?Sized> {
         group_ready_ns: u64,
         context: &C,
     ) -> Result<crate::srng_hw::restore::Progress, crate::srng_hw::restore::Error<Self::Error>>;
+}
+
+/// Host-managed ring with a physical disable operation.
+pub trait Reset<M, C: ?Sized>: Restore<M, C> {
+    /// # Errors
+    /// Invalid original owner or uncertain physical access.
+    fn disable_for_recovery(
+        &mut self,
+        memory: &mut M,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        context: &C,
+    ) -> Result<u64, crate::srng_hw::restore::Error<Self::Error>>;
 }
 
 /// Host-produced ring with a prevalidated descriptor region and source pointer.
@@ -175,8 +178,6 @@ impl<M: Words, P: SourceIo> Source<M, P> {
 }
 
 impl<M: Words, P: SourceIo + Reset<M, C>, C: ?Sized> crate::srng::ResetIo<C> for Source<M, P> {
-    type ResetError = P::Error;
-
     fn disable_for_recovery(
         &mut self,
         permit: &crate::htt::umac_recovery::StagePermit,
@@ -185,6 +186,10 @@ impl<M: Words, P: SourceIo + Reset<M, C>, C: ?Sized> crate::srng::ResetIo<C> for
         self.pointer
             .disable_for_recovery(&mut self.descriptors.memory, permit, context)
     }
+}
+
+impl<M: Words, P: SourceIo + Restore<M, C>, C: ?Sized> crate::srng::RestoreIo<C> for Source<M, P> {
+    type ResetError = P::Error;
 
     fn restore_for_recovery(
         &mut self,
@@ -300,8 +305,6 @@ impl<M: Words, P: DestinationIo> Destination<M, P> {
 impl<M: Words, P: DestinationIo + Reset<M, C>, C: ?Sized> crate::srng::ResetIo<C>
     for Destination<M, P>
 {
-    type ResetError = P::Error;
-
     fn disable_for_recovery(
         &mut self,
         permit: &crate::htt::umac_recovery::StagePermit,
@@ -310,6 +313,12 @@ impl<M: Words, P: DestinationIo + Reset<M, C>, C: ?Sized> crate::srng::ResetIo<C
         self.pointer
             .disable_for_recovery(&mut self.descriptors.memory, permit, context)
     }
+}
+
+impl<M: Words, P: DestinationIo + Restore<M, C>, C: ?Sized> crate::srng::RestoreIo<C>
+    for Destination<M, P>
+{
+    type ResetError = P::Error;
 
     fn restore_for_recovery(
         &mut self,

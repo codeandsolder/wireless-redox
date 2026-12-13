@@ -1282,7 +1282,7 @@ impl ProducerPause {
         })
     }
 
-    /// Reconstruct every original host-managed UMAC ring and idle list.
+    /// Reconstruct the original UMAC rings, idle list and common RXDMA refill.
     ///
     /// # Safety
     /// Both members' physical disable/idle and descriptor reconciliation
@@ -1305,6 +1305,12 @@ impl ProducerPause {
             .flatten()
             .find(|device| device.boot == radio.boot)
             .ok_or(EINVAL)?;
+        // Unlike UMAC, common RXDMA has no host-controlled enable register.
+        // SAFETY: this operation inherits the paired firmware and external
+        // producer exclusion and packet reconciliation contract.
+        with(&device.refill, |rx| unsafe {
+            rx.restore_for_recovery(permit, group_ready_ns, mapping)
+        })?;
         with(&device.links, |links| {
             recovery_restored(
                 links
