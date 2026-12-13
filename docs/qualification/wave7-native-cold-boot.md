@@ -936,8 +936,18 @@ Powered profiles must report the explicit completed-experiment marker;
 generic epoch retention or silence is not completion. An explicit
 failure takes precedence. Even a completed powered experiment is not
 physical producer exclusion, DMA retirement, or baseline native radio
-discovery. The distinct `started-development-diagnostic` receipt cannot
-substitute for the original discovery/traffic chain. The persistent
+discovery. A non-powered `coldboot` replacement may enter the same
+running-observation and encrypted-traffic qualification as the embedded
+module; powered-reo and powered-idle receipts cannot. For the coldboot
+replacement, `observe running` validates the sealed successful start,
+records its replacement pins in the running observation, and checks
+the original FIT payload separately from the staged file digest and
+actual loaded module note. `measurement-pins`, `measurement-chain`
+and `wave7-native-proof.sh coldboot-check/coldboot-run` preserve both
+identities. The archived chain compares the exact development pins
+against the original one-shot start; the live AP proof rechecks staged
+bytes and loaded note before and after the shared traffic measurement.
+No alternate powered-module owner can satisfy this route. The persistent
 recovery hold remains until verified cold stock restoration.
 
 ### Paired-suspend physical successor (2026-12-13)

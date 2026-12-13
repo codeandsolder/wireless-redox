@@ -707,9 +707,27 @@ coldboot_payload_manifest() (
     tree_manifest lib/firmware/ath12k || return 1
 )
 
+coldboot_loaded_artifact() {
+    local root="$1" module="$2" original_note="$3" replacement_hash="${4:-}" replacement_note="${5:-}" path note
+    [ "$module" = wireless_ath12k_coldboot_native ] || return 1
+    note="$original_note"
+    if [ -n "$replacement_hash" ] || [ -n "$replacement_note" ]; then
+        case "$replacement_hash$replacement_note" in *[!0-9a-f]*) return 1 ;; esac
+        [ "${#replacement_hash}" -eq 64 ] && [ "${#replacement_note}" -eq 64 ] || return 1
+        path="$root/tmp/wave7-development"
+        [ -d "$path" ] && [ ! -L "$path" ] || return 1
+        path="$path/$replacement_hash.ko"
+        [ -f "$path" ] && [ ! -L "$path" ] && [ "$(digest "$path")" = "$replacement_hash" ] || return 1
+        note="$replacement_note"
+    fi
+    [ "$(digest "$root/sys/module/$module/notes/.note.gnu.build-id")" = "$note" ]
+}
 coldboot_snapshot() (
     local phase="$1" stock="$2" expected="$3" release="$4" knote="$5"
     local module="$6" modhash="$7" mnote="$8" config="$9" payload="${10}" id path first last marker state
+    local replacement_hash="${11:-}" replacement_note="${12:-}"
+    [ "$phase" = running ] || { [ -z "$replacement_hash" ] && [ -z "$replacement_note" ]; } ||
+        die 'replacement identity requires running observation'
     case "$module" in wireless_ath12k_coldboot_native) ;; *) die 'not the separately named cold-boot module' ;; esac
     id=$(boot_id) || return 1
     [ "$id" != "$stock" ] || die 'still running the original stock boot'
@@ -767,8 +785,8 @@ coldboot_snapshot() (
         die 'original live RF firmware guard rejected diagnostic state'
     first=$(coldboot_radio_inventory /sys "$phase" "$module") || return 1
     if [ "$phase" = running ]; then
-        [ "$(digest "/sys/module/$module/notes/.note.gnu.build-id")" = "$mnote" ] ||
-            die 'loaded cold-boot module note mismatch'
+        coldboot_loaded_artifact "" "$module" "$mnote" "$replacement_hash" "$replacement_note" ||
+            die 'loaded cold-boot artifact mismatch'
         iw phy || return 1
         iw dev || return 1
     fi
@@ -784,7 +802,12 @@ coldboot_snapshot() (
     printf '%s\n' "$first"
     printf 'boot_id=%s\nstock_boot_id=%s\nphase=%s\nkernel_note_sha256=%s\nmodule_sha256=%s\nconfig_sha256=%s\npayload_sha256=%s\n' \
         "$id" "$stock" "$phase" "$knote" "$modhash" "$config" "$payload"
-    if [ "$phase" = running ]; then printf 'loaded_module_note_sha256=%s\n' "$mnote"; fi
+    if [ "$phase" = running ]; then
+        coldboot_loaded_artifact "" "$module" "$mnote" "$replacement_hash" "$replacement_note" ||
+            die 'loaded cold-boot artifact changed during observation'
+        printf 'loaded_module_note_sha256=%s\n' "${replacement_note:-$mnote}"
+        if [ -n "$replacement_hash" ]; then printf 'loaded_development_sha256=%s\n' "$replacement_hash"; fi
+    fi
     wired_path || return 1
     printf 'COLD_BOOT_OBSERVATION_PASS\n'
 )
@@ -1046,10 +1069,16 @@ coldboot_diagnose() (
 # before/after comparison; iw traffic counters are not identity fields.
 coldboot_ap_identity() (
     local stock="$1" id="$2" release="$3" knote="$4" module="$5"
-    local modhash="$6" mnote="$7" config="$8" payload="$9" ap="${10}"
-    local ipq qcn info identity again
+    local modhash="$6" mnote="$7" config="$8" payload="$9"
+    shift 9
+    local ipq qcn info identity again ap replacement_hash="" replacement_note=""
+    case "$#" in
+        1) ap="$1" ;;
+        3) replacement_hash="$1"; replacement_note="$2"; ap="$3" ;;
+        *) die 'invalid AP identity arguments' ;;
+    esac
     native_iface_valid "$ap" || die 'invalid diagnostic AP'
-    coldboot_snapshot running "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" >/dev/null ||
+    coldboot_snapshot running "$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$config" "$payload" "$replacement_hash" "$replacement_note" >/dev/null ||
         die 'diagnostic running observation rejected'
     ipq=$(coldboot_platform /sys qcom,ipq5332-wifi) || return 1
     qcn=$(coldboot_platform /sys qcom,qcn6432-wifi) || return 1
@@ -1059,12 +1088,14 @@ coldboot_ap_identity() (
     again=$(iw dev "$ap" info) || return 1
     [ "$identity" = "$(native_interface_snapshot /sys "$ap" AP "$again" "$ipq" "$qcn")" ] ||
         die 'diagnostic AP changed during observation'
-    [ "$(boot_id)" = "$id" ] &&
+    if ! { [ "$(boot_id)" = "$id" ] &&
         [ "$(digest /sys/kernel/notes)" = "$knote" ] &&
-        [ "$(digest "/sys/module/$module/notes/.note.gnu.build-id")" = "$mnote" ] ||
+        coldboot_loaded_artifact "" "$module" "$mnote" "$replacement_hash" "$replacement_note"; }; then
         die 'diagnostic artifact identity changed'
+    fi
     printf 'boot_id=%s\nkernel_release=%s\nkernel_note_sha256=%s\nmodule_note_sha256=%s\npayload_sha256=%s\n' \
-        "$id" "$release" "$knote" "$mnote" "$payload"
+        "$id" "$release" "$knote" "${replacement_note:-$mnote}" "$payload"
+    if [ -n "$replacement_hash" ]; then printf 'loaded_development_sha256=%s\n' "$replacement_hash"; fi
     printf 'mode=diagnostic-ram\nmodule=%s\nipq5332=%s\nqcn6432=%s\n%s\n' "$module" "$ipq" "$qcn" "$identity"
     wired_path
 )
@@ -1087,7 +1118,7 @@ case "${1:-}" in
         stock_snapshot
         ;;
     coldboot-observe)
-        [ "$#" -eq 11 ] || die 'coldboot-observe PHASE STOCK_BOOT EXPECTED_BOOT RELEASE KERNEL_NOTE MODULE MODULE_HASH MODULE_NOTE CONFIG_HASH PAYLOAD_HASH'
+        { [ "$#" -eq 11 ] || [ "$#" -eq 13 ]; } || die 'coldboot-observe requires diagnostic pins and optional replacement digests'
         shift
         coldboot_snapshot "$@"
         ;;
@@ -1101,6 +1132,10 @@ case "${1:-}" in
         shift
         coldboot_development_start "$@"
         ;;
+    coldboot-loaded-artifact-test)
+        shift
+        coldboot_loaded_artifact "$@"
+        ;;
     coldboot-powered-state-test)
         [ "$#" -eq 2 ] || die 'coldboot-powered-state-test LOG'
         coldboot_powered_state "$(cat "$2")"
@@ -1111,7 +1146,7 @@ case "${1:-}" in
         coldboot_diagnose "$@"
         ;;
     coldboot-ap-identity)
-        [ "$#" -eq 11 ] || die 'coldboot-ap-identity requires diagnostic artifact and original AP'
+        { [ "$#" -eq 11 ] || [ "$#" -eq 13 ]; } || die 'coldboot-ap-identity requires diagnostic artifact and original AP'
         shift
         coldboot_ap_identity "$@"
         ;;

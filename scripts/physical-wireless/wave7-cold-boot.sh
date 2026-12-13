@@ -199,7 +199,10 @@ PINS
 )
 observation_seal() (
     cd "$1"
-    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision start-evidence.sha256 observation.txt observation.stderr
+    sha256sum pins.txt pins.sha256 stock.sha256 lease.txt hold.json harness-revision start-evidence.sha256 observation.txt observation.stderr || return 1
+    if [[ -e development-pins.txt || -L development-pins.txt ]]; then
+        sha256sum development-pins.txt
+    fi
 )
 observation_policy() {
     [[ $(rg -Fxc 'sysfs_policy=observed-read-only' "$1") == 1 &&
@@ -207,7 +210,7 @@ observation_policy() {
        $(rg -Fxc 'linux_reboot_policy=observed-disabled' "$1") == 1 ]]
 }
 observation_artifact() {
-    local obs=$1 pins=$2 phase=$3 key expected actual
+    local obs=$1 pins=$2 phase=$3 dev=${4:-} key expected actual
     for key in kernel_note_sha256 module_sha256 config_sha256 payload_sha256; do
         expected=$(field "$pins" "$key") || return 1
         actual=$(field "$obs" "$key") || return 1
@@ -215,8 +218,17 @@ observation_artifact() {
     done
     if [[ $phase == running ]]; then
         expected=$(field "$pins" module_note_sha256) || return 1
+        if [[ -n $dev ]]; then
+            coldboot_development_identity "$dev" || return 1
+            expected=$(field "$dev" module_note_sha256) || return 1
+            [[ $(field "$obs" loaded_development_sha256) == "$(field "$dev" module_sha256)" ]] || return 1
+        elif rg -q '^loaded_development_sha256=' "$obs"; then
+            return 1
+        fi
         actual=$(field "$obs" loaded_module_note_sha256) || return 1
         [[ $expected == "$actual" ]] || return 1
+    elif [[ -n $dev ]]; then
+        return 1
     fi
 }
 bound_inputs() {
@@ -526,13 +538,34 @@ development_result() {
     development_stage_result "$out" "$boot" || return 1
     printf '%s\n' "$boot"
 }
+# Only the non-powered coldboot development profile is eligible for
+# running AP observations. A successful powered trial is not discovery.
+coldboot_development_identity() {
+    local dev=$1
+    [[ -f $dev && ! -L $dev &&
+       $(field "$dev" profile) == coldboot &&
+       $(field "$dev" module) == wireless_ath12k_coldboot_native &&
+       $(field "$dev" source) =~ ^[0-9a-f]{40}$ &&
+       $(field "$dev" module_bytes) =~ ^[1-9][0-9]{0,8}$ ]] &&
+        hash_value "$(field "$dev" module_sha256)" &&
+        hash_value "$(field "$dev" module_note_sha256)" &&
+        hash_value "$(field "$dev" qualification_sha256)"
+}
 verify_started() {
-    local pins=$1 stock=$2 hold=$3 previous=$4
-    [[ $(cat "$previous/status") == started-diagnostic ]] || die 'successful one-shot receipt required'
+    local pins=$1 stock=$2 hold=$3 previous=$4 stock_boot
     receipt_sealed start_seal "$previous" start.sha256 ||
         die 'one-shot start seal mismatch'
     bound_inputs "$pins" "$stock" "$hold" "$previous"
-    start_result "$previous" "$(field "$stock/stock.txt" boot_id)"
+    stock_boot=$(field "$stock/stock.txt" boot_id) || return 1
+    case "$(cat "$previous/status")" in
+        started-diagnostic) start_result "$previous" "$stock_boot" ;;
+        started-development-diagnostic)
+            coldboot_development_identity "$previous/development-pins.txt" ||
+                die 'powered development trial is not native discovery'
+            development_result "$previous" "$stock_boot"
+            ;;
+        *) die 'successful one-shot receipt required' ;;
+    esac
 }
 start() (
     [[ $# == 9 || $# == 10 ]] || usage
@@ -627,10 +660,15 @@ observe() (
     [[ $(cat "$stock/status") == stock-snapshot ]] || die 'original stock snapshot required'
     stock_boot=$(field "$stock/stock.txt" boot_id)
     boot_value "$stock_boot" || die 'invalid original stock boot'
-    local start_evidence=none
+    local start_evidence=none dev=
+    local -a replacement=() command
     if [[ $phase == running ]]; then
         prior=$(verify_started "$pins" "$stock" "$hold" "$previous") || die 'invalid one-shot start receipt'
         start_evidence=$(digest "$previous/start.sha256")
+        if [[ -e $previous/development-pins.txt ]]; then
+            dev="$previous/development-pins.txt"
+            replacement=("$(field "$dev" module_sha256)" "$(field "$dev" module_note_sha256)")
+        fi
     else
         [[ $previous == none ]] || usage
     fi
@@ -642,9 +680,14 @@ observe() (
     digest "$stock/stock.txt" >"$out/stock.sha256"
     git -C "$here" rev-parse HEAD >"$out/harness-revision"
     printf '%s\n' "$start_evidence" >"$out/start-evidence.sha256"
-    safe_args coldboot-observe "$phase" "$stock_boot" "$prior" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload"
+    if [[ -n $dev ]]; then
+        cp "$dev" "$out/development-pins.txt"
+        dev="$out/development-pins.txt"
+    fi
+    command=(coldboot-observe "$phase" "$stock_boot" "$prior" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload" "${replacement[@]}")
+    safe_args "${command[@]}"
     "$campaign" hardware-run "$worker" "$lease" ssh -o BatchMode=yes -o ConnectTimeout=5 wave7-openwrt \
-        "sh -s -- coldboot-observe $phase $stock_boot $prior $release $knote $module $modhash $mnote $confighash $payload" \
+        "sh -s -- ${command[*]}" \
         <"$remote" >"$out/observation.txt" 2>"$out/observation.stderr"
     lease_check "$worker" "$lease"
     [[ $(hold_check "$lease") == "$hold" ]] || die 'recovery hold changed'
@@ -654,10 +697,14 @@ observe() (
     [[ $(field "$out/observation.txt" phase) == "$phase" &&
        $(field "$out/observation.txt" stock_boot_id) == "$stock_boot" &&
        $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$out/observation.txt") == 1 ]] || die 'incomplete diagnostic observation'
-    observation_artifact "$out/observation.txt" "$pins/pins.txt" "$phase" ||
+    observation_artifact "$out/observation.txt" "$pins/pins.txt" "$phase" "$dev" ||
         die 'diagnostic observation artifact differs'
     if [[ $phase == running ]]; then
-        [[ $actual == "$prior" ]] || die 'running diagnostic owner differs'
+        [[ $actual == "$prior" && $(verify_started "$pins" "$stock" "$hold" "$previous") == "$prior" &&
+           $(digest "$previous/start.sha256") == "$start_evidence" ]] || die 'running diagnostic owner or start receipt differs'
+        if [[ -n $dev ]]; then
+            cmp -s "$dev" "$previous/development-pins.txt" || die 'replacement pins changed during observation'
+        fi
     fi
     # Deliberately never write native-verified, retirement, or cold-reset
     # completion. Those require the separate physical and artifact gates.
@@ -666,7 +713,8 @@ observe() (
     printf 'COLD BOOT %s OBSERVATION: %s\n' "$phase" "$out"
 )
 measurement_pins() (
-    local pins=$1 running=$2 id stock release module knote modhash mnote confighash payload pin_values
+    local pins=$1 running=$2 id stock release module knote modhash mnote confighash payload pin_values dev=
+    local -a replacement=()
     pin_values=$(read_pins "$pins") || die 'invalid diagnostic pins'
     read -r release module knote modhash mnote confighash payload <<<"$pin_values"
     [[ $(cat "$running/status") == observed-running ]] || die 'completed diagnostic running observation required'
@@ -683,9 +731,15 @@ measurement_pins() (
     [[ $(field "$running/observation.txt" phase) == running &&
        $(rg -Fxc COLD_BOOT_OBSERVATION_PASS "$running/observation.txt") == 1 ]] ||
         die 'incomplete diagnostic running observation'
-    observation_artifact "$running/observation.txt" "$pins/pins.txt" running ||
+    if [[ -e $running/development-pins.txt || -L $running/development-pins.txt ]]; then
+        dev="$running/development-pins.txt"
+        coldboot_development_identity "$dev" || die 'invalid running replacement'
+        replacement=("$(field "$dev" module_sha256)" "$(field "$dev" module_note_sha256)")
+    fi
+    observation_artifact "$running/observation.txt" "$pins/pins.txt" running "$dev" ||
         die 'diagnostic observation does not bind actual artifact'
-    printf '%s\n' "$stock $id $release $knote $module $modhash $mnote $confighash $payload"
+    local -a args=("$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload" "${replacement[@]}")
+    printf '%s\n' "${args[*]}"
 )
 # Check the original issue-owned lease scope, not its present-day expiry.
 # Different workers may recover a held device; only the original campaign
@@ -718,8 +772,12 @@ measurement_chain() (
         die 'archived pin seal mismatch'
     archived_receipt observation_seal "$before" observation.sha256 observed-unexposed ||
         die 'archived pre-exposure seal mismatch'
-    archived_receipt start_seal "$start" start.sha256 started-diagnostic ||
-        die 'archived start seal mismatch'
+    case "$(cat "$start/status")" in
+        started-diagnostic|started-development-diagnostic)
+            archived_receipt start_seal "$start" start.sha256 "$(cat "$start/status")" ||
+                die 'archived start seal mismatch' ;;
+        *) die 'archived start incomplete' ;;
+    esac
     archived_receipt observation_seal "$running" observation.sha256 observed-running ||
         die 'archived running seal mismatch'
     archived_receipt diagnostic_seal "$diagnostic" diagnostic.sha256 diagnostic-captured ||
@@ -735,6 +793,10 @@ measurement_chain() (
     prior=$(verify_unexposed "$pins" "$stock" "$hold" "$before") || die 'invalid original observation'
     started=$(verify_started "$pins" "$stock" "$hold" "$start") || die 'invalid original start'
     [[ $prior == "$boot" && $started == "$boot" ]] || die 'original boot chain differs'
+    if [[ -e $start/development-pins.txt || -e $running/development-pins.txt ]]; then
+        cmp -s "$start/development-pins.txt" "$running/development-pins.txt" ||
+            die 'running replacement differs from one-shot start'
+    fi
     bound_inputs "$pins" "$stock" "$hold" "$running"
     bound_inputs "$pins" "$stock" "$hold" "$diagnostic"
     before_hash=$(digest "$before/observation.sha256")
@@ -1754,6 +1816,9 @@ FIXTURE
     receipt_sealed start_seal "$tmp/dev-start" start.sha256
     receipt_sealed development_stage_seal "$tmp/dev-start" stage.sha256
     reject start_result "$tmp/dev-start" "$stock_boot"
+    reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/dev-start"
+    reject observe running "$tmp/failing-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/dev-start" "$tmp/powered-running"
+    [[ ! -e "$tmp/powered-running" ]] || die 'powered trial reached running observation'
     mv "$tmp/dev-start/start.stderr" "$tmp/dev-stderr"
     reject receipt_sealed start_seal "$tmp/dev-start" start.sha256
     mv "$tmp/dev-stderr" "$tmp/dev-start/start.stderr"
@@ -1783,6 +1848,37 @@ FIXTURE
     bash "$remote" coldboot-powered-state-test "$tmp/powered-log"
     printf 'Wave7 powered diagnostic failed: fixture\n' >>"$tmp/powered-log"
     reject bash "$remote" coldboot-powered-state-test "$tmp/powered-log"
+    local native_module=wireless_ath12k_coldboot_native
+    local native_admission="$tmp/native-development" native_hash native_note original_note
+    cp -a "$admission" "$native_admission"
+    mv "$native_admission/$dev_module.ko" "$native_admission/$native_module.ko"
+    printf 'replacement native bytes\n' >"$native_admission/$native_module.ko"
+    printf 'coldboot\n' >"$native_admission/module-profile.txt"
+    printf 'cold_boot=1\npowered_diagnostic=0\npowered_idle_trial=0\n' >"$native_admission/module-config.txt"
+    printf '{"modules":{"wireless_ath12k_coldboot_native":{}}}\n' >"$native_admission/module-closure.json"
+    development_module_seal "$native_admission" >"$native_admission/module.sha256"
+    development_pins "$tmp/pins" "$native_admission" >"$tmp/native-dev-pins"
+    native_hash=$(field "$tmp/native-dev-pins" module_sha256)
+    native_note=$(field "$tmp/native-dev-pins" module_note_sha256)
+    original_note=$(field "$tmp/pins/pins.txt" module_note_sha256)
+    [[ $native_note != "$original_note" ]] || die 'fixture must distinguish loaded and original notes'
+    local loaded_root="$tmp/loaded-root"
+    mkdir -p "$loaded_root/sys/module/$native_module/notes" "$loaded_root/tmp/wave7-development"
+    cp "$native_admission/$native_module.ko" "$loaded_root/tmp/wave7-development/$native_hash.ko"
+    cp "$native_admission/module.note" "$loaded_root/sys/module/$native_module/notes/.note.gnu.build-id"
+    loaded_fixture() { bash "$remote" coldboot-loaded-artifact-test "$loaded_root" "$native_module" "$original_note" "$@"; }
+    loaded_fixture "$native_hash" "$native_note"
+    reject loaded_fixture
+    reject loaded_fixture "$native_hash" "$original_note"
+    reject loaded_fixture "$native_hash"
+    printf 'changed\n' >>"$loaded_root/tmp/wave7-development/$native_hash.ko"
+    reject loaded_fixture "$native_hash" "$native_note"
+    rm "$loaded_root/tmp/wave7-development/$native_hash.ko"
+    ln -s "$native_admission/$native_module.ko" "$loaded_root/tmp/wave7-development/$native_hash.ko"
+    reject loaded_fixture "$native_hash" "$native_note"
+    cp "$tmp/pins/module.note" "$loaded_root/sys/module/$native_module/notes/.note.gnu.build-id"
+    loaded_fixture
+    reject loaded_fixture "$native_hash" "$native_note"
     printf '%s\n' 'WAVE7 DEVELOPMENT ADMISSION/ONE-SHOT FIXTURE PASS'
 
     cp -a "$tmp/failed-start" "$tmp/start-fixture"
@@ -1869,6 +1965,56 @@ FIXTURE
     digest "$chain_start/start.sha256" >"$chain_running/start-evidence.sha256"
     observation_seal "$chain_running" >"$chain_running/observation.sha256"
     measurement_chain "${chain[@]}" >/dev/null
+    # A coldboot replacement is not a powered diagnostic. Exercise the
+    # actual start and observe transactions, then the archived chain.
+    cp "$tmp/dev-output" "$tmp/powered-output"
+    sed -e 's/^development_profile=powered-idle$/development_profile=coldboot/' \
+        -e "s/$dev_module/$native_module/g" -e "s/$dev_hash/$native_hash/g" \
+        -e 's/^POWERED_DIAGNOSTIC_COMPLETED$/COLD_BOOT_DEVELOPMENT_START_PASS/' \
+        "$tmp/powered-output" >"$tmp/dev-output"
+    sed 's/\*coldboot-development-start\*powered-idle\*)/*coldboot-development-start*coldboot*)/' \
+        "$tmp/dev-campaign" >"$tmp/native-campaign"
+    chmod +x "$tmp/native-campaign"
+    start "$tmp/native-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$chain_before" "$tmp/witness" 30 "$tmp/native-start" "$native_admission"
+    [[ $(verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/native-start") == "$fixture_boot" ]] ||
+        die 'native replacement start rejected'
+    sed "s/^loaded_module_note_sha256=.*/loaded_module_note_sha256=$native_note/" \
+        "$chain_running/observation.txt" >"$tmp/native-running-output"
+    printf 'loaded_development_sha256=%s\n' "$native_hash" >>"$tmp/native-running-output"
+    cat >"$tmp/native-observe-campaign" <<'FIXTURE'
+#!/bin/bash
+set -eu
+[ "$1" = hardware-run ] && [ "$4" = ssh ] || exit 99
+cat >/dev/null
+command=${!#}
+hash=$(sed -n 's/^module_sha256=//p' "${0%/*}/native-dev-pins")
+note=$(sed -n 's/^module_note_sha256=//p' "${0%/*}/native-dev-pins")
+[[ $command == *"coldboot-observe running "* && $command == *" $hash $note" ]] || exit 99
+cat "${0%/*}/native-running-output"
+FIXTURE
+    chmod +x "$tmp/native-observe-campaign"
+    observe running "$tmp/native-observe-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/native-start" "$tmp/native-running"
+    local native_values
+    native_values=$(measurement_pins "$tmp/pins" "$tmp/native-running")
+    [[ $native_values == *" $native_hash $native_note" ]] || die 'replacement measurement missing actual loaded identity'
+    local -a native_chain=("$tmp/pins" "$tmp/stock" "$chain_before" "$tmp/native-start" "$tmp/native-running" "$chain_diag")
+    [[ $(measurement_chain "${native_chain[@]}") == "$native_values" ]] || die 'native replacement chain rejected'
+    cp "$tmp/native-running/observation.txt" "$tmp/native-running-good"
+    sed -i "s/^loaded_module_note_sha256=.*/loaded_module_note_sha256=$original_note/" "$tmp/native-running/observation.txt"
+    observation_seal "$tmp/native-running" >"$tmp/native-running/observation.sha256"
+    reject measurement_pins "$tmp/pins" "$tmp/native-running"
+    cp "$tmp/native-running-good" "$tmp/native-running/observation.txt"
+    sed -i '/^loaded_development_sha256=/d' "$tmp/native-running/observation.txt"
+    observation_seal "$tmp/native-running" >"$tmp/native-running/observation.sha256"
+    reject measurement_pins "$tmp/pins" "$tmp/native-running"
+    cp "$tmp/native-running-good" "$tmp/native-running/observation.txt"
+    sed -i 's/^source=.*/source=4444444444444444444444444444444444444444/' "$tmp/native-running/development-pins.txt"
+    observation_seal "$tmp/native-running" >"$tmp/native-running/observation.sha256"
+    reject measurement_chain "${native_chain[@]}"
+    cp "$tmp/native-dev-pins" "$tmp/native-running/development-pins.txt"
+    observation_seal "$tmp/native-running" >"$tmp/native-running/observation.sha256"
+    measurement_chain "${native_chain[@]}" >/dev/null
+    printf '%s\n' 'WAVE7 NATIVE REPLACEMENT RUNNING/MEASUREMENT FIXTURE PASS'
     # Restoration must retain the original hold and independent witness,
     # and compare the actual stock identity, not merely a changed boot ID.
     printf 'stock_kernel_slot_sha256=fixture\n' >>"$tmp/stock/stock.txt"

@@ -243,6 +243,9 @@ receipt_file="$native/native.txt"
 if [[ $proof == coldboot ]]; then
     pin_tool="$here/wave7-cold-boot.sh"
     pin_count=9
+    if [[ -e $native/development-pins.txt || -L $native/development-pins.txt ]]; then
+        pin_count=11
+    fi
     capture_action='coldboot-ap-identity'
     receipt_file="$native/observation.txt"
     sha256sum "$pin_tool" >>"$out/proof-sha256"
@@ -258,6 +261,10 @@ if [[ $proof == coldboot ]]; then
     cp "$native/observation.sha256" "$out/observation.sha256"
     cp "$native/start-evidence.sha256" "$out/start-evidence.sha256"
     sha256sum "$out/observation.sha256" "$out/start-evidence.sha256" "$out/hold.json" >>"$out/native-proof-inputs.sha256"
+    if [[ $pin_count == 11 ]]; then
+        cp "$native/development-pins.txt" "$out/development-pins.txt"
+        sha256sum "$out/development-pins.txt" >>"$out/native-proof-inputs.sha256"
+    fi
 fi
 capture() {
     cat "$here/native-proof-common.sh" "$here/wave7-smoke-remote.sh" |
@@ -282,6 +289,10 @@ if [[ $proof == coldboot ]]; then
     if ! cmp -s "$native/observation.sha256" "$out/observation.sha256" ||
        ! cmp -s "$native/start-evidence.sha256" "$out/start-evidence.sha256"; then
         die 'diagnostic observation or start evidence changed during measurement'
+    fi
+    if [[ $pin_count == 11 ]]; then
+        cmp -s "$native/development-pins.txt" "$out/development-pins.txt" ||
+            die 'replacement admission changed during measurement'
     fi
 fi
 ((rc==0)) || die "shared measurement or native peer proof failed: $rc"
