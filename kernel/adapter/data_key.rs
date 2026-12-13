@@ -130,13 +130,8 @@ impl Owner {
         arena: &mut ce::ReoArena,
         completion: &reo::Completion<reo::Ticket>,
     ) -> Result {
-        let queue = (0..=16)
-            .filter_map(Tid::new)
-            .find(|tid| {
-                arena
-                    .queue(*tid)
-                    .is_some_and(|queue| queue.allocation().id() == completion.owner.allocation())
-            })
+        let queue = arena
+            .allocation_tid(completion.owner.allocation())
             .and_then(|tid| arena.queue_mut(tid))
             .ok_or(EINVAL)?;
         self.tx
@@ -151,13 +146,8 @@ impl Owner {
         receipt: &reo::RecoveryAbort<reo::Ticket>,
     ) -> Result {
         let allocation = receipt.aborted().owner.allocation();
-        let queue = (0..=16)
-            .filter_map(Tid::new)
-            .find(|tid| {
-                arena
-                    .queue(*tid)
-                    .is_some_and(|queue| queue.allocation().id() == allocation)
-            })
+        let queue = arena
+            .allocation_tid(allocation)
             .and_then(|tid| arena.queue_mut(tid))
             .ok_or(EINVAL)?;
         self.tx

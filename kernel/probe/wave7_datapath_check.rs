@@ -56,12 +56,18 @@ impl super::datapath::Sink<super::tx_skb::Owner<super::wave7_datapath::DataCharg
     fn reo(
         &self,
         _: core::result::Result<
-            wireless_ath12k::reo::Completion<wireless_ath12k::reo::Ticket>,
+            &wireless_ath12k::reo::Completion<wireless_ath12k::reo::Ticket>,
             super::completions::StatusFailure,
         >,
+    ) -> Result {
+        Ok(())
+    }
+    fn reo_aborted(
+        &self,
+        _: wireless_ath12k::reo::Aborted<wireless_ath12k::reo::Ticket>,
+        _: &wireless_ath12k::platform_lifecycle::Quiesced,
     ) {
     }
-    fn reo_aborted(&self, _: wireless_ath12k::reo::Aborted<wireless_ath12k::reo::Ticket>) {}
     fn monitor_policy(&self) -> wireless_ath12k::monitor_output::Policy {
         wireless_ath12k::monitor_output::Policy::default()
     }

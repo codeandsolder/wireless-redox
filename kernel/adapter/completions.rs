@@ -822,6 +822,7 @@ pub(crate) enum StatusFailure {
 pub(crate) struct Status {
     worker: Option<Worker>,
     scratch: KVVec<Option<dp_poll::StatusRecord>>,
+    rejected: Option<reo::Completion<reo::Ticket>>,
 }
 
 impl Status {
@@ -840,32 +841,45 @@ impl Status {
         Ok(Self {
             worker: Some(worker),
             scratch,
+            rejected: None,
         })
     }
 
     fn recovery_worker(&mut self) -> core::result::Result<&mut Worker, restore::Error<Error>> {
-        if self.scratch.as_slice().iter().any(Option::is_some) {
+        if self.rejected.is_some() || self.scratch.as_slice().iter().any(Option::is_some) {
             return Err(restore::Error::Ownership);
         }
         self.worker.as_mut().ok_or(restore::Error::Ownership)
     }
 
-    /// Positive-budget NAPI services this finite status snapshot before
-    /// ordinary RX/exception work, irrespective of the RX packet quota.
+    /// NAPI observes pending status without taking the command owner or
+    /// invoking process-context Core. The same group work ticket then
+    /// services the original command and status workers.
+    pub(crate) fn pending(&mut self) -> Result<bool> {
+        if self.rejected.is_some() || self.scratch.as_slice().iter().any(Option::is_some) {
+            return Err(EIO);
+        }
+        self.worker
+            .as_mut()
+            .ok_or(EINVAL)?
+            .pending()
+            .map(|count| count != 0)
+            .map_err(|_| EIO)
+    }
+
+    /// Process one finite acquired status snapshot. No sleeping upper
+    /// callback runs in NAPI. The original slot leases are not spinlocks.
+    /// Retain a rejected correlated completion and its unprocessed suffix;
+    /// a failed join requires real group recovery, not another application.
     pub(crate) fn poll(
         &mut self,
-        budget: u32,
         command: &mut Command,
-        mut complete: impl FnMut(core::result::Result<reo::Completion<reo::Ticket>, StatusFailure>),
+        mut complete: impl FnMut(
+            core::result::Result<&reo::Completion<reo::Ticket>, StatusFailure>,
+        ) -> Result,
     ) -> Result<Report> {
-        if budget == 0 {
-            return Ok(Report {
-                descriptors: 0,
-                packets: 0,
-                invalid: 0,
-                more: false,
-                fault: None,
-            });
+        if self.rejected.is_some() || self.scratch.as_slice().iter().any(Option::is_some) {
+            return Err(EIO);
         }
         let worker = self.worker.as_mut().ok_or(EINVAL)?;
         let boot = worker.boot();
@@ -880,20 +894,24 @@ impl Status {
         while poll.remaining() != 0 {
             let report = poll.status(self.scratch.as_mut_slice()).map_err(|_| EIO)?;
             descriptors += report.copied;
-            for status in self
-                .scratch
-                .as_mut_slice()
-                .iter_mut()
-                .filter_map(Option::take)
-            {
+            for slot in self.scratch.as_mut_slice() {
+                let Some(status) = slot.take() else { continue };
                 let result = match status {
                     Ok(status) => ring.complete(boot, status).map_err(StatusFailure::Owner),
                     Err(error) => Err(StatusFailure::Wire(error)),
                 };
-                if result.is_err() {
-                    invalid += 1;
+                match result {
+                    Ok(completion) => {
+                        if let Err(error) = complete(Ok(&completion)) {
+                            self.rejected = Some(completion);
+                            return Err(error);
+                        }
+                    }
+                    Err(error) => {
+                        invalid += 1;
+                        complete(Err(error))?;
+                    }
                 }
-                complete(result);
             }
             fault = report.fault;
             if fault.is_some() || report.copied == 0 {
@@ -912,55 +930,71 @@ impl Status {
     /// Read and correlate the original finite status snapshot without
     /// delivering normal queue callbacks after the producer join.
     #[inline(never)]
+    fn cache_records(
+        boot: BootIdentity,
+        ring: &mut CommandRing,
+        scratch: &mut [Option<dp_poll::StatusRecord>],
+    ) -> Result {
+        let mut failure = None;
+        for status in scratch.iter_mut().filter_map(Option::take) {
+            // Preserve the original ring owner on an invalid status. No
+            // normal upper callback or synthetic completion is issued.
+            if failure.is_some() {
+                continue;
+            }
+            let result = match status {
+                Ok(status) => match cache_now() {
+                    Ok(now) => {
+                        let previous = ring.cache_status();
+                        let result = ring.cache_retirement_status(boot, status, now);
+                        if ring.cache_status() != previous {
+                            log_cache_status(boot, now, ring.cache_attempt(), status);
+                        }
+                        result
+                    }
+                    Err(_) => ring.fault_cache_retirement(reo::Error::WrongState),
+                },
+                Err(reo_wire::Error::Status(reason)) => ring.fault_cache_retirement(reason),
+                Err(_) => ring.fault_cache_retirement(reo::Error::TruncatedStatus),
+            };
+            if let Err(reason) = result {
+                failure = Some(reason);
+            }
+        }
+        failure.map_or(Ok(()), |reason| Err(cache_error(reason)))
+    }
+
+    #[inline(never)]
     fn poll_cache(&mut self, boot: BootIdentity, ring: &mut CommandRing) -> Result {
         let worker = self.worker.as_mut().ok_or(EINVAL)?;
         if worker.boot() != boot || worker.role() != Role::ReoStatus {
             return Err(EINVAL);
         }
+        // A failed upper join may leave a copied suffix before the next
+        // hardware status. Reconcile this prefix in original ring order.
+        Self::cache_records(boot, ring, self.scratch.as_mut_slice())?;
         let mut poll = worker.snapshot().map_err(|_| EIO)?;
         while poll.remaining() != 0 {
             let report = poll.status(self.scratch.as_mut_slice()).map_err(|_| EIO)?;
-            let mut failure = None;
-            // Drain the entire copied scratch batch even on malformed
-            // status. The original owner remains retained in the ring.
-            for status in self
-                .scratch
-                .as_mut_slice()
-                .iter_mut()
-                .filter_map(Option::take)
-            {
-                if failure.is_some() {
-                    continue;
-                }
-                let result = match status {
-                    Ok(status) => match cache_now() {
-                        Ok(now) => {
-                            let previous = ring.cache_status();
-                            let result = ring.cache_retirement_status(boot, status, now);
-                            // The retained diagnostic command (including a
-                            // failing hardware completion) is distinct
-                            // from old queue statuses drained here.
-                            if ring.cache_status() != previous {
-                                log_cache_status(boot, now, ring.cache_attempt(), status);
-                            }
-                            result
-                        }
-                        Err(_) => ring.fault_cache_retirement(reo::Error::WrongState),
-                    },
-                    Err(reo_wire::Error::Status(reason)) => ring.fault_cache_retirement(reason),
-                    Err(_) => ring.fault_cache_retirement(reo::Error::TruncatedStatus),
-                };
-                if let Err(reason) = result {
-                    failure = Some(reason);
-                }
-            }
-            if let Some(reason) = failure {
-                return Err(cache_error(reason));
-            }
+            Self::cache_records(boot, ring, self.scratch.as_mut_slice())?;
             if report.fault.is_some() || report.copied == 0 {
                 return Err(EIO);
             }
         }
+        Ok(())
+    }
+
+    /// Only the complete physical fence makes a rejected logical receipt
+    /// terminally irrelevant. Upper owners still retire at DevicesDrained.
+    pub(crate) fn drain(&mut self, proof: &Quiesced) -> Result {
+        if !self
+            .identity()
+            .is_some_and(|(boot, _)| proof.contains(boot))
+        {
+            return Err(EINVAL);
+        }
+        self.rejected = None;
+        self.scratch.as_mut_slice().fill_with(|| None);
         Ok(())
     }
 

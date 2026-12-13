@@ -155,6 +155,7 @@ fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
         BOOT,
         &mut Some((source, pending.as_mut_slice())),
     ))?;
+    let mut retained = Vec::new();
     let mut seen: [Vec<u32>; COUNT] = core::array::from_fn(|_| Vec::new());
     let mut failed_once = false;
     let mut rejected = None;
@@ -200,6 +201,22 @@ fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
 
         let i = usize::try_from(completion.owner.allocation().serial.get() - 1)
             .map_err(|e| e.to_string())?;
+        let allocation = completion.owner.allocation();
+        let tid = wireless_ath12k::reo::Tid::new(u8::try_from(i).map_err(|e| e.to_string())?)
+            .ok_or("tid")?;
+        assert_eq!(arena.allocation_tid(allocation), Some(tid));
+        assert!(arena.queue(tid).is_none(), "closed queue cannot admit RX");
+        let foreign = AllocationId {
+            boot: BootIdentity {
+                generation: NonZeroU64::new(2).ok_or("generation")?,
+                ..BOOT
+            },
+            ..allocation
+        };
+        assert!(arena.allocation_tid(foreign).is_none());
+        if !retained.contains(&allocation) {
+            retained.push(allocation);
+        }
         let base = BASE + u64::try_from(i).map_err(|e| e.to_string())? * 1536;
         match completion.owner.operation() {
             Operation::Delete { address: expected } => {
@@ -237,6 +254,12 @@ fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
             break;
         }
     }
+    assert_eq!(retained.len(), installed);
+    assert!(
+        retained
+            .into_iter()
+            .all(|allocation| arena.allocation_tid(allocation).is_none())
+    );
     assert!(arena.drained());
     assert!(failed_once);
     assert!(rejected.is_none());

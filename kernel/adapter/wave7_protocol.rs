@@ -403,22 +403,41 @@ impl datapath::Sink<Packet> for Protocol {
 
     fn reo(
         &self,
-        result: core::result::Result<reo::Completion<reo::Ticket>, completions::StatusFailure>,
-    ) {
-        match result {
-            Ok(completion) => pr_err!("Wave7 unowned REO completion: {:?}\n", completion),
+        result: core::result::Result<&reo::Completion<reo::Ticket>, completions::StatusFailure>,
+    ) -> Result {
+        let completion = match result {
+            Ok(completion) => completion,
             Err(completions::StatusFailure::Wire(reason)) => {
                 pr_err!("Wave7 invalid REO status: {:?}\n", reason);
+                return Err(EIO);
             }
             Err(completions::StatusFailure::Owner(reason)) => {
                 pr_err!("Wave7 invalid REO owner: {:?}\n", reason);
+                return Err(EIO);
             }
+        };
+        if completion.owner.allocation().boot != self.0.boot() {
+            return Err(EINVAL);
         }
-        self.0.halt();
+        self.0
+            .sink
+            .with_terminal_owner(|device| device.reo_complete(completion))
+            .map_err(|error| {
+                pr_err!("Wave7 REO routing failed: {:?}\n", error);
+                EIO
+            })?
+            .map_err(|reason| {
+                pr_err!("Wave7 REO owner join failed: {:?}\n", reason);
+                EIO
+            })
     }
 
-    fn reo_aborted(&self, _: reo::Aborted<reo::Ticket>) {
-        self.0.halt();
+    fn reo_aborted(&self, aborted: reo::Aborted<reo::Ticket>, proof: &Quiesced) {
+        // The complete group fence, not a synthetic command ACK, permits
+        // the retained peer/key/queue owner to retire at DevicesDrained.
+        if aborted.owner.allocation().boot != self.0.boot() || !proof.contains(self.0.boot()) {
+            self.0.halt();
+        }
     }
 
     fn monitor_policy(&self) -> monitor_output::Policy {

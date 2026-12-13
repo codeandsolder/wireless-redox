@@ -94,6 +94,18 @@ impl Device {
         Ok(())
     }
 
+    pub(super) fn reo_complete(
+        &mut self,
+        completion: &wireless_ath12k::reo::Completion<wireless_ath12k::reo::Ticket>,
+    ) -> core::result::Result<(), super::ap_control::Failure> {
+        self.data
+            .as_deref_mut()
+            .ok_or(super::ap_control::Failure::Kernel(ENODEV))?
+            .reo_complete(completion)?;
+        self.credit();
+        Ok(())
+    }
+
     pub(super) fn close_data(&mut self) -> core::result::Result<(), super::ap_control::Failure> {
         if !self.closed {
             return Err(super::ap_control::Failure::Kernel(EBUSY));

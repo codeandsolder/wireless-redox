@@ -366,6 +366,16 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
         self.witness()?.validate(registry, reference)
     }
 
+    /// Identify an original retained allocation even after lookup admission
+    /// closes. A stale completion cannot resolve a replacement peer or TID.
+    #[must_use = "route retirement by its exact allocation"]
+    pub fn allocation_tid(&self, allocation: reo::AllocationId) -> Option<Tid> {
+        self.slots.as_ref().iter().flatten().find_map(|queue| {
+            let original = queue.allocation();
+            (original.id() == allocation).then_some(original.tid())
+        })
+    }
+
     /// Access one installed queue for the original peer's receive and replay
     /// ownership. The caller serializes with admission and key operations.
     #[must_use = "use only the original installed queue"]
@@ -487,15 +497,10 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
         completion: &reo::Completion<reo::Ticket>,
         now_ms: u64,
     ) -> Result<(), Error> {
-        let slot = self
-            .slots
-            .as_mut()
-            .iter_mut()
-            .find(|slot| {
-                slot.as_ref()
-                    .is_some_and(|queue| queue.allocation().id() == completion.owner.allocation())
-            })
+        let tid = self
+            .allocation_tid(completion.owner.allocation())
             .ok_or(Error::Completion(reo::Error::WrongTicket))?;
+        let slot = &mut self.slots.as_mut()[usize::from(tid.get())];
         let queue = slot.as_mut().ok_or(Error::State)?;
         queue
             .apply_completion(completion, now_ms)
@@ -516,14 +521,12 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
         receipt: &reo::RecoveryAbort<reo::Ticket>,
         now_ms: u64,
     ) -> Result<(), Error> {
-        let allocation = receipt.aborted().owner.allocation();
-        let queue = self
-            .slots
-            .as_mut()
-            .iter_mut()
-            .flatten()
-            .find(|queue| queue.allocation().id() == allocation)
+        let tid = self
+            .allocation_tid(receipt.aborted().owner.allocation())
             .ok_or(Error::Completion(reo::Error::WrongTicket))?;
+        let queue = self.slots.as_mut()[usize::from(tid.get())]
+            .as_mut()
+            .ok_or(Error::State)?;
         queue
             .abort_for_recovery(permit, receipt, now_ms)
             .map_err(Error::Completion)

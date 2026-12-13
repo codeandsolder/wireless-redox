@@ -7,6 +7,7 @@ use wireless_ath12k::{
     htc_ingress::Event,
     peer::{self, Single},
     platform_lifecycle::DevicesDrained,
+    reo,
     transport::{BootIdentity, RadioReady},
 };
 use wireless_cfg80211::{
@@ -221,6 +222,33 @@ impl Data {
             .find(|bss| bss.target() == peer.control.target())
             .ok_or(Failure::Kernel(ENODEV))?;
         peer.attach(bss, &mut self.radio)
+    }
+
+    /// Locate the retained physical peer by the original allocation serial,
+    /// including closed retirement queues which cannot admit new packets.
+    pub(super) fn reo_complete(
+        &mut self,
+        completion: &reo::Completion<reo::Ticket>,
+    ) -> Outcome<()> {
+        let allocation = completion.owner.allocation();
+        if allocation.boot != self.boot {
+            return Err(Failure::Kernel(EINVAL));
+        }
+        let owner = Iterator::chain(
+            self.accounting
+                .bsses
+                .iter_mut()
+                .flatten()
+                .filter_map(|bss| bss.local_mut()),
+            self.accounting
+                .peers
+                .iter_mut()
+                .flatten()
+                .map(|peer| peer.control.owners().0),
+        )
+        .find(|owner| owner.owns_reo(allocation))
+        .ok_or(Failure::Kernel(ENODEV))?;
+        owner.reo_complete(completion).map_err(Failure::Kernel)
     }
 
     /// The ordered CE consumer has already validated and consumed the

@@ -476,8 +476,13 @@ pub(crate) trait Sink<T>: Send + Sync + 'static {
     fn rx_rejected(&self, failure: rx_poll::Failure<Error>);
     fn fragment(&self, input: rx_fragment::Input<RxPacket>) -> Option<ReturnRequest>;
     fn exception_invalid(&self);
-    fn reo(&self, result: core::result::Result<reo::Completion<reo::Ticket>, StatusFailure>);
-    fn reo_aborted(&self, aborted: reo::Aborted<reo::Ticket>);
+    /// Process-context correlated REO join. Failure retains the original
+    /// completion in its status worker until full physical retirement.
+    fn reo(
+        &self,
+        result: core::result::Result<&reo::Completion<reo::Ticket>, StatusFailure>,
+    ) -> Result;
+    fn reo_aborted(&self, aborted: reo::Aborted<reo::Ticket>, proof: &Quiesced);
     /// Radio-local FCS and RSSI interpretation for monitor output.
     fn monitor_policy(&self) -> wireless_ath12k::monitor_output::Policy;
     /// Validated PPDU status and synchronized capture records in descriptor order.
@@ -1080,10 +1085,11 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         }
         with(&self.common, |common| {
             common.rx_release.ring.drain(proof)?;
-            common.exception.drain(proof)
+            common.exception.drain(proof)?;
+            common.status.drain(proof)
         })?;
         with(&self.command, |command| {
-            command.drain(proof, |aborted| self.sink.reo_aborted(aborted))
+            command.drain(proof, |aborted| self.sink.reo_aborted(aborted, proof))
         })?;
         // The group fence and joined admission make this pool exclusive.
         // Move its original worker out of the IRQ-save lock before invoking
@@ -2099,22 +2105,16 @@ impl<T: Send + 'static, S: Sink<T>> dp_service::Io for Access<'_, T, S> {
             Work::Exception => self.lane(&radio.common, |access, common| {
                 access.exception(common, limit)
             }),
-            Work::ReoStatus => self.lane(&radio.common, |access, common| {
-                let report = match with(&radio.command, |command| {
-                    common
-                        .status
-                        .poll(limit, command, |result| radio.sink.reo(result))
-                }) {
-                    Ok(report) => report,
-                    Err(error) if error == EBUSY => {
-                        return Ok(Progress {
-                            packets: 0,
-                            pending: Pending::Deferred,
-                        });
-                    }
-                    Err(error) => return Err(failure(error, 0)),
-                };
-                access.report(work, report)
+            Work::ReoStatus => self.lane(&radio.common, |_, common| {
+                let pending = common.status.pending().map_err(|error| failure(error, 0))?;
+                Ok(Progress {
+                    packets: 0,
+                    pending: if pending {
+                        Pending::Deferred
+                    } else {
+                        Pending::Idle
+                    },
+                })
             }),
             Work::Refill => Ok(Progress {
                 packets: 0,
@@ -2200,9 +2200,24 @@ impl<T: Send + 'static, S: Sink<T>> napi::Service for Arc<Radio<T, S>> {
             Err(AdmissionError::Exhausted) => return napi::Process::Fault,
         };
         if group.index() == 3 {
-            match with(&self.common, |common| common.exception.grow()) {
+            let status = with(&self.common, |common| {
+                let report = with(&self.command, |command| {
+                    common.status.poll(command, |result| self.sink.reo(result))
+                })?;
+                if let Some(fault) = report.fault {
+                    self.sink.ring_fault(Work::ReoStatus, fault);
+                    return Err(EIO);
+                }
+                if report.more {
+                    return Err(EAGAIN);
+                }
+                common.exception.grow()
+            });
+            match status {
                 Ok(()) => {}
-                Err(error) if error == ENOMEM || error == EBUSY => return napi::Process::Retry,
+                Err(error) if error == ENOMEM || error == EBUSY || error == EAGAIN => {
+                    return napi::Process::Retry;
+                }
                 Err(error) => {
                     self.sink.fault(group.index(), Fault::Process(error));
                     return napi::Process::Fault;

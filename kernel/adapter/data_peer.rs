@@ -633,6 +633,14 @@ impl Owner {
             .filter(|queue| queue.state() == reo::State::Live)
     }
 
+    pub(crate) fn owns_reo(&self, allocation: reo::AllocationId) -> bool {
+        allocation.boot == self.boot
+            && self
+                .queues
+                .as_ref()
+                .is_some_and(|arena| arena.allocation_tid(allocation).is_some())
+    }
+
     /// Process an original retirement status after the NAPI callback
     /// transferred it to the process owner. Key transitions use their
     /// separate correlated key transaction.
