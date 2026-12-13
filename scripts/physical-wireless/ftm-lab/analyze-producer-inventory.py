@@ -106,7 +106,15 @@ def main():
         expected[1] = expected[36] = 0xe0d34d34
         expected[7] = 0x08000084
         expected[9] = 0x201
-        if not all(sample[2:] == tuple(expected) for sample in observed[1:]):
+        # Stock state-6 and post-idle captures independently establish
+        # RMAC+0x6c bits 16/24 as changing receive status, not arming fields.
+        # All other bits of this and every other register must still match.
+        volatile = {10: 0x01010000}
+        if not all(
+            (word ^ expected[i]) & ~volatile.get(i, 0) == 0
+            for sample in observed[1:]
+            for i, word in enumerate(sample[2:])
+        ):
             raise ValueError("armed observation differed from exact expected fields")
         if restored_words != baseline:
             raise ValueError("restored observation differed from baseline")
@@ -123,6 +131,7 @@ def main():
                 {"register": "WF_RMAC+0x60", "before": "0x40d34d34", "after": "0xe0d34d34"},
             ],
             "full_restored_snapshot_equal": True,
+            "rmac6c_live_status": dict(Counter(hex(sample[12]) for sample in observed[1:])),
             "receipt_sha256": hashlib.sha256(arm.read_bytes()).hexdigest(),
             "restored_snapshot_sha256": hashlib.sha256((p/"arm-after.bin").read_bytes()).hexdigest(),
         }
