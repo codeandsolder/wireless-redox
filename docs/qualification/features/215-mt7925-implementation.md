@@ -109,6 +109,23 @@ delay statistics were reproduced; zero narrow motifs lack an earlier
 scan callback. These are temporal correlations, not a proved trigger. The integrated
 receive-origin and associated-link qualification remain separate.
 
+### Original trace origin
+
+The independent replay-origin recovery at `3541ff18` corroborates
+driver/callback PHY with the original threaded NAPI actor label (NAPI
+ID, not ring or queue ID). A sleepable driver scan entry is paired with
+the subsequent laboratory request in the same original task, allowing
+CPU migration but not equal-time cross-CPU ambiguity. The six complete
+original captures contain 173 original requests, including eight CPU
+migrations (maximum entry/request delay 12832 us), five phy0 trials and
+one phy1 trial. All earlier raw CNM counts, scan correlations and motif
+timings reproduce. A mixed trace PHY or unpaired request is rejected;
+this is trace provenance, not physical producer or device identity.
+
+Evidence: Asus `/home/jan/build/wireless-redox/quality/cnm-origin-20261213-7fe4`
+(SHA256SUMS digest e728d4159ca44c5d0618cb2747e625f4d3c31c87b49da8429f1016f37dd51be1). Original replay source, per-trial
+independent analysis, and complete replay output retained there.
+
 ## Diagnostic wire and text qualification
 
 The fixed read-only diagnostic request encoder and original response
