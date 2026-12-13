@@ -215,16 +215,13 @@ impl<T, C: Completions<T>> TxService<T, C> {
 }
 
 impl<T: Send + 'static, C: Completions<T>> DataTx for Arc<TxService<T, C>> {
-    fn check_idle(&self) -> Result {
-        let queue = self.queue.lock();
-        let queue = queue.as_ref().ok_or(ENODEV)?;
-        if !queue.is_open() {
-            return Err(EIO);
-        }
-        if queue.occupied() != 0 {
-            return Err(EBUSY);
-        }
-        Ok(())
+    fn check_idle(&self, ordinary: bool) -> Result {
+        self.queue
+            .lock()
+            .as_ref()
+            .ok_or(ENODEV)?
+            .check_idle(ordinary)
+            .map_err(|error| if error == tx::Error::Busy { EBUSY } else { EIO })
     }
 
     fn pause_empty(&self) -> Result {

@@ -184,7 +184,7 @@ impl Batch {
                     }
                 }
                 if !self.host_drained {
-                    match live.engine.drain_scan_events(native) {
+                    match live.engine.drain_scan_events(live.context, native) {
                         Ok(false) => return Pass::Pending,
                         Ok(true) => self.host_drained = true,
                         Err(error) => return self.fault::<P>(live, routes, error),

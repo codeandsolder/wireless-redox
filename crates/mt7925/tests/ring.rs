@@ -597,7 +597,10 @@ mod data_tx {
         let mut tokens = core::array::from_fn::<_, 3, _>(|_| token::Slot::vacant());
         let (mut queue, backend) = queue(&mut descriptors, &mut tokens, 0)?;
         let metadata = check(Buffer::new(0x4000, tx::METADATA_BYTES))?;
+        check(queue.check_idle(true))?;
+        assert_eq!(queue.check_idle(false), Err(tx::Error::Inactive));
         let a = check(queue.stage(|_| Ok::<_, ()>((17, metadata))))?;
+        assert_eq!(queue.check_idle(true), Err(tx::Error::Busy));
         assert_eq!(queue.pause_empty(), Err(tx::Error::Busy));
         assert!(queue.is_open());
         assert_eq!(check(queue.publish(&mut ()))?, 1);
@@ -610,6 +613,8 @@ mod data_tx {
             FirmwareProgress::Complete(_)
         ));
         check(queue.pause_empty())?;
+        check(queue.check_idle(false))?;
+        assert_eq!(queue.check_idle(true), Err(tx::Error::Inactive));
         assert!(!queue.is_open());
         assert_eq!(queue.available(), Err(tx::Error::Inactive));
         assert_eq!(
@@ -623,6 +628,8 @@ mod data_tx {
             FirmwareProgress::Unknown
         );
         check(queue.resume_empty())?;
+        check(queue.check_idle(true))?;
+        assert_eq!(queue.check_idle(false), Err(tx::Error::Inactive));
         assert!(queue.is_open());
         assert_ne!(check(queue.stage(|_| Ok::<_, ()>((18, metadata))))?, a);
         assert_eq!(check(queue.cancel_last())?, Some(18));
