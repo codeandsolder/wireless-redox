@@ -280,15 +280,9 @@ pub struct Scratch<'a> {
 }
 
 pub(crate) fn tlv<'a>(rest: &mut &'a [u8]) -> Result<Option<(u8, &'a [u8])>, Error> {
-    if rest.is_empty() {
-        return Ok(None);
-    }
-    let (header, bytes) = rest.split_first_chunk::<2>().ok_or(Error::Element)?;
-    let (payload, tail) = bytes
-        .split_at_checked(usize::from(header[1]))
-        .ok_or(Error::Element)?;
-    *rest = tail;
-    Ok(Some((header[0], payload)))
+    wireless_ieee80211::element::RawTlv::read(rest)
+        .map(|record| record.map(|record| (record.tag, record.payload)))
+        .map_err(|_| Error::Element)
 }
 
 pub(crate) fn defragment<'a: 'b, 'b>(

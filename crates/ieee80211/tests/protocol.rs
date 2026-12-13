@@ -3,7 +3,7 @@
 
 use wireless_ieee80211::{
     channel::{Band, Channel},
-    element::{Element, ElementError, ElementId, Elements, WriteError, write_element},
+    element::{Element, ElementError, ElementId, Elements, RawTlv, WriteError, write_element},
     frame::{Addresses, Frame, FrameControl, FrameType, HeaderError},
     sequence::{Sequence, SequenceControl},
 };
@@ -307,4 +307,107 @@ fn channel_roundtrip_and_special_cases() {
     ] {
         assert_eq!((Channel { band, number }).frequency_khz(), Some(expected));
     }
+}
+
+#[test]
+fn raw_and_interpreted_element_cursors_preserve_exact_remainder() -> Result<(), ElementError> {
+    let wire = [0, 0, 255, 2, 222, 42, 242, 0, 255, 0, 3, 1, 7];
+    let mut rest = wire.as_slice();
+    assert_eq!(
+        Element::read(&mut rest)?,
+        Some(Element {
+            id: ElementId::Standard(0),
+            payload: &[]
+        })
+    );
+    assert_eq!(rest, &wire[2..]);
+    assert_eq!(
+        Element::read(&mut rest)?,
+        Some(Element {
+            id: ElementId::Extension(222),
+            payload: &[42]
+        })
+    );
+    assert_eq!(rest, &wire[6..]);
+    assert_eq!(
+        Element::read(&mut rest)?,
+        Some(Element {
+            id: ElementId::Standard(242),
+            payload: &[]
+        })
+    );
+    let original = rest;
+    assert_eq!(
+        Element::read(&mut rest),
+        Err(ElementError::MissingExtensionId)
+    );
+    assert_eq!(rest, original);
+    assert_eq!(
+        RawTlv::read(&mut rest)?,
+        Some(RawTlv {
+            tag: 255,
+            bytes: &[255, 0],
+            payload: &[]
+        })
+    );
+    assert_eq!(
+        Element::read(&mut rest)?,
+        Some(Element {
+            id: ElementId::Standard(3),
+            payload: &[7]
+        })
+    );
+    assert_eq!(Element::read(&mut rest)?, None);
+    assert_eq!(RawTlv::read(&mut rest)?, None);
+
+    for (malformed, expected) in [
+        (&[9][..], ElementError::TruncatedHeader),
+        (&[9, 2, 1][..], ElementError::TruncatedPayload),
+        (&[255, 2, 1][..], ElementError::TruncatedPayload),
+    ] {
+        let mut rest = malformed;
+        assert_eq!(RawTlv::read(&mut rest), Err(expected));
+        assert_eq!(rest, malformed);
+        assert_eq!(Element::read(&mut rest), Err(expected));
+        assert_eq!(rest, malformed);
+    }
+    Ok(())
+}
+
+#[test]
+fn element_write_failures_and_unused_suffix_never_modify_storage() -> Result<(), WriteError> {
+    let payload = [0x73; 256];
+    for (id, max, header_len) in [
+        (ElementId::Standard(0), 255, 2),
+        (ElementId::Extension(255), 254, 3),
+    ] {
+        for len in [0, 1, max] {
+            let mut storage = [0xa5; 258];
+            for short in 0..len + header_len {
+                assert_eq!(
+                    write_element(id, &payload[..len], &mut storage[..short]),
+                    Err(WriteError::BufferTooShort)
+                );
+                assert_eq!(storage, [0xa5; 258]);
+            }
+            assert_eq!(
+                write_element(id, &payload[..len], &mut storage)?.len(),
+                len + header_len
+            );
+            assert!(storage[len + header_len..].iter().all(|byte| *byte == 0xa5));
+        }
+        let mut storage = [0xa5; 258];
+        assert_eq!(
+            write_element(id, &payload[..max + 1], &mut storage),
+            Err(WriteError::PayloadTooLong)
+        );
+        assert_eq!(storage, [0xa5; 258]);
+    }
+    let mut storage = [0xa5; 258];
+    assert_eq!(
+        write_element(ElementId::Standard(255), &[], &mut storage),
+        Err(WriteError::InvalidId)
+    );
+    assert_eq!(storage, [0xa5; 258]);
+    Ok(())
 }
