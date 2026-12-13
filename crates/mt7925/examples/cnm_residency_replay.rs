@@ -3,7 +3,10 @@
 //! These traces are not full packet captures: reserved bytes and negotiated
 //! link identities were not logged, and must not be inferred from this replay.
 
-use std::io::{self, BufRead};
+use std::{
+    collections::BTreeMap,
+    io::{self, BufRead},
+};
 use wireless_mt7925::cnm_residency::{self, Report};
 
 #[path = "cnm_residency_replay/trace.rs"]
@@ -46,7 +49,6 @@ fn trace_time(prefix: &str) -> Result<u64, String> {
 
 #[derive(Debug)]
 struct Header {
-    context: Context,
     time: u64,
     seq: u8,
     option: u8,
@@ -57,7 +59,6 @@ struct Header {
 impl Header {
     fn parse(event: TraceEvent<'_>, input: &str) -> Result<Self, String> {
         Ok(Self {
-            context: event.context(),
             time: event.time,
             seq: field(input, "seq=")?,
             option: field(input, "option=")?,
@@ -92,9 +93,22 @@ struct ScanTail {
     next_tag: u16,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DriverScan {
+    time: u64,
+    cpu: u16,
+}
+
 #[derive(Default, Debug)]
 struct Trial {
-    pending_absence: Option<Header>,
+    // These laboratory tracepoints omit a device identifier from the raw
+    // MCU records and scan TLVs. Require one corroborated trace PHY label
+    // per capture; it is not a physical device or lifetime identity.
+    phy: Option<Box<str>>,
+    driver_scans: BTreeMap<Box<str>, DriverScan>,
+    scan_request_migrations: usize,
+    max_driver_request_us: u64,
+    pending_absence: BTreeMap<Context, Header>,
     pending_scan: Option<Header>,
     pending_scan_tlv: Option<(u64, Context)>,
     scan_tail: Option<ScanTail>,
@@ -105,13 +119,74 @@ struct Trial {
 }
 
 impl Trial {
+    fn observe_phy(&mut self, phy: &str) -> Result<(), String> {
+        if phy.is_empty() || self.phy.as_deref().is_some_and(|prior| prior != phy) {
+            return Err("mixed or missing trace PHY labels".into());
+        }
+        if self.phy.is_none() {
+            self.phy = Some(phy.into());
+        }
+        Ok(())
+    }
+
+    fn driver_scan(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
+        self.observe_phy(
+            input
+                .split_whitespace()
+                .next()
+                .ok_or("missing driver PHY")?,
+        )?;
+        if self
+            .driver_scans
+            .insert(
+                event.actor.into(),
+                DriverScan {
+                    time: event.time,
+                    cpu: event.cpu,
+                },
+            )
+            .is_some()
+        {
+            return Err("ambiguous original driver scan request".into());
+        }
+        Ok(())
+    }
+
+    fn scan_request(&mut self, event: TraceEvent<'_>) -> Result<(), String> {
+        // Unlike a synchronous NAPI handler, the sleepable scan request
+        // can migrate between CPUs. Retain the original task identity and
+        // require an unambiguous earlier driver entry.
+        let entry = self
+            .driver_scans
+            .remove(event.actor)
+            .ok_or("scan request has no original driver entry in this task")?;
+        let elapsed = event
+            .time
+            .checked_sub(entry.time)
+            .ok_or("driver scan request time regressed")?;
+        let migrated = entry.cpu != event.cpu;
+        if (migrated && elapsed == 0) || self.request.replace(event.time).is_some() {
+            return Err("ambiguous or overlapping scan requests".into());
+        }
+        self.scan_request_migrations += usize::from(migrated);
+        self.max_driver_request_us = self.max_driver_request_us.max(elapsed);
+        Ok(())
+    }
+
     fn header(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
-        match field::<u8>(input, "eid=")? {
+        let eid = field::<u8>(input, "eid=")?;
+        if matches!(eid, 14 | 41) {
+            self.observe_phy(event.napi_phy()?)?;
+        }
+        match eid {
             41 => {
                 let header = Header::parse(event, input)?;
                 if header.length != 56
                     || !header.unsolicited()
-                    || self.pending_absence.replace(header).is_some()
+                    || self
+                        .pending_absence
+                        .insert(event.context(), header)
+                        .is_some()
                 {
                     return Err("unmatched or unexpected CNM header".into());
                 }
@@ -135,10 +210,10 @@ impl Trial {
     fn absence(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
         let header = self
             .pending_absence
-            .take()
-            .ok_or("no original CNM header")?;
+            .remove(&event.context())
+            .ok_or("no original CNM header in this task and CPU")?;
         let time = event.time;
-        if !event.matches(&header.context) || time < header.time || time - header.time >= 1000 {
+        if time < header.time || time - header.time >= 1000 {
             return Err("CNM header/handler not paired in original task and CPU".into());
         }
         let bss = field(input, "bss=")?;
@@ -214,6 +289,12 @@ impl Trial {
     }
 
     fn scan_complete(&mut self, event: TraceEvent<'_>, input: &str) -> Result<(), String> {
+        self.observe_phy(
+            input
+                .split_whitespace()
+                .next()
+                .ok_or("missing callback PHY")?,
+        )?;
         let time = event.time;
         let request = self.request.take().ok_or("missing scan request")?;
         match field::<u8>(input, "aborted:")? {
@@ -265,10 +346,10 @@ impl Trial {
             self.header(event, input)?;
         } else if let Some(input) = message.strip_prefix("mt7925_lab_absence: ") {
             self.absence(event, input)?;
+        } else if let Some(input) = message.strip_prefix("drv_hw_scan: ") {
+            self.driver_scan(event, input)?;
         } else if message.starts_with("mt7925_lab_scan_req: ") {
-            if self.request.replace(event.time).is_some() {
-                return Err("overlapping scan requests".into());
-            }
+            self.scan_request(event)?;
         } else if let Some(input) = message.strip_prefix("mt7925_lab_scan_tlv: ") {
             self.scan_tlv(event, input)?;
         } else if let Some(input) = message.strip_prefix("api_scan_completed: ") {
@@ -283,13 +364,19 @@ struct Counts {
     trace_entries: usize,
     trials: usize,
     unfinished_scans: usize,
+    trace_phys: BTreeMap<Box<str>, usize>,
+    scan_request_migrations: usize,
+    max_driver_request_us: u64,
     max_cnm_pair_us: u64,
     max_scan_tlv_us: u64,
     absent: usize,
     present: usize,
+    unknown: usize,
+    signatures: BTreeMap<(u8, u8, u8), usize>,
     paired: usize,
     aborted: usize,
     narrow: usize,
+    narrow_unmatched: usize,
     long: usize,
     other: usize,
     narrow_mcu_delay: Vec<u64>,
@@ -299,7 +386,8 @@ struct Counts {
 
 impl Counts {
     fn trial(&mut self, trial: &Trial, trace_entries: usize) -> Result<(), String> {
-        if trial.pending_absence.is_some()
+        if !trial.pending_absence.is_empty()
+            || !trial.driver_scans.is_empty()
             || trial.pending_scan.is_some()
             || trial.pending_scan_tlv.is_some()
             || trial.scan_tail.is_some()
@@ -311,6 +399,11 @@ impl Counts {
             .checked_add(trace_entries)
             .ok_or("trace count overflow")?;
         self.trials += 1;
+        if let Some(phy) = &trial.phy {
+            *self.trace_phys.entry(phy.clone()).or_default() += 1;
+        }
+        self.scan_request_migrations += trial.scan_request_migrations;
+        self.max_driver_request_us = self.max_driver_request_us.max(trial.max_driver_request_us);
         self.unfinished_scans += usize::from(trial.request.is_some());
         for scan in &trial.scans {
             self.max_scan_tlv_us = self.max_scan_tlv_us.max(scan.api - scan.tlv);
@@ -321,41 +414,58 @@ impl Counts {
             self.max_cnm_pair_us = self
                 .max_cnm_pair_us
                 .max(event.handler_us - event.receipt_us);
-            match (event.report.flag, event.report.quota) {
-                (1, 2) => self.absent += 1,
-                (0, 0) => self.present += 1,
-                _ => return Err("unexpected trace signature".into()),
+            let report = event.report;
+            *self
+                .signatures
+                .entry((report.bss, report.flag, report.quota))
+                .or_default() += 1;
+            match report.absence() {
+                cnm_residency::Absence::Absent => self.absent += 1,
+                cnm_residency::Absence::Present => self.present += 1,
+                cnm_residency::Absence::Unknown(_) => self.unknown += 1,
             }
         }
-        for window in trial.observations.windows(4) {
+        // Original receive ordering, not callback execution order. With
+        // microsecond timestamps, equal-time receipts on distinct contexts
+        // cannot establish a unique order; do not score such motifs.
+        let mut observations: Vec<_> = trial.observations.iter().collect();
+        observations.sort_by_key(|event| event.receipt_us);
+        for (index, window) in observations.windows(4).enumerate() {
             let [first, second, third, fourth] = window else {
                 continue;
             };
+            let ordered = first.receipt_us < second.receipt_us
+                && second.receipt_us < third.receipt_us
+                && third.receipt_us < fourth.receipt_us
+                && (index == 0 || observations[index - 1].receipt_us < first.receipt_us)
+                && observations
+                    .get(index + 4)
+                    .is_none_or(|next| fourth.receipt_us < next.receipt_us);
+            if !ordered {
+                continue;
+            }
             let signature = [first, second, third, fourth]
                 .map(|entry| (entry.report.bss, entry.report.flag, entry.report.quota));
             if signature != [(0, 1, 2), (1, 0, 0), (1, 1, 2), (0, 0, 0)] {
                 continue;
             }
-            let duration = fourth
-                .handler_us
-                .checked_sub(first.handler_us)
-                .ok_or("nonmonotonic trace")?;
-            let scan = trial
-                .scans
-                .iter()
-                .rev()
-                .find(|scan| scan.api <= first.handler_us)
-                .ok_or("motif without prior scan")?;
+            let duration = fourth.receipt_us - first.receipt_us;
             if (600_000..=620_000).contains(&duration) {
                 self.narrow += 1;
-                self.narrow_mcu_delay.push(first.handler_us - scan.mcu);
-                self.narrow_api_delay.push(first.handler_us - scan.api);
-                self.narrow_raw_delay.push(
-                    first
-                        .receipt_us
-                        .checked_sub(scan.mcu)
-                        .ok_or("raw receipt precedes scan")?,
-                );
+                // The latest independently correlated scan callback must
+                // precede the original raw CNM receipt, not its later handler.
+                if let Some(scan) = trial
+                    .scans
+                    .iter()
+                    .filter(|scan| scan.api < first.receipt_us)
+                    .max_by_key(|scan| scan.api)
+                {
+                    self.narrow_mcu_delay.push(first.handler_us - scan.mcu);
+                    self.narrow_api_delay.push(first.handler_us - scan.api);
+                    self.narrow_raw_delay.push(first.receipt_us - scan.mcu);
+                } else {
+                    self.narrow_unmatched += 1;
+                }
             } else if duration > 1_200_000 {
                 self.long += 1;
             } else {
@@ -384,6 +494,20 @@ impl Counts {
             self.long,
             self.other
         );
+        println!(
+            "scan_request_cpu_migrations={} max_driver_request_us={}",
+            self.scan_request_migrations, self.max_driver_request_us
+        );
+        for (phy, trials) in self.trace_phys {
+            println!("trace PHY={phy} trials={trials}");
+        }
+        println!(
+            "unknown_absence_flags={} narrow_without_prior_scan={}",
+            self.unknown, self.narrow_unmatched
+        );
+        for ((bss, flag, quota), count) in self.signatures {
+            println!("raw bss={bss} flag={flag} quota={quota} count={count}");
+        }
         for (name, values) in [
             ("narrow MCU-to-handler", &mut self.narrow_mcu_delay),
             ("narrow API-to-handler", &mut self.narrow_api_delay),
