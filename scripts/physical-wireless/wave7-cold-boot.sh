@@ -60,8 +60,9 @@ boot_value() { [[ $1 =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 lease_check() {
     local worker=$1 lease=$2 devices expiry
     [[ -f $lease && ! -L $lease ]] || die 'canonical lease required'
-    [[ $(field "$lease" owner) == "$worker" && $(field "$lease" issue) == 404 ]] ||
-        die 'cold-boot observations require the #404 issue lease'
+    [[ $(field "$lease" owner) == "$worker" ]] &&
+        wave7_cold_trial_issue "$(field "$lease" issue)" ||
+        die 'cold-boot observations require a #354 or #404 issue lease'
     devices=$(field "$lease" devices)
     [[ ,$devices, == *,Wave7,* ]] || die 'Wave7 not reserved'
     ! rg -q '^released=' "$lease" || die 'lease already released'
@@ -78,9 +79,9 @@ hold_check() {
     [[ $(basename "$root") == hardware-leases &&
        $(basename "$(dirname "$canonical")") =~ ^lease\.[A-Za-z0-9]+$ &&
        $(basename "$canonical") == lease.txt ]] || die 'canonical lease required'
-    jq -ceS --arg campaign "$(field "$lease" campaign)" '
+    jq -ceS --arg campaign "$(field "$lease" campaign)" --arg issue "$(field "$lease" issue)" '
         [.[]|select(.cleared_at==null and .device=="Wave7" and
-            .campaign==$campaign and .issue=="404")] |
+            .campaign==$campaign and .issue==$issue)] |
         select(length==1) | .[0]
     ' "$root/holds.json" || die 'persistent Wave7 recovery hold required'
 }
@@ -1018,16 +1019,18 @@ ap_configured_identity() (
 # Different workers may recover a held device; only the original campaign
 # and issue scope have to agree throughout the historical receipt chain.
 historical_scope() {
-    local receipt=$1 campaign devices revision
+    local receipt=$1 campaign devices revision issue
     campaign=$(field "$receipt/lease.txt" campaign) || return 1
     devices=$(field "$receipt/lease.txt" devices) || return 1
     revision=$(cat "$receipt/harness-revision")
-    [[ $(field "$receipt/lease.txt" issue) == 404 &&
+    issue=$(field "$receipt/lease.txt" issue) || return 1
+    wave7_cold_trial_issue "$issue" || return 1
+    [[
        -n $(field "$receipt/lease.txt" owner) &&
        ,$devices, == *,Wave7,* &&
        $revision =~ ^[0-9a-f]{40}$ ]] || return 1
-    jq -e --arg campaign "$campaign" '
-        type=="object" and .device=="Wave7" and .issue=="404" and
+    jq -e --arg campaign "$campaign" --arg issue "$issue" '
+        type=="object" and .device=="Wave7" and .issue==$issue and
         .campaign==$campaign and .cleared_at==null
     ' "$receipt/hold.json" >/dev/null
 }
@@ -1844,6 +1847,13 @@ self_test() (
     reject hold_check "$lease"
     printf '[{"device":"Wave7","campaign":"/fixture","issue":"404"}]\n' >"$holds"
     hold_check "$lease" >/dev/null
+    sed -i 's/^issue=404$/issue=354/' "$lease"
+    reject hold_check "$lease"
+    printf '[{"device":"Wave7","campaign":"/fixture","issue":"354"}]\n' >"$holds"
+    hold_check "$lease" >/dev/null
+    sed -i 's/^issue=354$/issue=311/' "$lease"
+    reject hold_check "$lease"
+    sed -i 's/^issue=311$/issue=404/' "$lease"
     printf '[{"device":"Wave7","campaign":"/fixture","issue":"404","cleared_at":"now"}]\n' >"$holds"
     reject hold_check "$lease"
     cfg="$tmp/config"

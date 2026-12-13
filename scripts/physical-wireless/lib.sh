@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # All arguments crossing SSH shells are restricted to literal tokens.
 die() { printf '%s\n' "$*" >&2; exit 1; }
+wave7_cold_trial_issue() { [[ $1 == 354 || $1 == 404 ]]; }
 token() { [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:%-]*$ ]]; }
 uint() { [[ $1 =~ ^[1-9][0-9]*$ ]] && (("${#1}" <= 5)); }
 ipv4() {
