@@ -584,7 +584,8 @@ static WAVE_RX_CORE: fn(
 ) -> DResult<RxSink> = RxSink::new;
 #[used]
 static WAVE_RX_WORKER: fn(
-    BootIdentity,
+    &super::hif_start::Owner<WaveProtocol>,
+    super::wlfw_group::Group,
     core::num::NonZeroUsize,
     core::num::NonZeroUsize,
     RxSink,

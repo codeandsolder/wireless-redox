@@ -6,12 +6,13 @@
 //! physical lock. The shared control owner remains serialized.
 
 use super::super::{
-    genl,
+    genl, hif_start, htc,
     irq_lock::{IrqSave, flush, reschedule},
     netdev,
     production_core::Core,
     rx_skb,
     wireless_core::Arena,
+    wlfw_group::Group,
 };
 use core::num::NonZeroUsize;
 use kernel::{
@@ -306,6 +307,7 @@ struct State {
 #[pin_data]
 pub(crate) struct Worker<S: Sink> {
     boot: BootIdentity,
+    group: Group,
     sink: S,
     budget: NonZeroUsize,
     #[pin]
@@ -319,16 +321,21 @@ kernel::impl_has_delayed_work! {
 }
 
 impl<S: Sink> Worker<S> {
-    pub(crate) fn allocate(
-        boot: BootIdentity,
+    pub(crate) fn allocate<P: htc::Protocol>(
+        hif: &hif_start::Owner<P>,
+        group: Group,
         count: NonZeroUsize,
         budget: NonZeroUsize,
         sink: S,
     ) -> Result<Arc<Self>> {
+        let boot = hif.boot();
+        if !group.inventory().contains(boot) || !hif.uses_group(&group) {
+            return Err(EINVAL);
+        }
         let queue = Queue::new(Arena::allocate(count.get(), || None)?).map_err(|_| EINVAL)?;
         Arc::pin_init(
             pin_init!(Self {
-                boot, sink, budget,
+                boot, group, sink, budget,
                 state <- Lock::new(State { queue, armed: false, pause: None, last_serial: 0 }, kernel::c_str!("wave7-rx-delivery"), kernel::static_lock_class!()),
                 work <- DelayedWork::new(kernel::c_str!("wave7-rx-work"), kernel::static_lock_class!(),
                     kernel::c_str!("wave7-rx-delay"), kernel::static_lock_class!()),
@@ -440,7 +447,14 @@ impl<S: Sink> WorkItem for Worker<S> {
             if discard {
                 drop(batch);
             } else {
-                this.sink.deliver(batch);
+                // Both members share the original runtime gate. A batch
+                // checked out before pause cannot cross a partially
+                // resumed or invalidated group, even after local resume.
+                // The async join never flushes this worker under that gate.
+                let _ = this.group.runtime(this.boot, || {
+                    this.sink.deliver(batch);
+                    Ok::<(), core::convert::Infallible>(())
+                });
             }
         }
         let wake = {
