@@ -832,46 +832,8 @@ impl<C: Control> Registration<C> {
             return Err(EINVAL);
         }
         group.check_image(boot, files.mlo())?;
-        let mut output = KVVec::with_capacity(MAX_DATAGRAM_BYTES, GFP_KERNEL)?;
-        output.resize(MAX_DATAGRAM_BYTES, 0, GFP_KERNEL)?;
-        let mut receive = KVVec::with_capacity(qrtr::RECEIVE_BYTES, GFP_KERNEL)?;
-        receive.resize(qrtr::RECEIVE_BYTES, 0, GFP_KERNEL)?;
-        let epoch = Instant::now();
-        let state = State {
-            engine: Engine {
-                control,
-                hif: hif.clone(),
-                resources: resources.clone(),
-                memory: memory.clone(),
-                group: group.clone(),
-                files,
-                epoch,
-                lane: None,
-                reported_phase: None,
-                backlog: Backlog::new(),
-                output,
-            },
-            socket: None,
-            receive,
-            wait: Wait::new(wait_ms),
-            joined: false,
-        };
-        let worker = Arc::pin_init(
-            pin_init!(Worker {
-                boot,
-                epoch,
-                closed <- Lock::new(false, kernel::c_str!("ath12k-wlfw-gate"), kernel::static_lock_class!()),
-                state <- kernel::new_mutex!(state, "ath12k-wlfw-state"),
-                receive <- DelayedWork::new(
-                    kernel::c_str!("ath12k-wlfw-receive"), kernel::static_lock_class!(),
-                    kernel::c_str!("ath12k-wlfw-receive-delay"), kernel::static_lock_class!(),
-                ),
-                timer <- DelayedWork::new(
-                    kernel::c_str!("ath12k-wlfw-deadline"), kernel::static_lock_class!(),
-                    kernel::c_str!("ath12k-wlfw-deadline-delay"), kernel::static_lock_class!(),
-                ),
-            }),
-            GFP_KERNEL,
+        let worker = Self::allocate_worker(
+            boot, control, files, &hif, &resources, &memory, &group, wait_ms,
         )?;
         #[cfg(CONFIG_DEBUG_FS)]
         let tx_monitor = match hif_start::tx_monitor::debugfs::Files::new(&hif, &group) {
@@ -896,6 +858,62 @@ impl<C: Control> Registration<C> {
             #[cfg(CONFIG_DEBUG_FS)]
             tx_monitor,
         })
+    }
+
+    // Keep the large worker's initialization separate from registration
+    // and debugfs attachment. Neither needs the other's temporaries.
+    #[inline(never)]
+    fn allocate_worker(
+        boot: BootIdentity,
+        control: C,
+        files: Files,
+        hif: &hif_start::Owner<C::Protocol>,
+        resources: &platform_resources::Owner,
+        memory: &firmware_memory::Group,
+        group: &wlfw_group::Group,
+        wait_ms: NonZeroU32,
+    ) -> Result<Arc<Worker<C>>> {
+        let mut output = KVVec::with_capacity(MAX_DATAGRAM_BYTES, GFP_KERNEL)?;
+        output.resize(MAX_DATAGRAM_BYTES, 0, GFP_KERNEL)?;
+        let mut receive = KVVec::with_capacity(qrtr::RECEIVE_BYTES, GFP_KERNEL)?;
+        receive.resize(qrtr::RECEIVE_BYTES, 0, GFP_KERNEL)?;
+        let epoch = Instant::now();
+        let state = State {
+            engine: Engine {
+                control,
+                hif: hif.clone(),
+                resources: resources.clone(),
+                memory: memory.clone(),
+                group: group.clone(),
+                files,
+                epoch,
+                lane: None,
+                reported_phase: None,
+                backlog: Backlog::new(),
+                output,
+            },
+            socket: None,
+            receive,
+            wait: Wait::new(wait_ms),
+            joined: false,
+        };
+        Arc::pin_init(
+            pin_init!(Worker {
+                boot,
+                epoch,
+                closed <- Lock::new(false, kernel::c_str!("ath12k-wlfw-gate"), kernel::static_lock_class!()),
+                state <- kernel::new_mutex!(state, "ath12k-wlfw-state"),
+                receive <- DelayedWork::new(
+                    kernel::c_str!("ath12k-wlfw-receive"), kernel::static_lock_class!(),
+                    kernel::c_str!("ath12k-wlfw-receive-delay"), kernel::static_lock_class!(),
+                ),
+                timer <- DelayedWork::new(
+                    kernel::c_str!("ath12k-wlfw-deadline"), kernel::static_lock_class!(),
+                    kernel::c_str!("ath12k-wlfw-deadline-delay"), kernel::static_lock_class!(),
+                ),
+            }),
+            GFP_KERNEL,
+        )
     }
 
     /// Install the original socket after the complete worker is allocated.
