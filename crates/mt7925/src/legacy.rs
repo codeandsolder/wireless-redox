@@ -98,3 +98,43 @@ pub fn rates(band: Band) -> &'static [Rate] {
         _ => &[],
     }
 }
+
+/// Native fixed HE-SU MCS 0, one spatial stream. The original boot
+/// owner programs this even-numbered slot alongside the legacy rates;
+/// no reference beacon-table odd slot is displaced.
+pub const HE_MCS0_SLOT: u8 = 26;
+
+/// Fixed table entries and their exact RF modulation class.
+#[must_use = "RF modulation class constrains transmission"]
+pub fn fixed_phy(slot: u8) -> Option<crate::regulatory::Phy> {
+    if slot == HE_MCS0_SLOT {
+        return Some(crate::regulatory::Phy::He);
+    }
+    fixed(slot).map(|rate| match rate.modulation {
+        Modulation::Cck => crate::regulatory::Phy::Cck,
+        Modulation::Ofdm => crate::regulatory::Phy::Ofdm,
+    })
+}
+
+/// Complete fixed table programmed at native boot. Connac3 HE-SU mode
+/// is 8, NSS index 0 denotes one spatial stream, and MCS 0 is index 0.
+pub fn fixed_table() -> impl Iterator<Item = (u8, u32)> {
+    (FIRST_SLOT..)
+        .zip(RATES.map(Rate::fixed_word))
+        .chain(core::iter::once((HE_MCS0_SLOT, 8 << 6)))
+}
+
+/// Select the fixed management rate from the actual AP basic rate set.
+/// Returns no slot for an invalid band, empty or out-of-band rate mask.
+#[must_use = "the selected slot must match the AP basic rates"]
+pub fn management_slot(band: Band, basic: u16) -> Option<u8> {
+    let rates = rates(band);
+    if rates.is_empty() || basic == 0 || basic >> rates.len() != 0 {
+        return None;
+    }
+    if band == Band::Ghz6 {
+        return Some(HE_MCS0_SLOT);
+    }
+    let index = u8::try_from(basic.trailing_zeros()).ok()?;
+    Some(FIRST_SLOT + if band == Band::Ghz2 { 0 } else { 4 } + index)
+}

@@ -17,7 +17,10 @@ use kernel::{
     sync::{Arc, ArcBorrow, Mutex, lock::Lock},
     workqueue::{self, DelayedWork, WorkItem},
 };
-use wireless_cfg80211::endpoint::{self, Activation, Queue, Rejected};
+use wireless_cfg80211::{
+    dispatch,
+    endpoint::{self, Activation, ClosedActivation, Queue, Rejected},
+};
 
 use super::{
     host_skb::HostSkb,
@@ -158,8 +161,8 @@ fn queue_error(error: endpoint::Error) -> Error {
 }
 
 #[derive(Clone, Copy)]
-enum Close {
-    Association,
+enum Close<R> {
+    Association(Option<Activation<R>>),
     Down,
     Remove,
 }
@@ -240,25 +243,102 @@ impl<C: Transmit> Endpoint<C> {
         Ok(activation)
     }
 
-    /// Close and join old data submission before firmware link changes.
-    /// Must be called outside the native command/Port gate and never
-    /// from this endpoint's worker or receive-delivery callback.
-    pub(crate) fn deactivate(&self) {
-        self.close(Close::Association, None);
+    /// Reversibly stop host TX/RX and join current receive publication.
+    /// Return the original pause before any fallible dispatch join.
+    /// Caller must not hold Core, Port or the receive producer lock.
+    pub(crate) fn pause(&self) -> Result<endpoint::Pause> {
+        let _transition = self.transition.lock();
+        let _receive = self.receive.lock();
+        let mut state = self.state.lock();
+        let device = state.device.ok_or(ENODEV)?;
+        let pause = state.queue.pause().map_err(queue_error)?;
+        device.queue(false);
+        Ok(pause)
     }
 
-    fn close(&self, close: Close, notify: Option<Device>) {
+    /// Join the original callback outside all producer locks. The caller
+    /// retains the pause receipt even if the join reports a failure.
+    pub(crate) fn join_paused(&self, pause: endpoint::Pause) -> Result {
         let _transition = self.transition.lock();
+        self.join_paused_locked(pause)
+    }
+
+    // Called with transition held, but not the state or receive lock.
+    // Validate the receipt before waiting on any work: an unrelated pause
+    // must not join an open or replacement endpoint's producer.
+    fn join_paused_locked(&self, pause: endpoint::Pause) -> Result {
+        let before = self.state.lock().queue.paused_joined(pause);
+        match before {
+            Ok(()) | Err(endpoint::Error::Busy) => {}
+            Err(error) => return Err(queue_error(error)),
+        }
+        flush(&self.work);
+        self.state
+            .lock()
+            .queue
+            .paused_joined(pause)
+            .map_err(queue_error)
+    }
+
+    /// Reopen the exact host pause and schedule the retained FIFO. A
+    /// partial pause may have failed before the worker join was reached;
+    /// join the original producer before restoring admission on rollback.
+    pub(crate) fn resume(this: &Arc<Self>, pause: endpoint::Pause) -> Result {
+        let _transition = this.transition.lock();
+        this.join_paused_locked(pause)?;
+        let _receive = this.receive.lock();
+        let mut state = this.state.lock();
+        let device = state.device.ok_or(ENODEV)?;
+        state.queue.resume(pause).map_err(queue_error)?;
+        device.queue(state.queue.writable());
+        if state.queue.active().is_some() && state.queue.pending() != 0 {
+            let _ = workqueue::system().enqueue_delayed(this.clone(), 0);
+        }
+        Ok(())
+    }
+
+    /// Join the exact original host RX and TX producers. Always take
+    /// the transition lock, including after administrative stop/removal.
+    /// Call outside Core, Port and the endpoint producer callbacks.
+    pub(crate) fn join_association_close(
+        &self,
+        expected: Option<Activation<C::Route>>,
+    ) -> dispatch::Result<ClosedActivation<C::Route>> {
+        let _transition = self.transition.lock();
+        if !self.close_locked(Close::Association(expected), None) {
+            return Err(dispatch::Error::STALE);
+        }
+        self.state
+            .lock()
+            .queue
+            .closed(expected)
+            .map_err(|error| match error {
+                endpoint::Error::Busy => dispatch::Error::BUSY,
+                _ => dispatch::Error::STALE,
+            })
+    }
+
+    fn close(&self, close: Close<C::Route>, notify: Option<Device>) {
+        let _transition = self.transition.lock();
+        self.close_locked(close, notify);
+    }
+
+    fn close_locked(&self, close: Close<C::Route>, notify: Option<Device>) -> bool {
         let dev = {
             // Close waits for in-flight RX publication, but does not hold
             // this mutex while joining TX: MCU progress may use RX workers.
             let _receive = self.receive.lock();
             let mut state = self.state.lock();
+            if let Close::Association(expected) = close
+                && !state.queue.matches_close(expected)
+            {
+                return false;
+            }
             if matches!(close, Close::Remove) {
                 state.published = false;
             }
             match close {
-                Close::Association => state.queue.deactivate(),
+                Close::Association(_) => state.queue.deactivate(),
                 Close::Down => state.queue.down(),
                 Close::Remove => state.queue.remove(),
             }
@@ -291,6 +371,7 @@ impl<C: Transmit> Endpoint<C> {
         if let Some(device) = notify {
             self.lifecycle.host_drained(device.0);
         }
+        true
     }
 
     fn open(&self, dev: Device) -> Result {
@@ -300,7 +381,10 @@ impl<C: Transmit> Endpoint<C> {
             if state.device != Some(dev) || !state.published {
                 return Err(ENODEV);
             }
-            if state.queue.state() != endpoint::State::Down || !state.queue.drained() {
+            if state.queue.state() != endpoint::State::Down
+                || !state.queue.drained()
+                || state.queue.is_paused()
+            {
                 return Err(EBUSY);
             }
         }
@@ -330,7 +414,7 @@ impl<C: Transmit> Endpoint<C> {
                 let _ = workqueue::system().enqueue_delayed(Arc::from(this), 0);
                 true
             }
-            Err(Rejected::Full(packet)) => {
+            Err(Rejected::Full(packet) | Rejected::Paused(packet)) => {
                 dev.queue(false);
                 // No metadata/payload modification has occurred. Linux
                 // retains the exact skb when ndo returns NETDEV_TX_BUSY.
@@ -475,7 +559,7 @@ impl<C: Transmit> WorkItem for Endpoint<C> {
                             dev.carrier(false);
                         }
                         dev.queue(state.queue.writable());
-                        if result.is_ok() {
+                        if result.is_ok() && state.queue.active().is_some() {
                             // Move any raced pending work to a bounded
                             // retry deadline; no immediate busy loop.
                             reschedule(this.clone(), 1);
