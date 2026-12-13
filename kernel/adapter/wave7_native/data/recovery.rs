@@ -86,7 +86,7 @@ impl Cursor {
 impl Data {
     pub(super) fn reo_owner(
         &mut self,
-        allocation: reo::Allocation,
+        allocation: reo::AllocationId,
     ) -> Result<&mut data_peer::Owner> {
         if allocation.boot != self.boot {
             return Err(EINVAL);
