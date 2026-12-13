@@ -440,8 +440,8 @@ impl Owner {
         }
         self.qualify(runtime, authority, link)?;
         // The firmware START receipt, beacon publication and VDEV_UP have
-        // all joined. Commit discovery under the same Core transaction
-        // before opening the original shared AP data gate.
+        // all joined. Commit discovery and the original shared AP data
+        // gate together under the same Core transaction.
         let ticket = self
             .transaction
             .completion_ticket(link)
@@ -453,9 +453,9 @@ impl Owner {
                 .map_err(Failure::Dispatch);
         }
         if let Some(start) = self.start {
-            start
-                .commit(authority.registry, authority.rf, link, now_ms())
-                .map_err(Failure::Dispatch)?;
+            return start
+                .complete(authority.registry, authority.rf, link, now_ms())
+                .map_err(Failure::Dispatch);
         }
         self.transaction.complete(link).map_err(Failure::State)
     }

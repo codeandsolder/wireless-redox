@@ -194,13 +194,13 @@ fn start(
     assert!(!link.data_allowed());
     assert_eq!(check(reg.live_link(binding.inventory()))?, original);
     assert_eq!(binding.validate(reg, rf, link, 2), Err(Error::BUSY));
-    assert_eq!(pending.commit(reg, rf, link, 2), Err(Error::BUSY));
+    assert_eq!(pending.complete(reg, rf, link, 2).err(), Some(Error::BUSY));
     assert_eq!(check(pending.validate(reg, rf, link, 2))?, grant);
     check(pending.publish(reg, rf, link, 3))?;
     assert_eq!(check(reg.live_link(binding.inventory()))?, original);
     assert_eq!(pending.rollback(reg, link), Err(Error::BUSY));
-    check(pending.commit(reg, rf, link, 3))?;
-    check(link.complete(pending.ticket(), Outcome::Applied))?;
+    check(pending.complete(reg, rf, link, 3))?;
+    assert_eq!(pending.complete(reg, rf, link, 3).err(), Some(Error::STALE));
     assert_eq!(
         check(reg.live_link(binding.inventory()))?.channel,
         Some(wireless_cfg80211::runtime::station::channel_use(grant))
@@ -1034,8 +1034,8 @@ fn published_ap_start_cannot_commit_revoked_grant_or_release_staged_capacity() -
     check(pending.publish(&reg, &mut rf, link, 3))?;
     check(rf.revoke(grant.ticket, 4))?;
     assert_eq!(
-        pending.commit(&mut reg, &mut rf, link, 5),
-        Err(Error::STALE)
+        pending.complete(&mut reg, &mut rf, link, 5).err(),
+        Some(Error::STALE)
     );
     assert_eq!(pending.rollback(&mut reg, link), Err(Error::BUSY));
     assert_eq!(check(reg.live_link(id))?.channel, None);
