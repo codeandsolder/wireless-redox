@@ -400,7 +400,7 @@ impl Data {
             .bsses
             .iter_mut()
             .flatten()
-            .find(|bss| bss.id() == id)
+            .find(|bss| bss.id() == id && !bss.closed())
             .ok_or(Failure::Kernel(ENODEV))?
             .attach_group(&mut self.radio)
     }
@@ -421,7 +421,7 @@ impl Data {
             .bsses
             .iter()
             .flatten()
-            .find(|bss| bss.id() == id)
+            .find(|bss| bss.id() == id && !bss.closed())
             .ok_or(Failure::Kernel(ENODEV))?;
         if self
             .accounting
@@ -467,7 +467,7 @@ impl Data {
             .bsses
             .iter()
             .flatten()
-            .find(|bss| bss.target() == peer.control.target())
+            .find(|bss| bss.target() == peer.control.target() && !bss.closed())
             .ok_or(Failure::Kernel(ENODEV))?;
         peer.attach(bss, &mut self.radio)
     }

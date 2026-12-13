@@ -71,9 +71,9 @@ pub(super) use interfaces::HostWorker;
 pub(super) fn join_hosts(worker: &Arc<HostWorker>) -> Result {
     HostWorker::close_join(worker).map_err(|error| Error::from_errno(error.linux()))
 }
-pub(super) fn retire_hosts(worker: &HostWorker) -> Result {
+pub(super) fn retire_hosts(worker: &HostWorker, proof: &DevicesDrained<'_>) -> Result {
     worker
-        .retire_fenced()
+        .retire_fenced(proof)
         .map_err(|error| Error::from_errno(error.linux()))
 }
 use wireless_mac80211::{runtime::tx as mac, tx_scheduler::Ac};
@@ -154,6 +154,45 @@ impl Device {
 
     fn has_bss(&self, id: InterfaceId) -> bool {
         self.data.as_deref().is_some_and(|data| data.has_bss(id))
+    }
+
+    /// Resolve the original registered host and published legacy link at
+    /// the same Core transaction as the first physical VDEV reservation.
+    #[inline(never)]
+    fn reserve_bss(
+        &mut self,
+        runtime: &hif_start::Runtime<'_, Protocol>,
+        registry: &Registry<'_, Published>,
+        socket: dispatch::Socket,
+        target: Target,
+        rts_threshold: u32,
+    ) -> core::result::Result<(), super::ap_control::Failure> {
+        use super::ap_control::Failure;
+        use wireless_cfg80211::inventory::LinkNumber;
+        if self.closed || !self.member.open() || self.id != Some(target.id().wiphy()) {
+            return Err(Failure::Dispatch(dispatch::Error::NO_DEVICE));
+        }
+        let host = self
+            .interfaces()
+            .and_then(|interfaces| interfaces.host(target.id()))
+            .map_err(Failure::Dispatch)?;
+        let link = registry
+            .resolve_link(target.id(), LinkNumber::Legacy)
+            .map_err(dispatch::Error::from)
+            .map_err(Failure::Dispatch)?;
+        self.data
+            .as_deref_mut()
+            .ok_or(Failure::Kernel(ENODEV))?
+            .reserve_bss(
+                runtime,
+                registry,
+                socket,
+                target,
+                link,
+                self.profile.radio_id(),
+                host,
+                rts_threshold,
+            )
     }
 
     fn host_up(&mut self, registry: &mut Registry<'_, Published>, id: InterfaceId) -> DResult<()> {
@@ -1012,7 +1051,6 @@ impl<B: Backend> kernel::Module for Module<B> {
 mod ap_composition {
     use super::*;
     use wireless_ath12k::peer::Single;
-    use wireless_cfg80211::inventory::{LinkId, Physical};
 
     type Failure = super::super::ap_control::Failure;
     type Outcome<T> = core::result::Result<T, Failure>;
@@ -1020,16 +1058,13 @@ mod ap_composition {
 
     #[used]
     static RESERVE_BSS: fn(
-        &mut data::Data,
+        &mut Device,
         &Runtime<'_>,
         &Registry<'_, Published>,
         dispatch::Socket,
         Target,
-        LinkId,
-        Physical,
-        Host,
         u32,
-    ) -> Outcome<()> = data::Data::reserve_bss::<Protocol, Published>;
+    ) -> Outcome<()> = Device::reserve_bss;
 
     #[used]
     static PROVISION_BSS: fn(

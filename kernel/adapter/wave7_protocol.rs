@@ -262,7 +262,7 @@ impl Member {
         }
         if let Some(worker) = self
             .sink
-            .with_retained_owner(Device::host_worker)
+            .with_retained_owner(|device| device.host_worker())
             .map_err(|error| Error::from_errno(error.linux()))?
             .flatten()
         {
@@ -343,11 +343,11 @@ impl Member {
         }
         if let Some(worker) = self
             .sink
-            .with_retained_owner(Device::host_worker)
+            .with_retained_owner(|device| device.host_worker())
             .map_err(|error| Error::from_errno(error.linux()))?
             .flatten()
         {
-            super::wave7_native::retire_hosts(&worker)?;
+            super::wave7_native::retire_hosts(&worker, proof)?;
         }
         self.physical.returned()?;
         self.sink

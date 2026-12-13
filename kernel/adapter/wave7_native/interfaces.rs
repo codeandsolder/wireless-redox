@@ -689,8 +689,14 @@ impl HostWorker {
         Ok(())
     }
 
-    pub(super) fn retire_fenced(&self) -> DResult<()> {
-        if self.cursor.lock().is_some() {
+    pub(super) fn retire_fenced(
+        &self,
+        proof: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> DResult<()> {
+        if self.member.open() || !proof.quiesced().contains(self.member.boot()) {
+            return Err(dispatch::Error::STALE);
+        }
+        if *self.open.lock() || self.cursor.lock().is_some() {
             return Err(dispatch::Error::BUSY);
         }
         let empty = self.core.inspect_retained(self.id, |device, _| {
