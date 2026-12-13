@@ -803,19 +803,21 @@ impl Pair {
         mut done: [bool; 2],
     ) -> Result<PairProgress, PairFailure<O::Error>> {
         // Both notifications remain pending until both host operations finish.
-        let Some(samples) = self.observe(ops)? else {
-            return Ok(PairProgress::Pending);
-        };
-        for sample in samples {
-            if sample.state() != State::Pending(stage) {
-                return Err(PairFailure::Protocol);
-            }
-        }
         let serial = NonZeroU64::new(self.serial).ok_or(PairFailure::Protocol)?;
         let deadline_ns = self.deadline_ns.ok_or(PairFailure::Protocol)?;
         for (index, complete) in done.iter_mut().enumerate() {
             if !*complete {
-                self.clock(ops)?;
+                // A host operation can outlast the previous observation.
+                // Recheck both original mailboxes before invoking its peer.
+                let Some(samples) = self.observe(ops)? else {
+                    break;
+                };
+                if samples
+                    .iter()
+                    .any(|sample| sample.state() != State::Pending(stage))
+                {
+                    return Err(PairFailure::Protocol);
+                }
                 *complete = ops
                     .host_stage(&StagePermit {
                         setup: self.members[index],

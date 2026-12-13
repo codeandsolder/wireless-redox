@@ -20,6 +20,7 @@ pub struct Firmware {
     pub start_attempts: Vec<Start>,
     pub unstable: [bool; 2],
     pub unstable_after_host: [bool; 2],
+    pub request_after_host: Option<(usize, usize, u32)>,
     pub now_ns: u64,
     pub host_delay_ns: u64,
     pub ack_delay_ns: u64,
@@ -38,6 +39,7 @@ impl Firmware {
             start_attempts: Vec::new(),
             unstable: [false; 2],
             unstable_after_host: [false; 2],
+            request_after_host: None,
             now_ns: 0,
             host_delay_ns: 0,
             ack_delay_ns: 0,
@@ -126,6 +128,11 @@ impl PairOps for Firmware {
             .ok_or("clock overflow")?;
         if self.unstable_after_host[index] {
             self.unstable[index] = true;
+        }
+        if let Some((after, member, request)) = self.request_after_host {
+            if after == index {
+                self.request(member, request);
+            }
         }
         Ok(self.host_done[index])
     }
