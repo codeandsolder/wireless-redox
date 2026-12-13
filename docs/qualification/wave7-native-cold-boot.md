@@ -977,3 +977,22 @@ The complete sealed trial is under the coordinator admission
 `admissions/wave7-successor-physical-20261213-0744/trial.sha256` on Asus.
 See [#404 physical report](https://github.com/codeandsolder/wireless-redox/issues/404#issuecomment-7668429979)
 and [#354 handoff](https://github.com/codeandsolder/wireless-redox/issues/354#issuecomment-7668431574).
+
+### Exact stock recovery of the paired-suspend trial
+
+The operator subsequently cold-restored stock boot
+`d391ad56-eccf-41d9-82af-19bac1fc083e`. The first early read-only
+stock snapshot correctly rejected uncommitted bootfail; the normal
+stock service subsequently committed bootfail=0 and both MLO AP links
+became ready. Do not write bootfail manually to force admission.
+The fresh complete stock snapshot matched the original baseline,
+including kernel/root/config/module/firmware and both radio identities.
+The original raw environment and the complete 265027584-byte acerdata
+partition were verified after bounded staging-extent cleanup. Original
+partition SHA256 `258d5a30be59639a2a3bf46ce538ede57d1c6b781ce62daed789ceda91384da6`;
+zero bad blocks and uncorrectable ECC errors, corrected_bits=90.
+Original stock SSH trust was restored and strict same-boot management
+rechecked after cleanup. All restoration and cleanup seals verified;
+recovery hold and exclusive lease released at 07:57 UTC, 2026-12-13.
+The sealed final recovery evidence is beside the trial at
+`stock-recovery/recovery.sha256`. The staged FIT is no longer present.
