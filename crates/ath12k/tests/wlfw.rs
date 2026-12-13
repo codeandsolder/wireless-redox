@@ -1076,7 +1076,10 @@ fn paired_retirement_publishes_both_actual_off_commands_before_receiving() -> Re
         |member, origin| fixture.borrow_mut().publish(member, origin, true),
         |member, origin| fixture.borrow_mut().acknowledge(member, origin, true),
     ))?;
-    assert_eq!(off.map(wireless_ath12k::firmware_boot::Off::identity), [ORIGIN, PEER_ORIGIN]);
+    assert_eq!(
+        off.map(wireless_ath12k::firmware_boot::Off::identity),
+        [ORIGIN, PEER_ORIGIN]
+    );
     assert_eq!(pair.receipts(), Some(off));
     assert_eq!(
         check(pair.advance(
@@ -1111,7 +1114,8 @@ fn paired_retirement_preserves_peer_receipt_after_rejected_off_without_resending
     assert_eq!(pair.receipts(), None);
     assert_eq!(pair.acknowledgement(0), None);
     assert_eq!(
-        pair.acknowledgement(1).map(wireless_ath12k::firmware_boot::Off::identity),
+        pair.acknowledgement(1)
+            .map(wireless_ath12k::firmware_boot::Off::identity),
         Some(PEER_ORIGIN)
     );
     assert_eq!(
@@ -1150,4 +1154,17 @@ fn paired_retirement_uncertain_second_publication_never_manufactures_receipts() 
         Err(PairedStopError::Incomplete)
     );
     Ok(())
+}
+
+#[test]
+fn paired_retirement_requires_distinct_physical_devices_and_endpoints() {
+    use wireless_ath12k::wlfw::PairedStop;
+    let mut peer = PEER_ORIGIN;
+    peer.boot.device = ORIGIN.boot.device;
+    peer.boot.generation = ORIGIN.boot.generation.saturating_add(1);
+    assert!(PairedStop::new([(ORIGIN, Chip::Ipq5332), (peer, Chip::Qcn6432)]).is_none());
+    peer = PEER_ORIGIN;
+    peer.endpoint = ORIGIN.endpoint;
+    assert!(PairedStop::new([(ORIGIN, Chip::Ipq5332), (peer, Chip::Qcn6432)]).is_none());
+    assert!(PairedStop::new([(ORIGIN, Chip::Ipq5332), (PEER_ORIGIN, Chip::Qcn6432)]).is_some());
 }

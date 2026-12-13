@@ -189,10 +189,10 @@ pub struct PairedStop {
 
 impl PairedStop {
     /// Bind two distinct, original service incarnations and device boots.
-    #[must_use]
+    #[must_use = "retain the exact original pair before publishing OFF"]
     pub fn new(members: [(Identity, crate::ce_hw::Chip); 2]) -> Option<Self> {
         let [left, right] = members.map(|(origin, _)| origin);
-        if left.boot == right.boot || left.endpoint == right.endpoint {
+        if left.boot.device == right.boot.device || left.endpoint == right.endpoint {
             return None;
         }
         Some(Self {
@@ -203,13 +203,13 @@ impl PairedStop {
     }
 
     /// Whether publication has been attempted, even if delivery was uncertain.
-    #[must_use]
+    #[must_use = "never repeat an uncertain OFF publication"]
     pub const fn started(&self) -> bool {
         self.started
     }
 
     /// Both original OFF acknowledgements; partial retirement is not a pair.
-    #[must_use]
+    #[must_use = "require both original firmware acknowledgements"]
     pub const fn receipts(&self) -> Option<[firmware_boot::Off; 2]> {
         match self.off {
             [Some(left), Some(right)] => Some([left, right]),
@@ -218,7 +218,7 @@ impl PairedStop {
     }
 
     /// One member's retained acknowledgement, including after a peer failure.
-    #[must_use]
+    #[must_use = "preserve an original partial acknowledgement"]
     pub fn acknowledgement(&self, member: usize) -> Option<firmware_boot::Off> {
         self.off.get(member).copied().flatten()
     }

@@ -1457,4 +1457,3 @@ impl<B: AsRef<[u8]>> Boot<B> {
         Ok(())
     }
 }
-
