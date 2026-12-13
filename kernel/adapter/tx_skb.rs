@@ -930,7 +930,6 @@ pub(crate) fn complete<M: Copy>(
             let completion = terminal.completion();
             let aggregate = segment.extension().aggregate.clone();
             let index = segment.index();
-            let completion = terminal.completion();
             drop(segment.extension_mut().extension.take());
             let result = {
                 let mut state = aggregate.state.lock();

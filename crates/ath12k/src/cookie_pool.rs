@@ -37,6 +37,8 @@ pub enum Error {
     OwnerUnavailable,
     /// Caller output already contains an owner.
     OccupiedOutput,
+    /// A terminal consumer returned its original owner without accepting it.
+    RetirementRejected,
     /// Pool has been retired and cannot accept work.
     Inactive,
 }
@@ -494,13 +496,18 @@ impl<T, S: Storage<T>> Pool<T, S> {
     ///
     /// # Errors
     /// Rejects a fence from another boot without changing any owner.
-    pub fn drain_all(&mut self, proof: &Quiesced, mut retire: impl FnMut(T)) -> Result<(), Error> {
+    /// A rejected handoff restores the original slot, preserves the
+    /// accepted prefix, and stops without reopening the retired pool.
+    pub fn drain_all(
+        &mut self,
+        proof: &Quiesced,
+        mut retire: impl FnMut(T) -> Result<(), T>,
+    ) -> Result<(), Error> {
         if !proof.contains(self.boot) {
             return Err(Error::WrongBoot);
         }
         self.retired = true;
-        self.drain_slots(&mut retire);
-        Ok(())
+        self.drain_slots(&mut retire)
     }
 
     /// Drain an exclusive subengine's dedicated pool after its complete
@@ -514,16 +521,44 @@ impl<T, S: Storage<T>> Pool<T, S> {
         if self.retired {
             return Err(Error::Inactive);
         }
-        self.drain_slots(&mut retire);
-        Ok(())
+        self.drain_slots(&mut |owner| {
+            retire(owner);
+            Ok(())
+        })
     }
 
-    fn drain_slots(&mut self, retire: &mut impl FnMut(T)) {
+    fn drain_slots(&mut self, retire: &mut impl FnMut(T) -> Result<(), T>) -> Result<(), Error> {
         for index in 0..self.slots.as_ref().len() {
-            if let Some(owner) = self.take_slot(index) {
-                retire(owner);
+            let state = replace(
+                &mut self.slots.as_mut()[index].state,
+                State::Free { next: None },
+            );
+            let (serial, owner, published) = match state {
+                State::Prepared { serial, owner } => (serial, owner, false),
+                State::Published { serial, owner } => {
+                    (serial, ManuallyDrop::into_inner(owner), true)
+                }
+                State::Free { .. } => {
+                    self.slots.as_mut()[index].state = state;
+                    continue;
+                }
+            };
+            match retire(owner) {
+                Ok(()) => self.append_free(index),
+                Err(owner) => {
+                    self.slots.as_mut()[index].state = if published {
+                        State::Published {
+                            serial,
+                            owner: ManuallyDrop::new(owner),
+                        }
+                    } else {
+                        State::Prepared { serial, owner }
+                    };
+                    return Err(Error::RetirementRejected);
+                }
             }
         }
+        Ok(())
     }
 }
 

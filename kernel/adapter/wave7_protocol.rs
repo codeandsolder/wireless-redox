@@ -195,12 +195,17 @@ impl datapath::Sink<tx_skb::Owner<Infallible>> for Protocol {
         false
     }
 
-    fn tx_retired(&self, result: completions::TxResult<tx_skb::Owner<Infallible>>) {
+    fn tx_retired(
+        &self,
+        result: completions::TxResult<tx_skb::Owner<Infallible>>,
+    ) -> core::result::Result<(), wireless_ath12k::tx_owner::Retirement<tx_skb::Owner<Infallible>>>
+    {
         match result {
             Ok(retired) => Self::impossible(retired.owner),
             Err(reason) => {
                 pr_err!("Wave7 unowned TX completion: {:?}\n", reason);
                 self.0.halt();
+                Ok(())
             }
         }
     }
@@ -212,7 +217,11 @@ impl datapath::Sink<tx_skb::Owner<Infallible>> for Protocol {
         self.0.halt();
     }
 
-    fn tx_aborted(&self, owner: tx_skb::Owner<Infallible>, _: &Quiesced) {
+    fn tx_aborted(
+        &self,
+        owner: tx_skb::Owner<Infallible>,
+        _: &Quiesced,
+    ) -> core::result::Result<(), tx_skb::Owner<Infallible>> {
         Self::impossible(owner)
     }
 

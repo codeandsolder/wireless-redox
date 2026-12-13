@@ -210,60 +210,6 @@ enum StatusDetail {
     Cache(CacheStatusDetail),
 }
 
-/// Read-only activity counters from the Wi-Fi 7 queue statistics status.
-///
-/// Times are raw device clock ticks; no host clock conversion is implied.
-/// The BAR counter is eight bits and must not be used as an unbounded total.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Statistics {
-    /// Last MPDU arrival timestamp.
-    pub last_enqueue: u32,
-    /// Last MPDU forwarding timestamp (not evidence of a new reception).
-    pub last_dequeue: u32,
-    /// Number of processed MPDUs.
-    pub mpdus: u32,
-    /// Number of processed MSDUs.
-    pub msdus: u32,
-    /// Number of received BAR frames, modulo the hardware field width.
-    pub bars: u8,
-    /// Number of detected duplicates.
-    pub duplicates: u16,
-    /// Number of MPDUs currently held in the queue.
-    pub buffered_mpdus: u8,
-    /// Number of MPDUs arriving after the window already advanced.
-    pub late_mpdus: u16,
-}
-
-impl Statistics {
-    fn parse(payload: &[u8]) -> Result<Self, Error> {
-        let read = |offset: usize| {
-            let word = payload
-                .get(offset..offset + 4)
-                .and_then(|bytes| bytes.first_chunk::<4>())
-                .ok_or(Error::TruncatedStatus)?;
-            Ok::<_, Error>(u32::from_le_bytes(*word))
-        };
-        // Full packed wifi7/hal_desc.h hal_reo_get_queue_stats_status.
-        if payload.len() < 104 {
-            return Err(Error::TruncatedStatus);
-        }
-        let info1 = read(72)?.to_le_bytes();
-        let info2 = read(76)?.to_le_bytes();
-        let info3 = read(80)?.to_le_bytes();
-        let info4 = read(96)?.to_le_bytes();
-        Ok(Self {
-            last_enqueue: read(28)?,
-            last_dequeue: read(32)?,
-            mpdus: read(84)?,
-            msdus: read(88)?,
-            bars: info3[3],
-            duplicates: u16::from_le_bytes([info2[2], info2[3]]),
-            buffered_mpdus: info1[0] & 0x7f,
-            late_mpdus: u16::from_le_bytes([info4[0], info4[1]]) & 0x0fff,
-        })
-    }
-}
-
 /// A status decoded from the payload of a Wi-Fi 7 HAL status TLV.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Status {

@@ -556,12 +556,20 @@ impl<T> Tx<T> {
         Ok(retired)
     }
 
-    pub(crate) fn drain(&mut self, proof: &Quiesced, mut retire: impl FnMut(T)) -> Result {
+    pub(crate) fn drain(
+        &mut self,
+        proof: &Quiesced,
+        mut retire: impl FnMut(T) -> core::result::Result<(), T>,
+    ) -> Result {
         if !proof.contains(self.boot()) {
             return Err(EINVAL);
         }
         for pool in &mut self.pools {
-            pool.drain_all(proof, &mut retire).map_err(|_| EINVAL)?;
+            pool.drain_all(proof, &mut retire)
+                .map_err(|reason| match reason {
+                    cookie_pool::Error::RetirementRejected => EIO,
+                    _ => EINVAL,
+                })?;
         }
         Ok(())
     }

@@ -449,10 +449,17 @@ impl Pools {
 /// outside that lock. Fault only schedules recovery and never joins it.
 pub(crate) trait Sink<T>: Send + Sync + 'static {
     fn tx_eligible(&self, owner: &T) -> bool;
-    fn tx_retired(&self, result: TxResult<T>);
+    /// A rejected terminal handoff returns the exact detached owner to
+    /// the original completion ring; the rest of the batch is retained.
+    fn tx_retired(
+        &self,
+        result: TxResult<T>,
+    ) -> core::result::Result<(), wireless_ath12k::tx_owner::Retirement<T>>;
     fn tx_notification(&self, completion: wbm::Completion);
     fn tx_invalid(&self, completion: wbm::Completion, reason: cookie::Error);
-    fn tx_aborted(&self, owner: T, proof: &Quiesced);
+    /// A rejected fenced handoff returns the owner to its original pool
+    /// slot. This does not reopen a retired cookie epoch.
+    fn tx_aborted(&self, owner: T, proof: &Quiesced) -> core::result::Result<(), T>;
     fn rx(&self, packet: rx_msdu::Packet<'_, RxPacket>, metadata: rx_compact::Metadata);
     fn rx_rejected(&self, failure: rx_poll::Failure<Error>);
     fn fragment(&self, input: rx_fragment::Input<RxPacket>) -> Option<ReturnRequest>;
@@ -1225,12 +1232,10 @@ impl ProducerPause {
     ) -> Result<bool> {
         let radio = self.recovering_radio(radios, permit)?;
         for ring in &radio.tx_rings {
-            let retired = with(ring, |ring| {
-                ring.take_recovery_retirement(permit)
+            if with(ring, |ring| {
+                ring.retire_recovery_next(permit, |retired| radio.sink.tx_retired(retired))
                     .map_err(recovery_access_error)
-            })?;
-            if let Some(retired) = retired {
-                radio.sink.tx_retired(retired);
+            })? {
                 return Ok(true);
             }
         }
@@ -1831,8 +1836,11 @@ impl<T, S: Sink<T>> exception::Io for Access<'_, T, S> {
 }
 
 impl<T, S: Sink<T>> TxSink<T> for Access<'_, T, S> {
-    fn retire(&mut self, result: TxResult<T>) {
-        self.0.sink.tx_retired(result);
+    fn retire(
+        &mut self,
+        result: TxResult<T>,
+    ) -> core::result::Result<(), wireless_ath12k::tx_owner::Retirement<T>> {
+        self.0.sink.tx_retired(result)
     }
     fn notification(&mut self, completion: wbm::Completion) {
         self.0.sink.tx_notification(completion);

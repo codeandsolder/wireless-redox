@@ -711,7 +711,13 @@ mod startup_codegen {
         fn tx_eligible(&self, _: &super::tx_skb::Owner<()>) -> bool {
             true
         }
-        fn tx_retired(&self, _: super::completions::TxResult<super::tx_skb::Owner<()>>) {}
+        fn tx_retired(
+            &self,
+            _: super::completions::TxResult<super::tx_skb::Owner<()>>,
+        ) -> core::result::Result<(), wireless_ath12k::tx_owner::Retirement<super::tx_skb::Owner<()>>>
+        {
+            Ok(())
+        }
         fn tx_notification(&self, _: wireless_ath12k::wbm::Completion) {}
         fn tx_invalid(
             &self,
@@ -723,7 +729,8 @@ mod startup_codegen {
             &self,
             _: super::tx_skb::Owner<()>,
             _: &wireless_ath12k::platform_lifecycle::Quiesced,
-        ) {
+        ) -> core::result::Result<(), super::tx_skb::Owner<()>> {
+            Ok(())
         }
         fn rx(
             &self,

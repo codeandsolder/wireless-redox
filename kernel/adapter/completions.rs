@@ -330,7 +330,8 @@ impl RxRing {
 pub(super) type TxResult<T> = core::result::Result<tx_owner::Retirement<T>, cookie_pool::Error>;
 
 pub(crate) trait TxSink<T> {
-    fn retire(&mut self, outcome: TxResult<T>);
+    fn retire(&mut self, outcome: TxResult<T>)
+    -> core::result::Result<(), tx_owner::Retirement<T>>;
     fn notification(&mut self, completion: wbm::Completion);
     fn invalid(&mut self, completion: wbm::Completion, reason: wireless_ath12k::cookie::Error);
 }
@@ -378,15 +379,20 @@ impl<T> TxRing<T> {
             .restore(&mut self.worker, permit, group_ready_ns, mapping)
     }
 
-    /// Transfer one already-detached terminal packet to its actual
-    /// upper owner, outside the completion-ring lock. An empty result
-    /// is not proof of global TX pool reconciliation.
-    pub(crate) fn take_recovery_retirement(
+    /// Transfer one already-detached terminal packet to its actual upper
+    /// owner, outside the IRQ-save lock. A rejected transfer stays in the
+    /// original ring slot, and an empty result is not global reconciliation.
+    pub(crate) fn retire_recovery_next(
         &mut self,
         permit: &StagePermit,
-    ) -> RecoveryResult<Option<TxResult<T>>> {
+        retire: impl FnOnce(TxResult<T>) -> core::result::Result<(), tx_owner::Retirement<T>>,
+    ) -> RecoveryResult<bool> {
         self.recovery.check(&self.worker, permit)?;
-        Ok(self.retired.iter_mut().find_map(Option::take))
+        let Some(slot) = self.retired.iter_mut().find(|slot| slot.is_some()) else {
+            return Ok(false);
+        };
+        tx_owner::handoff(slot, retire).map_err(|_| restore::Error::Ownership)?;
+        Ok(true)
     }
 
     /// Join the local old completion namespace after all detached
@@ -445,6 +451,11 @@ impl<T> TxRing<T> {
 
     /// TX completion processing is independent of the RX/NAPI packet budget.
     pub(crate) fn poll(&mut self, limit: u32, sink: &mut impl TxAccess<T>) -> Result<Report> {
+        // A previous failed handoff belongs to recovery. Do not overwrite
+        // the retained original slots by accepting another hardware batch.
+        if self.retired.iter().any(Option::is_some) {
+            return Err(EIO);
+        }
         let worker = self.worker.as_mut().ok_or(EINVAL)?;
         if worker.boot() != sink.boot() {
             return Err(EINVAL);
@@ -481,14 +492,12 @@ impl<T> TxRing<T> {
                 &mut self.retired.as_mut_slice()[..copied],
             )?;
             completed += u32::try_from(count).map_err(|_| EOVERFLOW)?;
-            for result in self.retired.as_mut_slice()[..copied]
-                .iter_mut()
-                .filter_map(Option::take)
-            {
-                if result.is_err() {
+            for slot in &mut self.retired.as_mut_slice()[..copied] {
+                if tx_owner::handoff(slot, |result| sink.retire(result)).map_err(|_| EIO)?
+                    == tx_owner::Handoff::Invalid
+                {
                     invalid += 1;
                 }
-                sink.retire(result);
             }
             fault = report.fault;
             if fault.is_some() || copied == 0 {
@@ -507,15 +516,15 @@ impl<T> TxRing<T> {
     pub(crate) fn drain(
         &mut self,
         proof: &Quiesced,
-        mut retire: impl FnMut(TxResult<T>),
+        mut retire: impl FnMut(TxResult<T>) -> core::result::Result<(), tx_owner::Retirement<T>>,
     ) -> Result {
         if !proof.contains(self.directory.boot()) {
             return Err(EINVAL);
         }
         // A partial claim may have detached a packet before reporting an
         // error. Deliver every terminal owner exactly once.
-        for result in self.retired.iter_mut().filter_map(Option::take) {
-            retire(result);
+        for slot in self.retired.iter_mut() {
+            tx_owner::handoff(slot, &mut retire).map_err(|_| EIO)?;
         }
         self.records.as_mut_slice().fill_with(|| None);
         self.terminals.as_mut_slice().fill_with(|| None);
@@ -523,6 +532,9 @@ impl<T> TxRing<T> {
     }
 
     pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if self.retired.iter().any(Option::is_some) {
+            return Err(EBUSY);
+        }
         release(&mut self.worker, proof)
     }
 }

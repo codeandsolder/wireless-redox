@@ -15,7 +15,13 @@ impl super::datapath::Sink<super::tx_skb::Owner<super::wave7_datapath::DataCharg
     fn tx_retired(
         &self,
         _: super::completions::TxResult<super::tx_skb::Owner<super::wave7_datapath::DataCharge>>,
-    ) {
+    ) -> core::result::Result<
+        (),
+        wireless_ath12k::tx_owner::Retirement<
+            super::tx_skb::Owner<super::wave7_datapath::DataCharge>,
+        >,
+    > {
+        Ok(())
     }
     fn tx_notification(&self, _: wireless_ath12k::wbm::Completion) {}
     fn tx_invalid(&self, _: wireless_ath12k::wbm::Completion, _: wireless_ath12k::cookie::Error) {}
@@ -23,7 +29,8 @@ impl super::datapath::Sink<super::tx_skb::Owner<super::wave7_datapath::DataCharg
         &self,
         _: super::tx_skb::Owner<super::wave7_datapath::DataCharge>,
         _: &wireless_ath12k::platform_lifecycle::Quiesced,
-    ) {
+    ) -> core::result::Result<(), super::tx_skb::Owner<super::wave7_datapath::DataCharge>> {
+        Ok(())
     }
     fn rx(
         &self,
