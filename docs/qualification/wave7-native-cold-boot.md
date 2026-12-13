@@ -820,8 +820,10 @@ the temporary counter and restores `bootcmd=bootipq`. A failed NAND
 read, CRC, returned bootm, invalid counter or failed save cannot launch
 a diagnostic from that failure path and takes the stock fallback.
 The saved boot selection is verified during arm; the bounded command
-is tested offline, and physical qualification of consecutive diagnostic
-boots remains separate. No diagnostic Linux NAND write is needed.
+is tested offline. The count-two path has also passed physical consecutive
+diagnostic boots, including the final automatic return to stock (see
+below). Larger counts remain offline-tested only. No diagnostic Linux
+NAND write is needed.
 The original hold and lease cover the entire batch, including inactive
 intervals; maintain or reacquire the same issue's lease as appropriate.
 Every exposed iteration requires a newly witnessed full cold power
@@ -841,7 +843,7 @@ returns to stock; unused diagnostic boots can be consumed without
 insertion. Verify exact original raw environment, stock identity and
 bounded NAND cleanup once when leaving the batch. Never clear a hold
 between exposed diagnostic boots. Do not select more boots than the
-operator can recover from; the first physical batch uses two.
+operator can recover from; two is the physically qualified batch size.
 
 Use the stage's stock snapshot for the existing observation and
 one-shot start transaction. If a separate diagnostic SSH key is
@@ -1104,7 +1106,7 @@ recovery hold and exclusive lease released at 07:57 UTC, 2026-12-13.
 The sealed final recovery evidence is beside the trial at
 `stock-recovery/recovery.sha256`. The staged FIT is no longer present.
 
-### Next distinct powered diagnostic
+### Paired MLO teardown and two-boot diagnostic batch
 
 The fourth-ABI successor 8193241d0efc86b4fc21deb3ab06c0237c9a1b1d
 adds the stock-derived paired MLO teardown before suspend and a pair-wide
@@ -1119,7 +1121,45 @@ stock observation reproduces the complete prior stock identity and
 boot d391ad56-eccf-41d9-82af-19bac1fc083e. The exact previous flash_erase
 recovery binary is still available. Evidence under
 `admissions/wave7-mlo-teardown-preflight-20261213-34f9/`. This is a new
-powered diagnostic, not an AP-capable coldboot replacement. Stage/arm
-only with an available physical operator and the canonical hold/lease;
-obtain a new cold power witness before exposure, then independently
-cold-restore stock. No new physical exposure has occurred.
+powered diagnostic, not an AP-capable coldboot replacement.
+
+On 13 December 2026 the exact staged FIT and complete NAND partition
+were verified, and the count-two environment armed. The operator cold
+cycled directly into `20edef75-bc30-4c79-9a58-f64772bfe716`; exact kernel,
+FIT payload, read-only sysfs, offline remoteprocs and persisted counter=1
+were verified before insertion. The exact linked successor was inserted
+once, with independent same-boot diagnostic capture after EBUSY.
+Both original MLO teardown serial-14 and suspend serial-15 ACKs were
+correlated. Both members passed DMAC/PMAC/WSIB preflight at
+162.836–163.132 s. Member 0 passed its individual gate recheck and WLAN
+OFF returned its receipt at 163.429874 s; member 1 PMAC reopened from
+0x1c00 to 0xc00 at 163.780503 s. Member 1 OFF was withheld (attempted
+[true, false]); original epoch retained. The surviving member WSI
+sample was status0=0, mask0=63, mask1=2, status1=0. The value 2 is a mask,
+not a pending WSI event. Correlated teardown and suspend plus the
+pair-wide gate precheck do not provide persistent physical exclusion.
+This narrows the loss interval but does not prove its firmware cause.
+Do not repeat the same diagnostic or reassert the lost gate.
+
+The second operator cold cycle directly booted the same admitted FIT
+at `3ef828cc-e38f-4ce1-9a5a-200c46b55bd7`, with no intervening stock
+boot. The fresh unexposed receipt binds the previous observation.
+The last launch restored all 22 original environment variables and
+removed the temporary counter before entering Linux. The raw
+APPSBLENV hash temporarily differed because U-Boot sorted the bootfail
+entry into key order instead of leaving it last; both CRCs were valid,
+all values, zero padding and the erased unused half were identical.
+No distinct qualified successor was available, so this second boot
+was left unexposed. The third operator cold cycle returned directly
+to stock `55649545-9616-4c98-9be2-84e4c859fa86`. After the ordinary
+stock boot-success commit, bootfail=0, both MLO AP links and original
+stock identity verified. The exact original raw APPSBLENV SHA256
+`72d3b3741cfc1b6fa9615f2806840a196acf108046cb202187b68ff862ec9641`
+and original strict SSH trust were restored. Do not write bootfail
+manually or treat sorted variable equality as final raw restoration.
+Evidence is under the above admission: `batch-stage`, `batch-arm`,
+`batch-first/start/diagnostic/diagnostic.sha256`,
+`batch-second/second-boot.sha256`, and
+`batch-restock/restored/restoration.sha256`. Complete bounded NAND
+cleanup and hold release must separately pass before another issue
+uses the board.
