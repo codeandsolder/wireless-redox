@@ -691,3 +691,74 @@ fn unstable_between_members_defers_peer_without_repeating_completed_work() -> Re
     );
     Ok(())
 }
+
+#[test]
+fn upper_command_topology_remains_closed_until_both_final_acks() -> Result<(), String> {
+    let (mut pair, mut fw) = pair()?;
+    fw.command_admission = Some(
+        fw.members
+            .map(|member| recovery::CommandAdmission::new(member.boot())),
+    );
+    let mut previous = None;
+    for _ in 0..2 {
+        assert!(
+            fw.command_admission
+                .as_ref()
+                .ok_or("missing gates")?
+                .iter()
+                .all(recovery::CommandAdmission::open)
+        );
+        fw.request(0, 8);
+        assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Started);
+        for stage in [
+            Stage::PreReset,
+            Stage::PostResetStart,
+            Stage::PostResetComplete,
+        ] {
+            for member in 0..2 {
+                fw.words[member][8..12].fill(0);
+                fw.request(member, stage as u32);
+            }
+            assert_eq!(
+                advance(&mut pair, &mut fw)?,
+                PairProgress::StageReady(stage)
+            );
+            fw.host_done = [true, false];
+            assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+            for gate in fw.command_admission.as_mut().ok_or("missing gates")? {
+                assert!(!gate.open());
+                if let Some(stale) = previous {
+                    assert_eq!(gate.resume(stale), Err(Error::Ownership));
+                    assert!(!gate.open());
+                }
+            }
+            fw.host_done[1] = true;
+            assert_eq!(
+                advance(&mut pair, &mut fw)?,
+                PairProgress::Acknowledged(stage)
+            );
+        }
+        // One firmware final ACK is not sufficient to reopen either
+        // original interface/peer namespace.
+        fw.words[0][8..12].fill(0);
+        assert_eq!(advance(&mut pair, &mut fw)?, PairProgress::Pending);
+        assert!(
+            fw.command_admission
+                .as_ref()
+                .ok_or("missing gates")?
+                .iter()
+                .all(|gate| !gate.open())
+        );
+        fw.words[1][8..12].fill(0);
+        let PairProgress::Recovered(completed) = advance(&mut pair, &mut fw)? else {
+            return Err("missing final paired receipt".into());
+        };
+        for gate in fw.command_admission.as_mut().ok_or("missing gates")? {
+            gate.resume(completed).map_err(|e| format!("{e:?}"))?;
+            assert!(gate.open());
+            assert_eq!(gate.resume(completed), Err(Error::Ownership));
+        }
+        previous = Some(completed);
+    }
+    Ok(())
+}

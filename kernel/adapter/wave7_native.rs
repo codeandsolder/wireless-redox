@@ -9,6 +9,7 @@ use core::{
 };
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
+    htt::umac_recovery::{CommandAdmission, Completed, StagePermit},
     platform_lifecycle::{Admission, DevicesDrained, Inventory, MAX_DEVICES},
     qmi_target::TargetResponse,
     transport::BootIdentity,
@@ -135,10 +136,35 @@ pub(crate) struct Device {
     id: Option<WiphyId>,
     data: Option<KBox<data::Data>>,
     interfaces: Option<KBox<interfaces::Interfaces>>,
+    commands: CommandAdmission,
     closed: bool,
 }
 
 impl Device {
+    pub(super) fn pause_commands(&mut self, permit: &StagePermit) -> Result<()> {
+        if self.closed || !self.member.open() {
+            return Err(ENODEV);
+        }
+        self.commands.pause(permit).map_err(|_| EINVAL)
+    }
+
+    pub(super) fn resume_commands(&mut self, receipt: Completed) -> Result<()> {
+        if self.closed || !self.member.open() || !self.commands.completed(receipt) {
+            return Err(ENODEV);
+        }
+        // Linux admin/socket closure is never lost. Its original logical
+        // close is already recorded; only physical owner mutation waits
+        // until paired recovery is complete. Keep the gate closed if
+        // any deferred close fails.
+        self.close_pending_bsses()
+            .map_err(|error| Error::from_errno(error.linux()))?;
+        self.commands.resume(receipt).map_err(|_| EINVAL)
+    }
+
+    fn command_open(&self) -> bool {
+        !self.closed && self.member.open() && self.commands.open()
+    }
+
     fn rf_authority(
         &self,
     ) -> DResult<Option<&super::wireless_core::Rf<super::regulatory_control::NativePolicy>>> {
@@ -185,6 +211,9 @@ impl Device {
         if self.closed || !self.member.open() || self.id != Some(target.id().wiphy()) {
             return Err(Failure::Dispatch(dispatch::Error::NO_DEVICE));
         }
+        if !self.commands.open() {
+            return Err(Failure::Dispatch(dispatch::Error::BUSY));
+        }
         let host = self
             .interfaces()
             .and_then(|interfaces| interfaces.host(target.id()))
@@ -209,7 +238,7 @@ impl Device {
     }
 
     fn host_up(&mut self, registry: &mut Registry<'_, Published>, id: InterfaceId) -> DResult<()> {
-        if self.closed || !self.member.open() || self.has_bss(id) {
+        if !self.command_open() || self.has_bss(id) {
             return Err(dispatch::Error::BUSY);
         }
         self.interfaces_mut()?.up(registry, id)
@@ -221,12 +250,7 @@ impl Device {
         id: InterfaceId,
     ) -> DResult<()> {
         self.interfaces_mut()?.down(registry, id)?;
-        if let Some(data) = self.data.as_deref_mut() {
-            data.close_bss(id)
-                .map_err(data::projection_failure)
-                .map_err(tx::Failure::dispatch)?;
-        }
-        Ok(())
+        self.close_requested_bsses()
     }
 
     fn host_drained(
@@ -259,10 +283,17 @@ impl Device {
     }
 
     fn close_requested_bsses(&mut self) -> DResult<()> {
+        if !self.commands.open() {
+            return Ok(());
+        }
+        self.close_pending_bsses()
+    }
+
+    fn close_pending_bsses(&mut self) -> DResult<()> {
         if let (Some(data), Some(interfaces)) =
             (self.data.as_deref_mut(), self.interfaces.as_deref())
         {
-            data.close_requested(|id| interfaces.closing(id))
+            data.close_requested(|id| interfaces.bss_close_requested(id))
                 .map_err(data::projection_failure)
                 .map_err(tx::Failure::dispatch)?;
         }
@@ -413,6 +444,9 @@ impl pump::Owner<Protocol, Published> for Device {
         target: Target,
         frame: ControlFrame<'a>,
     ) -> DResult<control_port::Transmit<'a, mac::Source>> {
+        if !self.command_open() {
+            return Err(dispatch::Error::BUSY);
+        }
         self.data
             .as_deref()
             .ok_or(dispatch::Error::STALE)?
@@ -428,6 +462,12 @@ impl pump::Owner<Protocol, Published> for Device {
         packet: HostSkb,
         clock: Clock,
     ) -> core::result::Result<Option<NonZeroU64>, Rejected<HostSkb>> {
+        if !self.command_open() {
+            return Err(Rejected {
+                reason: dispatch::Error::BUSY,
+                packet,
+            });
+        }
         let Some(data) = self.data.as_deref_mut() else {
             return Err(Rejected {
                 reason: dispatch::Error::STALE,
@@ -521,6 +561,9 @@ impl Control<Published, RequestBuffer> for Device {
     ) -> DResult<Accepted<Work>> {
         if self.closed || !self.member.open() {
             return Err(dispatch::Error::NO_DEVICE);
+        }
+        if !self.commands.open() {
+            return Err(dispatch::Error::BUSY);
         }
         match request.command().operation {
             dispatch::Operation::NewInterface(id, config) => {
@@ -723,6 +766,7 @@ impl RuntimeUpper for Upper {
             id: None,
             data: None,
             interfaces: None,
+            commands: CommandAdmission::new(self.member.boot()),
             closed: false,
         })
     }
