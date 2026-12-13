@@ -3,10 +3,11 @@ use std::{
     collections::VecDeque,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
 };
+use wireless_ieee80211::fifo::Fifo;
 use wireless_mac80211::telemetry::Clock;
 use wireless_mt7925::{
     descriptor::RxCompletion,
-    inbox::{Fifo, Message},
+    inbox::Message,
     mcu::{Command, Destination, LegacyKind, Operation, Response},
     mcu_rx::{self, Boundary, Origin, Sequencer},
     pci::RingKind,
