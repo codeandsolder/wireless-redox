@@ -545,7 +545,15 @@ fn original_associated_snapshots_are_not_traffic_measurements() -> Result<(), Er
             (3, None),
             (4, mlo.then_some([1, 5_950_000, 0])),
         ] {
-            let record = decode_physical(packets[index], seqs[index])?;
+            let sequence =
+                wireless_mt7925::mcu::Sequence::new(seqs[index]).ok_or(Error::Sequence)?;
+            let band = [
+                hminfo::ProbeBand::Zero,
+                hminfo::ProbeBand::One,
+                hminfo::ProbeBand::Two,
+            ][index - 2];
+            let record =
+                hminfo::Probe::Station(band).decode_response(&packets[index][4..], sequence)?;
             match (identity, record.snapshot(Selector::Station)?) {
                 (Some(identity), Snapshot::Complete(lines)) => assert_eq!(
                     lines.collect::<Result<Vec<_>, _>>()?,
@@ -697,6 +705,97 @@ fn original_native_bss_retirement_diagnostics_do_not_imply_hmlo_activity() -> Re
             decode_physical(first, seq)?.data,
             decode_physical(baseline, 10)?.data
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn station_response_is_qualified_against_the_original_band_request() -> Result<(), Error> {
+    use hminfo::{Probe, ProbeBand, Snapshot};
+    use wireless_mt7925::mcu::Sequence;
+
+    // Original associated two-link receipts, independent request sequences.
+    // The packet shape and the sequence alone cannot distinguish the two bands.
+    for (raw, seq, expected) in [
+        (
+            include_bytes!("fixtures/hminfo-stock-associated-20261210/mlo-before/station-0.bin"),
+            5,
+            ProbeBand::Zero,
+        ),
+        (
+            include_bytes!("fixtures/hminfo-stock-associated-20261210/mlo-before/station-2.bin"),
+            7,
+            ProbeBand::Two,
+        ),
+    ] {
+        let sequence = Sequence::new(seq).ok_or(Error::Sequence)?;
+        for band in [ProbeBand::Zero, ProbeBand::One, ProbeBand::Two] {
+            let result = Probe::Station(band).decode_response(&raw[4..], sequence);
+            if band == expected {
+                assert!(matches!(
+                    result?.snapshot(Selector::Station)?,
+                    Snapshot::Complete(_)
+                ));
+            } else {
+                assert_eq!(result, Err(Error::Band));
+            }
+        }
+    }
+
+    // The exact firmware mapping admits two distinct raw 5 GHz values.
+    // Exercise both with the original response geometry and station metrics.
+    let original =
+        include_bytes!("fixtures/hminfo-stock-associated-20261210/mlo-before/station-0.bin");
+    let sequence = Sequence::new(5).ok_or(Error::Sequence)?;
+    let template = Probe::Station(ProbeBand::Zero).decode_response(&original[4..], sequence)?;
+    for (raw_band, expected) in [
+        (2_407_000, Some(ProbeBand::Zero)),
+        (5_000_000, Some(ProbeBand::One)),
+        (5_002_500, Some(ProbeBand::One)),
+        (5_950_000, Some(ProbeBand::Two)),
+        (2_407_001, None),
+        (5_000_001, None),
+        (5_002_499, None),
+        (5_950_001, None),
+        (5_180_000, None),
+        (-1, None),
+    ] {
+        let text = template
+            .text()?
+            .replace("RfBand = 2407000", &format!("RfBand = {raw_band}"));
+        let mut packet = original[4..].to_vec();
+        let data = hminfo::DATA_CAPACITY;
+        let start = packet.len() - data;
+        let length = u16::try_from(text.len()).map_err(|_| Error::Extent)?;
+        packet[start - 4..start - 2].copy_from_slice(&length.to_le_bytes());
+        packet[start..].fill(0);
+        packet[start..start + text.len()].copy_from_slice(text.as_bytes());
+        // Generic syntax remains observable even for unknown raw RF values.
+        assert!(matches!(
+            hminfo::captured_response(&packet, sequence)?.snapshot(Selector::Station)?,
+            Snapshot::Complete(_)
+        ));
+        for band in [ProbeBand::Zero, ProbeBand::One, ProbeBand::Two] {
+            let result = Probe::Station(band).decode_response(&packet, sequence);
+            if Some(band) == expected {
+                assert!(result.is_ok(), "{raw_band} {band:?}");
+            } else {
+                assert_eq!(result, Err(Error::Band), "{raw_band} {band:?}");
+            }
+        }
+    }
+
+    // The original empty station response has no RF identity to compare.
+    // It may be accepted for any station selector, but never means a peer
+    // or a physical band has been established.
+    let empty = include_bytes!("fixtures/hminfo-stock-idle-20261210/station-0.bin");
+    let sequence = Sequence::new(13).ok_or(Error::Sequence)?;
+    for band in [ProbeBand::Zero, ProbeBand::One, ProbeBand::Two] {
+        let record = Probe::Station(band).decode_response(&empty[4..], sequence)?;
+        assert!(matches!(
+            record.snapshot(Selector::Station)?,
+            Snapshot::EmptyStation
+        ));
     }
     Ok(())
 }
