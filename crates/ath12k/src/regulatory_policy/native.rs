@@ -219,8 +219,8 @@ impl Candidate {
             let Some(next) = candidate.restrict(&raw) else {
                 break;
             };
-            projection = Some(projection.map_or(
-                Projection {
+            projection = Some(projection.map_or_else(
+                || Projection {
                     row: next,
                     ap_power: candidate.all_tx.then_some(candidate.power),
                     policy: candidate.policy,

@@ -528,6 +528,85 @@ impl Completed {
     }
 }
 
+/// Command/topology admission for one original frontend. The caller
+/// serializes all mutations with that frontend's existing owner lock.
+/// This does not grant physical exclusion or retire any DMA resource.
+#[derive(Debug)]
+pub struct CommandAdmission {
+    boot: BootIdentity,
+    last: u64,
+    paused: Option<(Setup, Setup, NonZeroU64)>,
+}
+
+impl CommandAdmission {
+    /// Initially open for the exact original frontend boot.
+    #[must_use = "retain the admission in the original frontend"]
+    pub const fn new(boot: BootIdentity) -> Self {
+        Self {
+            boot,
+            last: 0,
+            paused: None,
+        }
+    }
+
+    /// Whether ordinary commands can mutate the retained topology.
+    #[must_use = "exclude topology changes while recovery is paused"]
+    pub const fn open(&self) -> bool {
+        self.paused.is_none()
+    }
+
+    /// Close admission before joining the original producers. Retries
+    /// of the same pre-reset permit are idempotent.
+    ///
+    /// # Errors
+    /// Foreign boot, stale serial, wrong stage or overlapping pause.
+    pub fn pause(&mut self, permit: &StagePermit) -> Result<(), Error> {
+        if permit.setup().boot() != self.boot || permit.stage() != Stage::PreReset {
+            return Err(Error::Ownership);
+        }
+        let scope = (permit.setup(), permit.peer(), permit.serial());
+        if let Some(old) = self.paused {
+            return if old == scope {
+                Ok(())
+            } else {
+                Err(Error::Ownership)
+            };
+        }
+        if permit.serial().get() <= self.last {
+            return Err(Error::Ownership);
+        }
+        self.last = permit.serial().get();
+        self.paused = Some(scope);
+        Ok(())
+    }
+
+    /// Verify that a recovery operation has the same retained pair and
+    /// serial. The operation must separately validate its allowed stage.
+    #[must_use = "validate the original upper exclusion"]
+    pub fn holds(&self, permit: &StagePermit) -> bool {
+        self.paused == Some((permit.setup(), permit.peer(), permit.serial()))
+    }
+
+    /// Check the final receipt before any deferred administrative work.
+    #[must_use = "do not reopen on a foreign or incomplete receipt"]
+    pub fn completed(&self, receipt: Completed) -> bool {
+        self.paused
+            .is_some_and(|(setup, peer, serial)| receipt.contains(setup, peer, serial))
+    }
+
+    /// Reopen only after both firmware members consumed the final ACKs.
+    ///
+    /// # Errors
+    /// No outstanding pause or a foreign/stale completion.
+    pub fn resume(&mut self, receipt: Completed) -> Result<(), Error> {
+        if !self.completed(receipt) {
+            return Err(Error::Ownership);
+        }
+        self.paused = None;
+        Ok(())
+    }
+}
+
 /// Progress from one serialized event-driven recovery advancement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PairProgress {
