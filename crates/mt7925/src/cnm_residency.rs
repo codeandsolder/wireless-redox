@@ -14,12 +14,13 @@ use wireless_mac80211::{
 
 use crate::{
     control::{BssMembership, BssMode, BssState, Connection, StationState},
+    hminfo::{self, Exchange, Probe, ProbeBand, StationLabel},
     mcu_rx::{Boundary, Origin},
     session::{Epoch, Event},
     station::{BSS_COUNT, Kind, Phase, Registry},
     status::Station,
     tlv,
-    transport::Observation,
+    transport::{CheckedFailure, Link as TransportLink, Observation, SessionTransport},
 };
 
 /// Unified unsolicited BSS absence event.
@@ -40,6 +41,10 @@ pub enum Error {
     Clock,
     /// Older receipt, backward timestamp, or conflicting reuse of a receipt serial.
     Order,
+    /// No acknowledged supported operating channel for this binding.
+    Channel,
+    /// Response did not belong to the requested station diagnostic.
+    Diagnostic(hminfo::Error),
 }
 
 impl From<tlv::Error> for Error {
@@ -354,6 +359,88 @@ impl Binding {
     }
 }
 
+/// Original association context for a single explicitly requested station
+/// diagnostic. It is not a station or metric producer receipt.
+#[derive(Debug)]
+pub struct StationRequest {
+    binding: Binding,
+    probe: Probe,
+    before: Boundary,
+}
+
+impl StationRequest {
+    /// The fixed probe selected from the current acknowledged BSS channel.
+    #[must_use = "submit the original association's diagnostic probe"]
+    pub const fn probe(&self) -> Probe {
+        self.probe
+    }
+
+    /// Consume the original request in the actual command session.
+    ///
+    /// # Errors
+    /// Publication, receipt matching or diagnostic format validation failed.
+    pub fn exchange<'a, L: TransportLink>(
+        self,
+        transport: &mut SessionTransport<'_, L>,
+        capture: &'a mut hminfo::Capture<'_>,
+    ) -> Result<StationReply<'a>, CheckedFailure<L::Error, hminfo::Error>> {
+        let exchange = self.probe.exchange(transport, capture)?;
+        Ok(StationReply {
+            request: self,
+            exchange,
+        })
+    }
+}
+/// The original station request consumed by its actual serialized exchange.
+/// Only successful execution of that exact request creates this value.
+#[derive(Debug)]
+pub struct StationReply<'a> {
+    request: StationRequest,
+    exchange: Exchange<'a>,
+}
+
+/// A selector-one response may name another station on the same band,
+/// or contain no label. Both are legitimate diagnostic responses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StationSelection {
+    /// Firmware returned no candidate.
+    Empty,
+    /// The raw WLAN label equals the original associated peer WCID.
+    ExpectedLabel(StationLabel),
+    /// The formatter selected a different raw WLAN index.
+    OtherLabel(StationLabel),
+}
+
+/// Historical diagnostic exchange under one checked association context.
+/// Even ExpectedLabel does not attribute the shared metrics to this peer:
+/// actual stock MLO acquisitions persist after association loss.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StationDiagnostic<'a> {
+    binding: Binding,
+    exchange: Exchange<'a>,
+    selection: StationSelection,
+}
+
+impl<'a> StationDiagnostic<'a> {
+    /// Original association identity at the request/response boundary.
+    #[must_use = "retain the original association lifetime"]
+    pub const fn binding(self) -> Binding {
+        self.binding
+    }
+
+    /// The exact response, including original request and ingress identity.
+    #[must_use = "retain raw diagnostic evidence rather than inferred metrics"]
+    pub const fn exchange(self) -> Exchange<'a> {
+        self.exchange
+    }
+
+    /// Compare only the formatter label, not measurement ownership.
+    #[must_use = "distinguish absent or other station labels"]
+    pub const fn selection(self) -> StationSelection {
+        self.selection
+    }
+}
+
 /// Raw decoded CNM observation. No BSS or link lifetime is inferred.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Raw {
@@ -609,6 +696,104 @@ impl Owner {
         Ok(())
     }
 
+    fn active_slot(&self, registry: &Registry, binding: Binding) -> Option<&Slot> {
+        if registry.epoch() != self.epoch || !binding.current(registry) {
+            return None;
+        }
+        self.slots
+            .get(usize::from(binding.bss))
+            .and_then(Option::as_ref)
+            .filter(|slot| slot.active && slot.binding == binding)
+    }
+
+    /// Begin an explicit station diagnostic on an already fenced active
+    /// binding. Use the same mailbox and station-operation serialization as
+    /// ordinary commands; do not keep the registry lock across the wait.
+    /// The caller executes this exact probe once before completion, within
+    /// the original exclusive device operation and serialized command path.
+    ///
+    /// # Errors
+    /// Stale binding, wrong mailbox, old boundary or missing operating channel.
+    pub fn begin_station_probe(
+        &self,
+        registry: &Registry,
+        binding: Binding,
+        before: Boundary,
+    ) -> Result<StationRequest, Error> {
+        let slot = self.active_slot(registry, binding).ok_or(Error::Target)?;
+        if before.epoch() != self.epoch {
+            return Err(Error::Target);
+        }
+        if before.clock() != self.clock {
+            return Err(Error::Clock);
+        }
+        if before.serial() < slot.boundary_serial
+            || self
+                .last_ingress
+                .is_some_and(|last| before.serial() < last.received.serial().get())
+            || slot
+                .latest
+                .is_some_and(|last| before.serial() < last.received.serial().get())
+        {
+            return Err(Error::Order);
+        }
+        let channel = registry
+            .tx_bss_ref(binding.station())
+            .map_err(|_| Error::Target)?
+            .and_then(|bss| bss.channel)
+            .ok_or(Error::Channel)?;
+        let band = ProbeBand::from_channel_band(channel.control.band).ok_or(Error::Channel)?;
+        Ok(StationRequest {
+            binding,
+            probe: Probe::Station(band),
+            before,
+        })
+    }
+
+    /// Complete the exact request with its original checked exchange. This
+    /// is a historical label comparison, never a current metric receipt.
+    /// The caller retains command/operation serialization across both calls.
+    ///
+    /// # Errors
+    /// Association retired or changed, malformed response or receipt
+    /// predating the original preflight boundary.
+    pub fn finish_station_probe<'a>(
+        &self,
+        registry: &Registry,
+        reply: StationReply<'a>,
+    ) -> Result<StationDiagnostic<'a>, Error> {
+        let StationReply { request, exchange } = reply;
+        self.active_slot(registry, request.binding)
+            .ok_or(Error::Target)?;
+        let matched = exchange.matched();
+        let origin = matched.origin();
+        if origin.epoch() != self.epoch {
+            return Err(Error::Target);
+        }
+        if origin.stamp().clock != self.clock {
+            return Err(Error::Clock);
+        }
+        if !request.before.precedes(origin) {
+            return Err(Error::Order);
+        }
+        let label = exchange
+            .record()
+            .and_then(|record| record.station_label())
+            .map_err(Error::Diagnostic)?;
+        let selection = match label {
+            None => StationSelection::Empty,
+            Some(label) if label.wlan == i32::from(request.binding.peer().wlan) => {
+                StationSelection::ExpectedLabel(label)
+            }
+            Some(label) => StationSelection::OtherLabel(label),
+        };
+        Ok(StationDiagnostic {
+            binding: request.binding,
+            exchange,
+            selection,
+        })
+    }
+
     /// Resolve a deferred record using its original mailbox admission stamp.
     /// A record admitted before the binding boundary cannot be attributed
     /// to that activation, even if its BSS index has since been reused.
@@ -784,13 +969,6 @@ impl Owner {
     /// evidence at its receipt time, not a current RF authorization.
     #[must_use = "do not infer present availability from a historic receipt"]
     pub fn latest(&self, registry: &Registry, binding: Binding) -> Option<Receipt> {
-        if registry.epoch() != self.epoch || !binding.current(registry) {
-            return None;
-        }
-        self.slots
-            .get(usize::from(binding.bss))
-            .and_then(Option::as_ref)
-            .filter(|slot| slot.active && slot.binding == binding)?
-            .latest
+        self.active_slot(registry, binding)?.latest
     }
 }

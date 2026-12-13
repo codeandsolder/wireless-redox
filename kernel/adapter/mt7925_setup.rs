@@ -125,6 +125,7 @@ pub(crate) enum Failure {
 #[derive(Debug)]
 pub(crate) enum DiagnosticFailure {
     Kernel(Error),
+    Association(wireless_mt7925::cnm_residency::Error),
     Exchange(wireless_mt7925::transport::CheckedFailure<
         dma_link::Error<Error, Error>, wireless_mt7925::hminfo::Error,
     >),
@@ -244,6 +245,19 @@ impl Context {
         probe: wireless_mt7925::hminfo::Probe,
         output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
     ) -> core::result::Result<wireless_mt7925::hminfo::Exchange<'a>, DiagnosticFailure> {
+        self.diagnostic_preflight(engine, output)?;
+        engine
+            .command(|transport| {
+                probe.exchange(transport, output).map_err(DiagnosticFailure::Exchange)
+            })
+            .map_err(DiagnosticFailure::Kernel)?
+    }
+
+    fn diagnostic_preflight<EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        engine: &Engine<EV, S, D, F>,
+        output: &mut wireless_mt7925::hminfo::Capture<'_>,
+    ) -> core::result::Result<(), DiagnosticFailure> {
         output.clear();
         if !self.ready_for(self.resources.epoch()) || !engine.matches_mailbox(&self.mailbox) {
             return Err(DiagnosticFailure::Kernel(EBUSY));
@@ -251,10 +265,25 @@ impl Context {
         if self.images.digests() != wireless_mt7925::board_policy::Digests::WYSE {
             return Err(DiagnosticFailure::Kernel(ENOTSUPP));
         }
+        Ok(())
+    }
+
+    /// The same checked laboratory command path, consuming the original
+    /// association request rather than accepting an unrelated reply.
+    ///
+    /// # Safety
+    /// Same exclusive operation, exact firmware and producer exclusion
+    /// contract as qualify_hminfo.
+    #[inline(never)]
+    pub(crate) unsafe fn qualify_station_hminfo<'a, EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        engine: &Engine<EV, S, D, F>,
+        request: wireless_mt7925::cnm_residency::StationRequest,
+        output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
+    ) -> core::result::Result<wireless_mt7925::cnm_residency::StationReply<'a>, DiagnosticFailure> {
+        self.diagnostic_preflight(engine, output)?;
         engine
-            .command(|transport| {
-                probe.exchange(transport, output).map_err(DiagnosticFailure::Exchange)
-            })
+            .command(|transport| request.exchange(transport, output).map_err(DiagnosticFailure::Exchange))
             .map_err(DiagnosticFailure::Kernel)?
     }
 

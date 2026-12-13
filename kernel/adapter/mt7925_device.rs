@@ -474,6 +474,37 @@ where
         // SAFETY: the original Port owner supplies the qualification and
         // physical response producer exclusion described above.
         let result = unsafe { self.context.qualify_hminfo(self.engine, probe, output) };
+        self.finish_diagnostic(result)
+    }
+
+    /// Explicit association-context laboratory exchange. Select the probe
+    /// from the acknowledged operating band and compare the raw station
+    /// label to the exact original peer. Metrics remain unqualified.
+    ///
+    /// # Safety
+    /// The same original Port operation and physical producer exclusion
+    /// required by qualify_hminfo; the binding must have been fenced.
+    #[inline(never)]
+    pub(crate) unsafe fn qualify_station_hminfo<'a>(
+        &mut self,
+        binding: wireless_mt7925::cnm_residency::Binding,
+        output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
+    ) -> core::result::Result<wireless_mt7925::cnm_residency::StationDiagnostic<'a>, mt7925_setup::DiagnosticFailure> {
+        output.clear();
+        let result = self.stations.serialize_tx(|| {
+            let request = self.stations.begin_station_probe(&self.context.mailbox, binding)?;
+            // SAFETY: the original Port owner supplies the same physical
+            // laboratory and producer-exclusion contract as qualify_hminfo.
+            let reply = unsafe { self.context.qualify_station_hminfo(self.engine, request, output) }?;
+            self.stations.finish_station_probe(reply)
+        });
+        self.finish_diagnostic(result)
+    }
+
+    fn finish_diagnostic<R>(
+        &mut self,
+        result: core::result::Result<R, mt7925_setup::DiagnosticFailure>,
+    ) -> core::result::Result<R, mt7925_setup::DiagnosticFailure> {
         if matches!(result, Err(mt7925_setup::DiagnosticFailure::Exchange(_)))
             && !self.engine.ordinary_admitted()
         {

@@ -288,6 +288,32 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         self.cnm.lock().latest(&registry, binding)
     }
 
+    /// Called within the original station operation gate. Drop the
+    /// registry/CNM locks before waiting for firmware or event dispatch.
+    pub(super) fn begin_station_probe(
+        &self,
+        mailbox: &Mailbox,
+        binding: cnm_residency::Binding,
+    ) -> core::result::Result<cnm_residency::StationRequest, super::mt7925_setup::DiagnosticFailure> {
+        use super::mt7925_setup::DiagnosticFailure;
+        let registry = self.registry.lock();
+        let boundary = mailbox.boundary().map_err(DiagnosticFailure::Kernel)?;
+        self.cnm.lock()
+            .begin_station_probe(&registry, binding, boundary)
+            .map_err(DiagnosticFailure::Association)
+    }
+
+    /// Join the actual solicited exchange to its still-current association.
+    pub(super) fn finish_station_probe<'a>(
+        &self,
+        reply: cnm_residency::StationReply<'a>,
+    ) -> core::result::Result<cnm_residency::StationDiagnostic<'a>, super::mt7925_setup::DiagnosticFailure> {
+        let registry = self.registry.lock();
+        self.cnm.lock()
+            .finish_station_probe(&registry, reply)
+            .map_err(super::mt7925_setup::DiagnosticFailure::Association)
+    }
+
     /// Historical raw diagnostic observation. No RF or lifetime authority.
     pub(crate) fn cnm_raw(&self, bss: u8) -> Option<cnm_residency::Raw> {
         self.cnm.lock().latest_raw(bss)

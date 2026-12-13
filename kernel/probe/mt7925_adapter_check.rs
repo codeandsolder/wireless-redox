@@ -451,6 +451,26 @@ mod lifecycle_check {
         unsafe { live.qualify_hminfo(probe, output) }
     }
 
+    #[used]
+    static QUALIFY_STATION_HMINFO: for<'a> unsafe fn(
+        &mut Live<'_>,
+        wireless_mt7925::cnm_residency::Binding,
+        &'a mut wireless_mt7925::hminfo::Capture<'_>,
+    ) -> core::result::Result<
+        wireless_mt7925::cnm_residency::StationDiagnostic<'a>,
+        mt7925_setup::DiagnosticFailure,
+    > = qualify_station_hminfo;
+
+    unsafe fn qualify_station_hminfo<'a>(
+        live: &mut Live<'_>,
+        binding: wireless_mt7925::cnm_residency::Binding,
+        output: &'a mut wireless_mt7925::hminfo::Capture<'_>,
+    ) -> core::result::Result<wireless_mt7925::cnm_residency::StationDiagnostic<'a>, mt7925_setup::DiagnosticFailure> {
+        // SAFETY: instantiate the exact path in the nonexecuting
+        // diagnostic object; no device access is performed.
+        unsafe { live.qualify_station_hminfo(binding, output) }
+    }
+
     fn apply_regulatory(
         live: &mut Live<'_>,
         policy: regulatory::Policy<'_>,

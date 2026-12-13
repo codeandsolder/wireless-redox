@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/mcu_rx.rs"]
+mod mcu_rx;
+#[path = "support/transport.rs"]
+mod scripted;
+
 use core::num::NonZeroU64;
 use wireless_mac80211::telemetry::Clock;
 use wireless_mt7925::{
@@ -67,6 +72,17 @@ fn associate(
     lifetime: u64,
     primary: Option<(Station, Station, NonZeroU64)>,
 ) -> Result<Station, String> {
+    associate_on(registry, interface, id, lifetime, primary, None)
+}
+
+fn associate_on(
+    registry: &mut Registry,
+    interface: Station,
+    id: Option<u8>,
+    lifetime: u64,
+    primary: Option<(Station, Station, NonZeroU64)>,
+    channel: Option<wireless_mt7925::control::ChannelContext>,
+) -> Result<Station, String> {
     use wireless_ieee80211::channel::Band;
     use wireless_mt7925::control::{
         BasicBss, BasicStation, Bss, BssMembership, BssMode, BssState, Connection, Distribution,
@@ -97,6 +113,9 @@ fn associate(
             non_ht_phy: 1,
         },
     ))?;
+    if let Some(channel) = channel {
+        check(bss.channel(channel))?;
+    }
     let (primary_bss, primary_peer, _) = primary.unwrap_or((interface, peer, group));
     check(bss.mld(
         registry,
@@ -117,14 +136,15 @@ fn associate(
         qos: true,
         newly: true,
     }))?;
+    let band = channel.map_or(Band::Ghz5, |channel| channel.control.band);
     check(sta.phy(PeerPhy {
-        band: Band::Ghz5,
+        band,
         basic_rates: 0x15,
         modes: 2,
         ampdu_exponent: 0,
         ampdu_density: 0,
     }))?;
-    check(sta.rates(Band::Ghz5, 0xff, None))?;
+    check(sta.rates(band, 0xff, None))?;
     check(sta.state(StationState::Associated, None))?;
     check(sta.translation(Distribution::ToDs, true))?;
     if id.is_some() {
@@ -1139,5 +1159,308 @@ fn native_install_and_removal_events_are_raw_without_a_qualified_link() -> Resul
             wireless_mt7925::station::Phase::Retired
         );
     }
+    Ok(())
+}
+
+fn test_channel(
+    band: wireless_ieee80211::channel::Band,
+) -> wireless_mt7925::control::ChannelContext {
+    use wireless_ieee80211::channel::{Band, Channel};
+    use wireless_mt7925::control::{Bandwidth, ChannelContext};
+    let number = match band {
+        Band::Ghz2 => 6,
+        Band::Ghz5 => 36,
+        Band::Ghz6 => 5,
+        _ => 1,
+    };
+    let channel = Channel { band, number };
+    ChannelContext {
+        control: channel,
+        center: channel,
+        second: None,
+        width: Bandwidth::Mhz20,
+        streams: [2, 2],
+    }
+}
+
+fn station_response(original: &[u8], wlan: Option<u16>) -> Result<Vec<u8>, String> {
+    use wireless_mt7925::{hminfo, mcu::Sequence};
+    let original = &original[4..];
+    let mut packet = original.to_vec();
+    if let Some(wlan) = wlan {
+        let seq = Sequence::new(original[37]).ok_or("sequence")?;
+        let record = check(hminfo::captured_response(original, seq))?;
+        let text = check(record.text())?;
+        let (_, tail) = text
+            .split_once(", RfBand")
+            .ok_or("original station label")?;
+        let text = format!("WlanIdx = {wlan}, RfBand{tail}");
+        let start = packet.len() - hminfo::DATA_CAPACITY;
+        let length = check(u16::try_from(text.len()))?;
+        packet[start - 4..start - 2].copy_from_slice(&length.to_le_bytes());
+        packet[start..].fill(0);
+        packet[start..start + text.len()].copy_from_slice(text.as_bytes());
+    }
+    // A fresh test session sends sequence 1; retain the captured body
+    // and envelope, substitute only the synthetic request's sequence.
+    packet[37] = 1;
+    Ok(packet)
+}
+
+fn station_exchange<'a>(
+    request: cnm_residency::StationRequest,
+    boundary: wireless_mt7925::mcu_rx::Boundary,
+    origin: Origin,
+    packet: Vec<u8>,
+    capture: &'a mut wireless_mt7925::hminfo::Capture<'_>,
+) -> Result<cnm_residency::StationReply<'a>, String> {
+    use wireless_mt7925::transport::SessionTransport;
+    let mut link = scripted::Mock {
+        publication_boundary: Some(boundary),
+        ..scripted::Mock::default()
+    };
+    link.queue.push_back(scripted::Frame {
+        epoch: origin.epoch(),
+        ring: origin.ring(),
+        origin: Some(origin),
+        data: packet,
+        delay: 1,
+    });
+    let mut session = Session::new(origin.epoch());
+    let mut scratch = [0; 512];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    let probe = request.probe();
+    let reply = check(request.exchange(&mut transport, capture))?;
+    assert!(transport.is_idle());
+    assert_eq!(link.writes.len(), 1);
+    assert_eq!(link.writes[0].2, probe.encode());
+    Ok(reply)
+}
+
+#[test]
+fn station_diagnostic_compares_only_the_label_on_its_original_association() -> Result<(), String> {
+    use wireless_ieee80211::channel::Band;
+    use wireless_mt7925::{
+        cnm_residency::StationSelection,
+        hminfo::{Capture, Probe, ProbeBand},
+    };
+    let mut registry = Registry::new(EPOCH);
+    let bss = interface(&mut registry)?;
+    let peer = associate_on(
+        &mut registry,
+        bss,
+        None,
+        1,
+        None,
+        Some(test_channel(Band::Ghz6)),
+    )?;
+    let mut owner = Owner::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
+    let binding = check(owner.bind_after_fence(
+        &registry,
+        peer,
+        Link {
+            id: None,
+            incarnation: number(1)?,
+        },
+        ingress.boundary(),
+    ))?;
+    let associated =
+        include_bytes!("fixtures/hminfo-stock-associated-20261210/mlo-before/station-2.bin");
+    let empty = include_bytes!("fixtures/hminfo-stock-idle-20261210/station-2.bin");
+    let other = peer.wlan.checked_add(1).ok_or("peer overflow")?;
+    for (original, wlan) in [
+        (associated.as_slice(), Some(peer.wlan)),
+        (associated.as_slice(), Some(other)),
+        (empty.as_slice(), None),
+    ] {
+        let before = ingress.boundary();
+        let request = check(owner.begin_station_probe(&registry, binding, before))?;
+        assert_eq!(request.probe(), Probe::Station(ProbeBand::Two));
+        let origin = check(ingress.stamp(RingKind::RxMcu, 1))?;
+        let packet = station_response(original, wlan)?;
+        let mut bytes = [0; 512];
+        let mut capture = Capture::new(&mut bytes);
+        let reply = station_exchange(request, before, origin, packet.clone(), &mut capture)?;
+        let observation = check(owner.finish_station_probe(&registry, reply))?;
+        assert_eq!(observation.binding(), binding);
+        assert_eq!(observation.exchange().matched().origin(), origin);
+        assert_eq!(observation.exchange().packet().as_slice(), packet);
+        match (wlan, observation.selection()) {
+            (Some(wlan), StationSelection::ExpectedLabel(label)) if wlan == peer.wlan => {
+                assert_eq!(label.wlan, i32::from(peer.wlan));
+                assert_eq!(label.rf_band, 5_950_000);
+            }
+            (Some(wlan), StationSelection::OtherLabel(label)) if wlan == other => {
+                assert_eq!(label.wlan, i32::from(other));
+            }
+            (None, StationSelection::Empty) => (),
+            _ => return Err("diagnostic claimed the wrong candidate".into()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn station_diagnostic_requires_acknowledged_channel_and_current_mailbox() -> Result<(), String> {
+    use wireless_ieee80211::channel::Band;
+    use wireless_mt7925::hminfo::{Probe, ProbeBand};
+    for (channel, expected) in [
+        (None, None),
+        (Some(test_channel(Band::Ghz2)), Some(ProbeBand::Zero)),
+        (Some(test_channel(Band::Ghz5)), Some(ProbeBand::One)),
+        (Some(test_channel(Band::Ghz6)), Some(ProbeBand::Two)),
+    ] {
+        let mut registry = Registry::new(EPOCH);
+        let bss = interface(&mut registry)?;
+        let peer = associate_on(&mut registry, bss, None, 1, None, channel)?;
+        let mut owner = Owner::new(EPOCH, CLOCK);
+        let mut ingress = Sequencer::new(EPOCH, CLOCK);
+        let older = ingress.boundary();
+        check(ingress.stamp(RingKind::RxMcu, 1))?;
+        let binding = check(owner.bind_after_fence(
+            &registry,
+            peer,
+            Link {
+                id: None,
+                incarnation: number(1)?,
+            },
+            ingress.boundary(),
+        ))?;
+        let result = owner.begin_station_probe(&registry, binding, ingress.boundary());
+        match expected {
+            Some(band) => assert_eq!(check(result)?.probe(), Probe::Station(band)),
+            None => assert!(matches!(result, Err(Error::Channel))),
+        }
+        assert!(matches!(
+            owner.begin_station_probe(&registry, binding, older),
+            Err(Error::Order)
+        ));
+        let wrong_clock = Sequencer::new(
+            EPOCH,
+            Clock {
+                domain: number(2)?,
+                ..CLOCK
+            },
+        );
+        assert!(matches!(
+            owner.begin_station_probe(&registry, binding, wrong_clock.boundary()),
+            Err(Error::Clock)
+        ));
+        let wrong_epoch = Sequencer::new(
+            Epoch {
+                generation: number(2)?,
+                ..EPOCH
+            },
+            CLOCK,
+        );
+        assert!(matches!(
+            owner.begin_station_probe(&registry, binding, wrong_epoch.boundary()),
+            Err(Error::Target)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn station_diagnostic_cannot_survive_logical_close_or_primary_revision() -> Result<(), String> {
+    use wireless_ieee80211::channel::Band;
+    use wireless_mt7925::hminfo::Capture;
+    for close_logical_link in [false, true] {
+        let mut registry = Registry::new(EPOCH);
+        let primary = interface(&mut registry)?;
+        let first = associate_on(
+            &mut registry,
+            primary,
+            Some(3),
+            100,
+            None,
+            Some(test_channel(Band::Ghz2)),
+        )?;
+        let secondary = interface(&mut registry)?;
+        let second = associate_on(
+            &mut registry,
+            secondary,
+            Some(11),
+            101,
+            Some((primary, first, number(100)?)),
+            Some(test_channel(Band::Ghz6)),
+        )?;
+        let mut owner = Owner::new(EPOCH, CLOCK);
+        let mut ingress = Sequencer::new(EPOCH, CLOCK);
+        let binding = bind(&mut owner, &registry, second, 11, 101, &ingress)?;
+        let before = ingress.boundary();
+        let request = check(owner.begin_station_probe(&registry, binding, before))?;
+        let origin = check(ingress.stamp(RingKind::RxMcu, 1))?;
+        let original =
+            include_bytes!("fixtures/hminfo-stock-associated-20261210/mlo-before/station-2.bin");
+        let packet = station_response(original, Some(second.wlan))?;
+        let mut bytes = [0; 512];
+        let mut capture = Capture::new(&mut bytes);
+        let reply = station_exchange(request, before, origin, packet, &mut capture)?;
+        if close_logical_link {
+            check(owner.close(binding))?;
+        } else {
+            check(registry.close(first))?;
+            check(registry.cancel_close(first))?;
+            check(registry.activate(first))?;
+            let replacement = bind(&mut owner, &registry, second, 11, 101, &ingress)?;
+            assert_ne!(replacement, binding);
+        }
+        assert_eq!(
+            owner.finish_station_probe(&registry, reply),
+            Err(Error::Target)
+        );
+        assert!(matches!(
+            owner.begin_station_probe(&registry, binding, ingress.boundary()),
+            Err(Error::Target)
+        ));
+        assert!(capture.qualified().is_ok(), "retain original raw exchange");
+    }
+    Ok(())
+}
+
+#[test]
+fn preflight_rejects_receipt_admitted_before_the_original_request() -> Result<(), String> {
+    use wireless_ieee80211::channel::Band;
+    use wireless_mt7925::hminfo::Capture;
+    let mut registry = Registry::new(EPOCH);
+    let bss = interface(&mut registry)?;
+    let peer = associate_on(
+        &mut registry,
+        bss,
+        None,
+        1,
+        None,
+        Some(test_channel(Band::Ghz6)),
+    )?;
+    let mut owner = Owner::new(EPOCH, CLOCK);
+    let mut ingress = Sequencer::new(EPOCH, CLOCK);
+    let original = ingress.boundary();
+    let binding = check(owner.bind_after_fence(
+        &registry,
+        peer,
+        Link {
+            id: None,
+            incarnation: number(1)?,
+        },
+        original,
+    ))?;
+    let origin = check(ingress.stamp(RingKind::RxMcu, 1))?;
+    let request = check(owner.begin_station_probe(&registry, binding, ingress.boundary()))?;
+    // Deliberately inconsistent scripted publication boundary; the
+    // preflight admission still rejects the old receipt even if the
+    // command session's own boundary was incorrectly supplied.
+    let packet = station_response(
+        include_bytes!("fixtures/hminfo-stock-associated-20261210/mlo-before/station-2.bin"),
+        Some(peer.wlan),
+    )?;
+    let mut bytes = [0; 512];
+    let mut capture = Capture::new(&mut bytes);
+    let reply = station_exchange(request, original, origin, packet, &mut capture)?;
+    assert_eq!(
+        owner.finish_station_probe(&registry, reply),
+        Err(Error::Order)
+    );
     Ok(())
 }
