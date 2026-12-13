@@ -84,6 +84,11 @@ impl<P: htc::Protocol> Members<'_, P> {
         Ok([&self.hifs[index], &self.hifs[1 - index]])
     }
 
+    /// Wake the original paired recovery worker after an asynchronous join.
+    pub(crate) fn wake(&self) -> &Arc<dyn Kick> {
+        self.wake
+    }
+
     /// Execute bounded MMIO/CE work under both original powered locks.
     /// No synchronous callback join, firmware wait or remoteproc reentry.
     pub(crate) fn powered<T>(&self, action: impl FnOnce() -> Result<T>) -> Result<T> {
