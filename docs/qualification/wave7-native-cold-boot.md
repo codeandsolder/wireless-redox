@@ -1,5 +1,10 @@
 # Wave7 diagnostic cold boot (#404)
 
+Implementation publication is tracked by #404; the remaining physical AP,
+stock-peer traffic and restoration acceptance is tracked by #470.
+Publication of the harness does not qualify hardware or relax any
+production runtime recovery requirement.
+
 ## Current contract
 
 This is an independent initial-operation milestone. It does not replace
