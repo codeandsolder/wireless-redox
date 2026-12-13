@@ -133,8 +133,11 @@ pub(crate) enum DiagnosticFailure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PowerState {
     Awake,
+    // Qualified HIF gate, with original PCI/DMA and IRQ owners retained.
+    HifHeld,
     Sleeping,
-    // HIF resume is possible over the still-running (or restored) DMA.
+    // HIF resume is possible over the still-running (or restored) DMA,
+    // but no qualified event-only join is admitted during rollback.
     HifResumePending,
     Faulted,
 }
@@ -226,6 +229,25 @@ impl Context {
             && self.sleep_policy.state() == pm::State::Runtime
             && self.boot.state() == boot::State::Ready
             && self.boot.epoch() == Some(epoch)
+    }
+
+    /// Event consumers may join the original prefixes during a confirmed
+    /// HIF hold, while DMA and PCI ownership are still live. The caller
+    /// retains the Context/Port operation across the complete join.
+    pub(super) fn event_window(&self, epoch: Epoch) -> Option<pm::EventWindow<'_>> {
+        if self.mailbox.is_closed()
+            || self.resources.epoch() != epoch
+            || self.boot.state() != boot::State::Ready
+            || self.boot.epoch() != Some(epoch)
+            || self.control.dma_state() != dma::State::Running
+        {
+            return None;
+        }
+        let window = self.sleep_policy.event_window(&self.hif, epoch)?;
+        match (self.power, window.ordinary()) {
+            (PowerState::Awake, true) | (PowerState::HifHeld, false) => Some(window),
+            _ => None,
+        }
     }
 
     /// Run a single fixed diagnostic through the original command engine
@@ -326,15 +348,17 @@ impl Context {
             .map_err(|error| Failure::Power(PowerFailure::Protocol(error)))
     }
 
-    /// Suspend a retained, firmware-ready device. Keep every DMA owner
-    /// allocated; the HIF event and idle WFDMA are not retirement fences.
+    /// Hold firmware HIF with the original running PCI/DMA and IRQ owners.
+    /// The accepted event and qualified idle observations do not constitute
+    /// old-producer exclusion. No new ordinary MCU or TX publication is
+    /// admitted; an independently fenced retirement can join its events.
     ///
     /// # Safety
     /// The caller serializes the whole device against other lifecycle and
     /// station operations, stops host queues and fences any old HIF result.
     /// No new data owners may be constructed outside the gated TX service.
-    /// PCI configuration and bus power must remain accessible until return.
-    pub(crate) unsafe fn suspend<EV, S, T, F>(
+    /// PCI configuration and bus power must remain accessible until resume.
+    pub(super) unsafe fn hold_hif<EV, S, T, F>(
         &mut self,
         engine: &Arc<Engine<EV, S, T, F>>,
         registered: &Registered<Engine<EV, S, T, F>>,
@@ -399,6 +423,29 @@ impl Context {
             HifObservation::TaskWait { suspended: true },
         )
         .map_err(Failure::Kernel)?;
+        self.power = PowerState::HifHeld;
+        Ok(())
+    }
+
+    /// Suspend a retained, firmware-ready device. Keep every DMA owner
+    /// allocated; the HIF event and idle WFDMA are not retirement fences.
+    ///
+    /// # Safety
+    /// The caller retains the original device, stops/joins upper producers,
+    /// fences old HIF results and preserves PCI access until return.
+    pub(crate) unsafe fn suspend<EV, S, T, F>(
+        &mut self,
+        engine: &Arc<Engine<EV, S, T, F>>,
+        registered: &Registered<Engine<EV, S, T, F>>,
+    ) -> core::result::Result<(), Failure>
+    where
+        EV: Events + Send + 'static,
+        S: ReceiveSink + Send + 'static,
+        T: DataTx,
+        F: Recovery,
+    {
+        // SAFETY: the caller holds the complete original power operation.
+        unsafe { self.hold_hif(engine, registered) }?;
         // Once IRQ/DMA mutation starts, a partial failure is not known to
         // be reversible without independently qualifying the hardware.
         self.power = PowerState::Faulted;
@@ -449,7 +496,7 @@ impl Context {
             || !engine.matches_mailbox(&self.mailbox)
             || !matches!(
                 self.power,
-                PowerState::Sleeping | PowerState::HifResumePending
+                PowerState::Sleeping | PowerState::HifResumePending | PowerState::HifHeld
             )
             || !self.sleep_policy.resume_pending(&self.hif)
         {
@@ -472,6 +519,9 @@ impl Context {
                 .map_err(Failure::Boot)?;
             self.power = PowerState::HifResumePending;
         }
+        // Resume is no longer an event-only retirement window, even
+        // if the next HIF request turns out to be definitely unpublished.
+        self.power = PowerState::HifResumePending;
         if self.hif.state() == hif::State::Suspended {
             Self::observe_hif(&self.control, layout, HifObservation::ResultSource)
                 .map_err(Failure::Kernel)?;
@@ -673,7 +723,7 @@ impl Context {
         bss: u8,
     ) -> Result {
         use wireless_mt7925::{boot::Control, mmio::Address, station::retirement::BssObservation};
-        if !self.ready_for(station.epoch) {
+        if self.event_window(station.epoch).is_none() {
             return Err(ENODEV);
         }
         let layout = self.retirement_layouts.as_ref().ok_or(ENODEV)?.station;

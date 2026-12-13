@@ -1259,7 +1259,7 @@ where
             .map_err(mt7925_station::Failure::Registry)?;
         // SAFETY: this method requires the original producer-exclusion
         // proof and verifies the retained acknowledged removal identity.
-        Ok(unsafe { self.engine.drain_station_events(removed)? })
+        Ok(unsafe { self.engine.drain_station_events(self.context, removed)? })
     }
 
     #[inline(never)]
@@ -1334,7 +1334,7 @@ where
     ) -> core::result::Result<Option<super::mt7925_service::PeerEventsJoined>, Failure> {
         let (receipt, _) = self.closed_peer_scope(origin, peer)?;
         // SAFETY: the caller proved exclusion for the entire exact scope.
-        Ok(unsafe { self.engine.drain_peer_events(receipt)? })
+        Ok(unsafe { self.engine.drain_peer_events(self.context, receipt)? })
     }
 
     /// Release the entire peer only after its complete event join.
@@ -1352,7 +1352,8 @@ where
                 wireless_mt7925::station::Error::Stale.into(),
             ));
         }
-        self.engine.check_data_idle()?;
+        self.engine
+            .check_retirement_data_idle(self.context, receipt.epoch())?;
         let mut parents = KVVec::with_capacity(inventory.len(), GFP_KERNEL)
             .map_err(|error| Failure::Kernel(error.into()))?;
         for link in &inventory {

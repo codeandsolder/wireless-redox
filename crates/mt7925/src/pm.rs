@@ -7,7 +7,7 @@
 use crate::{
     hif,
     mcu::{Command, Operation},
-    session::Epoch,
+    session::{Epoch, Session},
     transport::{self, Link, Publication, SessionTransport},
 };
 
@@ -62,6 +62,42 @@ pub enum State {
     Restoring,
     /// Uncertain/partial transition requires recovery.
     Faulted,
+}
+
+/// A live receive-processing window, independently of ordinary publication.
+///
+/// Derived from the original HIF and power owners, not from an empty queue.
+/// This is not producer exclusion, nor a PCI/DMA access permit: the platform
+/// must independently retain running transport and serialize power transitions.
+#[derive(Clone, Copy, Debug)]
+pub struct EventWindow<'a> {
+    policy: &'a Owner,
+    hif: &'a hif::Owner,
+}
+
+impl EventWindow<'_> {
+    /// Ordinary publication is expected only in the runtime window.
+    #[must_use]
+    pub const fn ordinary(self) -> bool {
+        matches!(self.policy.state, State::Runtime)
+    }
+
+    /// The original accepted suspend result, if publication is closed by HIF.
+    #[must_use]
+    pub const fn held(self) -> Option<hif::Completion> {
+        if self.ordinary() {
+            None
+        } else {
+            self.hif.completion()
+        }
+    }
+
+    /// Check the original idle session and the independent publication gate.
+    /// A faulted or in-flight command must not be retired by an idle consumer.
+    #[must_use]
+    pub fn admits(self, session: &Session, ordinary: bool) -> bool {
+        self.policy.epoch == session.epoch() && session.is_idle() && self.ordinary() == ordinary
+    }
 }
 
 /// Failure to manage the exact device power-policy owner.
@@ -138,6 +174,31 @@ impl Owner {
     #[must_use = "do not reopen ordinary traffic after a partial transition"]
     pub const fn state(&self) -> State {
         self.state
+    }
+
+    /// Observe the original event-only receive window. A confirmed HIF
+    /// hold retains the exact accepted result and does not reopen commands.
+    /// Partial resume/rollback and recovery are not receive-drain windows.
+    #[must_use]
+    pub fn event_window<'a>(
+        &'a self,
+        hif: &'a hif::Owner,
+        epoch: Epoch,
+    ) -> Option<EventWindow<'a>> {
+        if self.epoch != epoch || hif.epoch() != epoch {
+            return None;
+        }
+        match (self.state, hif.state()) {
+            (State::Runtime, hif::State::Active) => {}
+            (State::Override, hif::State::Suspended) => {
+                let completion = hif.completion()?;
+                if !completion.suspended() || completion.origin().epoch() != epoch {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(EventWindow { policy: self, hif })
     }
 
     fn admit<L: Link>(

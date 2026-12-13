@@ -119,6 +119,35 @@ fn original_fragment_owner_and_admission_survive_fifo_and_deferred_decode() -> R
     Ok(())
 }
 
+#[test]
+fn invalid_dequeued_records_fault_even_without_a_command() -> Result<(), String> {
+    use wireless_mt7925::transport::Error;
+    let other_epoch = Epoch {
+        generation: NonZeroU64::MIN.saturating_add(1),
+        ..EPOCH
+    };
+    let bytes = packet(0x29, 0, 6);
+    for (epoch, len) in [
+        (other_epoch, bytes.len()),
+        (EPOCH, bytes.len() + 1),
+        (EPOCH, 20),
+    ] {
+        let origin = check(Sequencer::new(epoch, CLOCK).stamp(RingKind::RxMcu, 1))?;
+        let frame = Received { origin, len };
+        let mut session = Session::new(EPOCH);
+        let mut delivered = false;
+        assert!(matches!(
+            frame.dispatch_idle(&mut session, &bytes, |_| {
+                delivered = true;
+                Ok::<_, ()>(())
+            }),
+            Err(Error::Session(_))
+        ));
+        assert!(!delivered && !session.is_idle());
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct DelayedLink {
     clock: u64,

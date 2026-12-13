@@ -1337,6 +1337,82 @@ mod hif {
     }
 
     #[test]
+    fn held_hif_dispatches_original_events_without_ordinary_publication() -> Result<(), String> {
+        use wireless_mt7925::pm::{self, Policy};
+        let mut policy = pm::Owner::new(EPOCH, Policy::AllowDeepSleep);
+        let mut hif = Owner::new(EPOCH, Interface::Pcie);
+        let mut link = Mock::default();
+        let mut session = Session::new(EPOCH);
+        let mut scratch = [0; 128];
+        let other_epoch = Epoch {
+            generation: NonZeroU64::MIN.saturating_add(1),
+            ..EPOCH
+        };
+        let runtime = policy.event_window(&hif, EPOCH).ok_or("runtime window")?;
+        assert!(runtime.admits(&session, true));
+        assert!(!runtime.admits(&session, false));
+        assert!(!runtime.admits(&Session::new(other_epoch), true));
+        assert!(policy.event_window(&hif, other_epoch).is_none());
+        assert!(
+            policy
+                .event_window(&Owner::new(other_epoch, Interface::Pcie), EPOCH)
+                .is_none()
+        );
+
+        link.queue.push_back(result(2, &body(true, 2, 2)));
+        {
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            check(policy.suspend(&mut transport, &mut hif))?;
+        }
+        let held = policy.event_window(&hif, EPOCH).ok_or("held window")?;
+        assert_eq!(held.held(), hif.completion());
+        assert!(held.admits(&session, false));
+        assert!(!held.admits(&session, true));
+        let mut waiting = Session::new(EPOCH);
+        let mut header = [0; 64];
+        check(waiting.prepare(CMD, session::Reply::Expected, 0, &mut header))?;
+        assert!(!held.admits(&waiting, false));
+
+        // Original event admission and unrelated solicited output share
+        // the same idle consumer. No new firmware request is published.
+        link.queue.extend([packet(0, 6), packet(1, 0)]);
+        let event = check(link.receive(&mut scratch, 3000))?.ok_or("event")?;
+        check(event.dispatch_idle(&mut session, &scratch, |observation| {
+            link.event(observation)
+        }))?;
+        let unmatched = check(link.receive(&mut scratch, 3000))?.ok_or("unmatched")?;
+        check(
+            unmatched.dispatch_idle(&mut session, &scratch, |observation| {
+                link.event(observation)
+            }),
+        )?;
+        assert_eq!(link.events, [9]);
+        assert_eq!(link.origins, [event.origin]);
+        assert_eq!(link.writes.len(), 2);
+        assert!(held.admits(&session, false));
+
+        // A callback failure after dequeue cannot become a successful
+        // finite-prefix join on retry, even if HIF remains confirmed.
+        link.queue.push_back(packet(0, 6));
+        let lost = check(link.receive(&mut scratch, 3000))?.ok_or("lost event")?;
+        link.fault = Fault::Event;
+        assert_eq!(
+            lost.dispatch_idle(&mut session, &scratch, |observation| link
+                .event(observation)),
+            Err(Error::Event(3))
+        );
+        assert!(!held.admits(&session, false));
+        assert!(!session.is_idle());
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert_eq!(
+            transport.send(CMD, &[]),
+            Err(Error::Session(session::Error::RecoveryRequired))
+        );
+        assert_eq!(link.writes.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn sleep_policy_override_restores_runtime_without_repeating_hif() -> Result<(), String> {
         use wireless_mt7925::pm::{self, Policy, State as PowerState};
         let mut policy = pm::Owner::new(EPOCH, Policy::FullPower);
@@ -1366,6 +1442,12 @@ mod hif {
             let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
             check(policy.suspend(&mut transport, &mut hif))?;
             assert_eq!(policy.state(), PowerState::Override);
+            assert_eq!(
+                policy
+                    .event_window(&hif, EPOCH)
+                    .and_then(pm::EventWindow::held),
+                hif.completion()
+            );
             assert_eq!(policy.desired(), Policy::FullPower);
             assert_eq!(policy.submitted(), Some(Policy::AllowDeepSleep));
             assert_eq!(
@@ -1383,6 +1465,12 @@ mod hif {
             assert!(failure.resume_retryable());
             assert!(policy.resume_pending(&hif));
             assert_eq!(hif.state(), State::Suspended);
+            assert_eq!(
+                policy
+                    .event_window(&hif, EPOCH)
+                    .and_then(pm::EventWindow::held),
+                hif.completion()
+            );
         }
         link.queue.push_back(result(5, &body(false, 1, 0)));
         link.script
@@ -1395,10 +1483,12 @@ mod hif {
                 .ok_or("unpublished full-power request")?;
             assert!(failure.resume_retryable());
             assert_eq!(policy.state(), PowerState::Waking);
+            assert!(policy.event_window(&hif, EPOCH).is_none());
             assert_eq!(hif.state(), State::Active);
             assert!(policy.resume_pending(&hif));
             check(policy.resume_awake(&mut transport, &mut hif))?;
             assert_eq!(policy.state(), PowerState::Validating);
+            assert!(policy.event_window(&hif, EPOCH).is_none());
             assert_eq!(policy.submitted(), Some(Policy::FullPower));
             assert_eq!(
                 policy.set(&mut transport, Policy::AllowDeepSleep),
@@ -1506,6 +1596,7 @@ mod hif {
             .ok_or("unpublished restore")?;
         assert!(failure.resume_retryable());
         assert_eq!(policy.state(), PowerState::Restoring);
+        assert!(policy.event_window(&hif, EPOCH).is_none());
         assert_eq!(policy.submitted(), Some(Policy::FullPower));
         assert!(policy.resume_pending(&hif));
         check(policy.resume_awake(&mut transport, &mut hif))?;

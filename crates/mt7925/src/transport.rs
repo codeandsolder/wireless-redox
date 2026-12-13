@@ -117,6 +117,35 @@ impl Received {
         self.route_with_admission(session, scratch, true, &[])
     }
 
+    /// Deliver one already-dequeued record through the original idle
+    /// command consumer, without reserving or publishing an MCU request.
+    /// A lost or invalid record invalidates the session even when no
+    /// synchronous command was outstanding.
+    ///
+    /// # Errors
+    /// Non-idle session, invalid frame/epoch, or failed event delivery.
+    pub fn dispatch_idle<E>(
+        &self,
+        session: &mut Session,
+        scratch: &[u8],
+        dispatch: impl FnOnce(Observation<'_>) -> Result<(), E>,
+    ) -> Result<(), Error<E>> {
+        let result = (|| {
+            if !session.is_idle() {
+                return Err(Error::Session(session::Error::Busy));
+            }
+            match self.route(session, scratch).map_err(Error::Session)? {
+                Routed::Event(observation) => dispatch(observation).map_err(Error::Event),
+                Routed::Unmatched => Ok(()),
+                Routed::Completed { .. } => Err(Error::UnexpectedTicket),
+            }
+        })();
+        if result.is_err() {
+            session.invalidate();
+        }
+        result
+    }
+
     fn route_with_admission<'a>(
         &'a self,
         session: &mut Session,
