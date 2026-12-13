@@ -206,7 +206,7 @@ mod hif {
 
     mod execution {
         use super::*;
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, VecDeque};
         use wireless_mt7925::{
             board_policy::Digests,
             hif::{ExecutionTrace, GateObservation, PcieGateLayout, TraceFailure, TraceProgress},
