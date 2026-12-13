@@ -567,6 +567,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
             return Err(EventFailure::Transport(Error::InvalidCommand));
         }
         self.exchange_event(command, payload, event_id, validate)
+            .map(|(_, value)| value)
     }
 
     // The sole transport entry to CID 7. Build exactly one BASIC TLV;
@@ -575,12 +576,15 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         &mut self,
         interface: hif::Interface,
         suspend: bool,
-    ) -> Result<(), EventFailure<L::Error, hif::Error>> {
+    ) -> Result<(Ticket, Origin), EventFailure<L::Error, hif::Error>> {
         self.exchange_event(
             hif::COMMAND,
             &hif::request(interface, suspend),
             hif::EVENT,
-            |event| hif::decode(event.event().payload)?.confirm(interface, suspend),
+            |event| {
+                hif::decode(event.event().payload)?.confirm(interface, suspend)?;
+                Ok(*event.origin())
+            },
         )
     }
 
@@ -590,7 +594,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         payload: &[u8],
         event_id: u8,
         validate: impl FnOnce(Observation<'_>) -> Result<T, V>,
-    ) -> Result<T, EventFailure<L::Error, V>> {
+    ) -> Result<(Ticket, T), EventFailure<L::Error, V>> {
         let deadline = self.deadline().map_err(EventFailure::Transport)?;
         let (ticket, boundary) = self
             .publish_using(
@@ -606,7 +610,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
                 self.session
                     .complete_event(ticket)
                     .map_err(|error| EventFailure::Transport(Error::Session(error)))?;
-                Ok(value)
+                Ok((ticket, value))
             });
         if result.is_err() {
             self.session.invalidate();

@@ -5,7 +5,8 @@ use crate::{
     board_policy::Digests,
     firmware,
     mcu::{Command, Operation},
-    session::Epoch,
+    mcu_rx::Origin,
+    session::{Epoch, Ticket},
     tlv,
     transport::{self, EventFailure, Link, Publication, SessionTransport},
 };
@@ -402,12 +403,44 @@ pub enum Failure<E> {
     Transaction(EventFailure<E, Error>),
 }
 
+/// Original accepted HIF transaction and receive admission.
+///
+/// This receipt identifies a result, not a firmware dispatcher return,
+/// producer exclusion, or downstream transport fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Completion {
+    ticket: Ticket,
+    origin: Origin,
+    suspended: bool,
+}
+
+impl Completion {
+    /// Original nonreused host ticket, including the wire sequence.
+    #[must_use = "correlate the original transaction, not the next sequence"]
+    pub const fn ticket(self) -> Ticket {
+        self.ticket
+    }
+
+    /// Original physical MCU receive admission of the accepted result.
+    #[must_use = "retain the original event ingress identity"]
+    pub const fn origin(self) -> Origin {
+        self.origin
+    }
+
+    /// Direction confirmed by this exact transaction.
+    #[must_use = "retain the original HIF direction"]
+    pub const fn suspended(self) -> bool {
+        self.suspended
+    }
+}
+
 /// Owns the HIF state for exactly one firmware boot.
 #[derive(Debug)]
 pub struct Owner {
     epoch: Epoch,
     interface: Interface,
     state: State,
+    completion: Option<Completion>,
 }
 
 impl Owner {
@@ -418,6 +451,7 @@ impl Owner {
             epoch,
             interface,
             state: State::Active,
+            completion: None,
         }
     }
 
@@ -431,6 +465,14 @@ impl Owner {
     #[must_use = "gate ordinary commands on the confirmed HIF state"]
     pub const fn state(&self) -> State {
         self.state
+    }
+
+    /// Last accepted original HIF result for the currently confirmed
+    /// state. Boot-active state has no result. Definite nonpublication
+    /// preserves the previous result; ambiguous failure invalidates it.
+    #[must_use = "use the result only with the original epoch and direction"]
+    pub const fn completion(&self) -> Option<Completion> {
+        self.completion
     }
 
     /// Execute a HIF transition while exclusively owning the command path.
@@ -462,7 +504,12 @@ impl Owner {
         }
         let result = transport.hif_basic(self.interface, suspend);
         match result {
-            Ok(()) => {
+            Ok((ticket, origin)) => {
+                self.completion = Some(Completion {
+                    ticket,
+                    origin,
+                    suspended: suspend,
+                });
                 self.state = if suspend {
                     State::Suspended
                 } else {
@@ -479,6 +526,7 @@ impl Owner {
                     )
                 ) {
                     self.state = State::Faulted;
+                    self.completion = None;
                 }
                 Err(Failure::Transaction(error))
             }
