@@ -401,3 +401,71 @@ fn powered_group_requires_both_original_children_and_exclusive_root()
     );
     Ok(())
 }
+
+#[test]
+fn exact_pair_retirement_preserves_the_surviving_root_reference()
+-> Result<(), wireless_ath12k::remoteproc_power::EpochError> {
+    use wireless_ath12k::remoteproc_power::{Epoch, EpochError, PairSnapshot};
+    let original = [
+        PairSnapshot {
+            child: OFFLINE,
+            root: OFFLINE,
+            child_crashes: 3,
+            root_crashes: 7,
+        },
+        PairSnapshot {
+            child: OFFLINE,
+            root: OFFLINE,
+            child_crashes: 5,
+            root_crashes: 7,
+        },
+    ];
+    let epochs = [Epoch::prepare(original[0])?, Epoch::prepare(original[1])?];
+    let running = original.map(|pair| PairSnapshot {
+        child: RUNNING,
+        root: Snapshot {
+            references: 2,
+            state: State::Running,
+        },
+        ..pair
+    });
+    Epoch::retirement_group(epochs, running, [false; 2])?;
+    for first in 0..2 {
+        let mut half = running.map(|pair| PairSnapshot {
+            root: RUNNING,
+            ..pair
+        });
+        half[first].child = OFFLINE;
+        let mut stopped = [false; 2];
+        stopped[first] = true;
+        Epoch::retirement_group(epochs, half, stopped)?;
+        // A root that lost both references prematurely is not a valid
+        // retirement of just one child, even if it is reported offline.
+        assert_eq!(
+            Epoch::retirement_group(
+                epochs,
+                half.map(|pair| PairSnapshot {
+                    root: OFFLINE,
+                    ..pair
+                }),
+                stopped
+            ),
+            Err(EpochError::State)
+        );
+        // Nor does a child that reports an extra reference count qualify.
+        let mut extra = half;
+        extra[1 - first].child.references = 2;
+        assert_eq!(
+            Epoch::retirement_group(epochs, extra, stopped),
+            Err(EpochError::State)
+        );
+    }
+    Epoch::retirement_group(epochs, original, [true; 2])?;
+    let mut restarted = original;
+    restarted[1].child_crashes += 1;
+    assert_eq!(
+        Epoch::retirement_group(epochs, restarted, [true; 2]),
+        Err(EpochError::Changed)
+    );
+    Ok(())
+}

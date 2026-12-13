@@ -502,6 +502,30 @@ impl UserPd {
         })
     }
 
+    /// Sample the original children/root after each intentional retirement.
+    /// The original execution owner, not sysfs, consumes the references.
+    #[cfg(wireless_redox_powered_pas_trial)]
+    pub(super) fn observe_retirement_group(
+        &self,
+        peer: &Self,
+        stopped: [bool; 2],
+    ) -> Result<[PairSnapshot; 2]> {
+        if self.boot.device == peer.boot.device || !self.same_root(peer) {
+            return Err(EINVAL);
+        }
+        for (member, stopped) in [self, peer].into_iter().zip(stopped) {
+            let expected = if stopped { Phase::Offline } else { Phase::Held };
+            if member.power.phase() != expected {
+                return Err(EBUSY);
+            }
+        }
+        let epochs = [self.epoch.ok_or(EBUSY)?, peer.epoch.ok_or(EBUSY)?];
+        self.handle.with_group(&peer.handle, |pairs| {
+            Epoch::retirement_group(epochs, pairs, stopped).map_err(|_| EBUSY)?;
+            Ok(pairs)
+        })
+    }
+
     /// The shared root must be offline after all child boot references
     /// have been released. This still does not fence autonomous DMA.
     pub(crate) fn verify_root_offline(&mut self) -> Result {

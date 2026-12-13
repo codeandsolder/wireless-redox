@@ -111,13 +111,49 @@ impl Epoch {
     /// The caller verifies the two child handles are distinct and actually
     /// share the same root object.
     pub fn powered_group(epochs: [Self; 2], pairs: [PairSnapshot; 2]) -> Result<(), EpochError> {
-        for (epoch, pair) in epochs.into_iter().zip(pairs) {
-            epoch.powered(pair)?;
+        Self::retirement_group(epochs, pairs, [false; 2])
+    }
+
+    /// Check the exact original pair before and after each owned child stop.
+    ///
+    /// A stopped child must be offline with zero references; the shared
+    /// root retains exactly one reference per child not yet stopped. A
+    /// changed crash counter is not an orderly stop. This is execution
+    /// retirement only, not a DMA fence or transaction drain.
+    /// # Errors
+    /// Inconsistent state, unexpected references, or an invalidated epoch.
+    pub fn retirement_group(
+        epochs: [Self; 2],
+        pairs: [PairSnapshot; 2],
+        stopped: [bool; 2],
+    ) -> Result<(), EpochError> {
+        let remaining = 2 - u32::from(stopped[0]) - u32::from(stopped[1]);
+        let root = Snapshot {
+            references: remaining,
+            state: if remaining == 0 {
+                State::Offline
+            } else {
+                State::Running
+            },
+        };
+        for ((epoch, pair), stopped) in epochs.into_iter().zip(pairs).zip(stopped) {
+            if pair.child_crashes != epoch.child_crashes || pair.root_crashes != epoch.root_crashes
+            {
+                return Err(EpochError::Changed);
+            }
+            let expected = Snapshot {
+                references: u32::from(!stopped),
+                state: if stopped {
+                    State::Offline
+                } else {
+                    State::Running
+                },
+            };
+            if pair.child != expected || pair.root != root {
+                return Err(EpochError::State);
+            }
         }
-        if pairs[0].root != pairs[1].root
-            || pairs[0].root.references != 2
-            || pairs[0].root_crashes != pairs[1].root_crashes
-        {
+        if pairs[0].root_crashes != pairs[1].root_crashes {
             return Err(EpochError::State);
         }
         Ok(())
