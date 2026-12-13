@@ -13,7 +13,11 @@ use kernel::{
     sync::{Arc, lock::Lock},
     workqueue::{DelayedWork, WorkItem},
 };
-use wireless_ath12k::{tx_aggregate::Abort, tx_owner::Retirement};
+use wireless_ath12k::{
+    htt::umac_recovery::{Stage, StagePermit},
+    tx_aggregate::Abort,
+    tx_owner::Retirement,
+};
 
 /// An unsuccessful shared join retains either the original unjoined node
 /// or the already-joined skb/status in its original frontend.
@@ -45,6 +49,15 @@ pub(crate) trait Sink<M>: Send + Sync + 'static {
     /// No outstanding joined status/terminal owner remains.
     fn drained(&self) -> bool;
 
+    /// Same-boot accounting join: ordinary queued CPU packets may remain.
+    /// No detached terminal skb or selected/published scheduler attempt
+    /// may remain. Status-only transport work need not finish.
+    fn recovery_joined(&self) -> Result<bool>;
+
+    /// Notify the original group recovery worker after the last detached
+    /// physical terminal owner joins. Do not enter the group gate inline.
+    fn recovery_progress(&self);
+
     /// Queue the original recovery; never synchronously join this worker.
     /// Callable from NAPI and from this worker, outside the inbox lock.
     fn fault(&self);
@@ -58,6 +71,8 @@ struct Queue<M> {
     armed: bool,
     sealed: bool,
     failed: bool,
+    processing: bool,
+    recovery_waiting: bool,
 }
 
 impl<M> Queue<M> {
@@ -69,6 +84,8 @@ impl<M> Queue<M> {
             armed: false,
             sealed: false,
             failed: false,
+            processing: false,
+            recovery_waiting: false,
         }
     }
 
@@ -187,6 +204,37 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> Deferred<M, S> {
         }
     }
 
+    /// Observe/join the original physical terminal inbox after both
+    /// native TX inventories transferred and no old completion can arrive.
+    /// Unlike terminal close, preserve the live frontend and queued
+    /// CPU packet/status ownership. Never flush a worker while the
+    /// paired runtime gate is held.
+    ///
+    /// Pending installs a wake request under the same queue lock used
+    /// to complete the detached worker batch; no polling is necessary.
+    pub(crate) fn recovery_joined(this: &Arc<Self>, permit: &StagePermit) -> Result<bool> {
+        if permit.setup().boot() != this.boot || permit.stage() != Stage::PostResetStart {
+            return Err(EINVAL);
+        }
+        {
+            let mut queue = this.queue.lock();
+            if queue.failed || queue.sealed {
+                return Err(EIO);
+            }
+            if queue.processing || !queue.incoming.is_empty() || !queue.ready.is_empty() {
+                queue.recovery_waiting = true;
+                Self::arm(this, &mut queue, 0);
+                return Ok(false);
+            }
+        }
+        // Physical producers already joined. If the original MAC still
+        // owns a flight here, no later hardware completion can resolve it.
+        if !this.sink.recovery_joined()? {
+            return Err(EIO);
+        }
+        Ok(true)
+    }
+
     /// Close only after all physical callbacks and fenced producers have
     /// joined. Never wait here with the shared control/physical locks held.
     /// A failed join leaves its exact pending owners for explicit recovery.
@@ -233,6 +281,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> WorkItem for Deferred<M, S> {
             } else {
                 tx_skb::Retained::new()
             };
+            queue.processing = !ready.is_empty() || !incoming.is_empty();
             (ready, incoming, core::mem::take(&mut queue.credit))
         };
         // Linear reversal is off the IRQ path, and the original metadata
@@ -273,9 +322,10 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> WorkItem for Deferred<M, S> {
         let retry = matches!(status, StatusPass::Retry);
         let more = matches!(status, StatusPass::Progress | StatusPass::Retry);
         failed |= matches!(status, StatusPass::Fault(_));
-        {
+        let wake_recovery = {
             let mut queue = this.queue.lock();
             queue.ready = ready;
+            queue.processing = false;
             queue.armed = false;
             queue.failed |= failed;
             queue.credit |= more || failed;
@@ -284,6 +334,17 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<M>> WorkItem for Deferred<M, S> {
             if !(queue.sealed && retry) {
                 Self::arm(&this, &mut queue, if retry { 1 } else { 0 });
             }
+            if queue.recovery_waiting
+                && (queue.failed || (queue.incoming.is_empty() && queue.ready.is_empty()))
+            {
+                queue.recovery_waiting = false;
+                true
+            } else {
+                false
+            }
+        };
+        if wake_recovery {
+            this.sink.recovery_progress();
         }
         match status {
             StatusPass::Fault(reason) => this.sink.status_fault(reason),

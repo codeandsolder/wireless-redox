@@ -299,6 +299,7 @@ static WAVE_CONTROL_ENQUEUE: fn(
 struct ProbeSignals;
 impl wave::core_sink::Signals for ProbeSignals {
     fn wake(&self) {}
+    fn recovery_progress(&self) {}
     fn fault(&self, _: wave::Failure) {}
     fn lost(&self, _: wireless_cfg80211::dispatch::Error) {}
 }
@@ -357,6 +358,11 @@ static WAVE_INBOX_TERMINAL: fn(
     (),
     wireless_ath12k::tx_owner::Retirement<PhysicalOwner>,
 > = TerminalInbox::terminal;
+#[used]
+static WAVE_INBOX_RECOVERY_JOINED: fn(
+    &kernel::sync::Arc<TerminalInbox>,
+    &wireless_ath12k::htt::umac_recovery::StagePermit,
+) -> Result<bool> = TerminalInbox::recovery_joined;
 #[used]
 static WAVE_INBOX_ABORTED: fn(
     &kernel::sync::Arc<TerminalInbox>,

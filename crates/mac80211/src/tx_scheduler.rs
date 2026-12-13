@@ -640,6 +640,23 @@ where
         Ok(self.owners[self.owner_index(id)?].airtime[ac.index()])
     }
 
+    /// All original selected queues and physical/private TX attempts
+    /// have joined. CPU-owned queued packets may survive a same-boot
+    /// recovery, including packets with zero airtime estimate.
+    #[must_use = "do not resume a radio with outstanding TX ownership"]
+    pub fn recovery_joined(&self) -> bool {
+        self.total == 0
+            && self.active.iter().all(|ac| ac.pending == 0)
+            && self
+                .queues
+                .iter()
+                .all(|queue| !queue.selected && queue.outstanding == 0)
+            && self
+                .packets
+                .iter()
+                .all(|packet| !matches!(packet.state, PacketState::Flight(_)))
+    }
+
     /// Device-wide outstanding AQL estimate.
     #[must_use = "read the device airtime debt"]
     pub const fn total_pending_us(&self) -> u64 {

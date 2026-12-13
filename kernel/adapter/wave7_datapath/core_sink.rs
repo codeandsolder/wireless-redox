@@ -34,6 +34,7 @@ type Project<F> = for<'a> fn(&'a mut F) -> dispatch::Result<Projection<'a>>;
 /// these calls nor the notification transport runs with Core locked.
 pub(crate) trait Signals: Send + Sync + 'static {
     fn wake(&self);
+    fn recovery_progress(&self);
     fn fault(&self, failure: Failure);
     fn lost(&self, error: dispatch::Error);
 }
@@ -377,6 +378,26 @@ where
 
     fn drained(&self) -> bool {
         self.empty()
+    }
+
+    fn recovery_joined(&self) -> Result<bool> {
+        if self.joined.lock().is_some() {
+            return Ok(false);
+        }
+        let target = self.target().ok_or(ENODEV)?;
+        target
+            .core
+            .inspect_retained(target.id, |frontend, _| {
+                target
+                    .owner(frontend)
+                    .map(|data| data.radio.recovery_joined())
+            })
+            .map_err(|error| Error::from_errno(error.linux()))?
+            .map_err(|error| Error::from_errno(error.linux()))
+    }
+
+    fn recovery_progress(&self) {
+        self.signals.recovery_progress();
     }
 
     fn wake(&self) {

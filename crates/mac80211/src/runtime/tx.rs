@@ -1540,6 +1540,13 @@ where
         Ok(peer.take().ok_or(Error::Stale)?.security.keys)
     }
 
+    /// Original scheduler attempts joined, without discarding queued CPU
+    /// packets, their status cookies, peer/key epochs or BA sessions.
+    #[must_use = "verify the original TX accounting before recovery"]
+    pub fn recovery_joined(&self) -> bool {
+        self.scheduler.recovery_joined()
+    }
+
     /// Device-wide pending estimated airtime (microseconds).
     #[must_use = "inspect pending physical ownership"]
     pub const fn pending_us(&self) -> u64 {
