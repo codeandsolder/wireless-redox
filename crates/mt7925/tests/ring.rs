@@ -228,6 +228,68 @@ fn non_power_of_two_rx_wrap_and_invalid_extent() -> Result<(), String> {
 }
 
 #[test]
+fn fenced_receive_prefix_excludes_posted_future_traffic() -> Result<(), String> {
+    use wireless_mt7925::rx::DrainPrefix;
+
+    let kind = RingKind::RxData;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, 1535)?;
+    let buf = check(Buffer::new(0x4000, 1024))?;
+    for id in 1..=5 {
+        check(ring.stage_rx(buf, id))?;
+    }
+    assert_eq!(check(ring.publish())?, 5);
+    // Two complete frames straddle the non-power-of-two ring wrap.
+    let complete = RawDescriptor([0, (3 << 30) | (512 << 16), 0, 9]);
+    backend.0.borrow_mut().descriptors[1535] = complete;
+    backend.0.borrow_mut().descriptors[0] = complete;
+    let mut prefix = DrainPrefix::new(check(ring.completed_rx_prefix())?, true);
+    assert_eq!(ring.published(), 5);
+    // New traffic arrives before the worker consumes the snapshot.
+    backend.0.borrow_mut().descriptors[1] = complete;
+    backend.0.borrow_mut().descriptors[2] = complete;
+    for id in 1..=2 {
+        let item = check(ring.poll_rx())?.ok_or("captured RX")?;
+        assert_eq!(item.owner, id);
+        prefix.retired(item.completion.last);
+        assert_eq!(prefix.done(), id == 2);
+    }
+    // Later traffic is still owned and available to the normal RX path.
+    assert_eq!(ring.published(), 3);
+    for id in 3..=4 {
+        let item = check(ring.poll_rx())?.ok_or("later RX")?;
+        assert_eq!(item.owner, id);
+    }
+    assert_eq!(check(ring.completed_rx_prefix())?, 0);
+    ring.begin_drain_after_fence();
+    assert_eq!(check(ring.drain_next())?, Some(5));
+    Ok(())
+}
+
+#[test]
+fn invalid_completed_receive_prefix_preserves_original_owners() -> Result<(), String> {
+    let kind = RingKind::RxMcu;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, 0)?;
+    let buf = check(Buffer::new(0x4000, 1024))?;
+    check(ring.stage_rx(buf, 1))?;
+    check(ring.stage_rx(buf, 2))?;
+    check(ring.publish())?;
+    backend.0.borrow_mut().descriptors[0] = RawDescriptor([0, (3 << 30) | (512 << 16), 0, 9]);
+    backend.0.borrow_mut().descriptors[1] = RawDescriptor([0, (3 << 30) | (1025 << 16), 0, 0]);
+    assert_eq!(
+        ring.completed_rx_prefix(),
+        Err(Error::Descriptor(DescriptorError::RxLengthExceedsBuffer))
+    );
+    assert_eq!(ring.published(), 2);
+    assert!(ring.is_faulted());
+    ring.begin_drain_after_fence();
+    assert_eq!(check(ring.drain_next())?, Some(1));
+    assert_eq!(check(ring.drain_next())?, Some(2));
+    Ok(())
+}
+
+#[test]
 fn invalid_index_and_barrier_never_retire_owner() -> Result<(), String> {
     let kind = RingKind::TxFirmware;
     let mut storage = slots(kind);
@@ -1035,4 +1097,99 @@ mod data_tx {
         assert_eq!(count.get(), 1);
         Ok(())
     }
+}
+
+/// Replay the observed descriptor counts and old-WCID ordinals from the
+/// stock native-sequence BSS retirement trial. Packet contents are not
+/// reproduced; the ring's owners stand for the corresponding descriptors.
+/// This checks finite join behavior *given* a qualified producer boundary,
+/// not whether the observed STA acknowledgement establishes that boundary.
+fn replay_retirement_prefix(capture: &str) -> Result<[usize; 2], String> {
+    use wireless_mt7925::rx::DrainPrefix;
+    let mut words = capture.split_whitespace().map(str::parse::<usize>);
+    let mut next =
+        || -> Result<usize, String> { check(words.next().ok_or("missing capture word")?) };
+    let tail = next()?;
+    let at_ack = next()?;
+    let at_release = next()?;
+    let observed = next()?;
+    let matching = words
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let kind = RingKind::RxData;
+    let count = kind.spec().count;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, tail)?;
+    let buffer = check(Buffer::new(0x4000, 1024))?;
+    let complete = RawDescriptor([0, (3 << 30) | (512 << 16), 0, 9]);
+    for owner in 1..count {
+        check(ring.stage_rx(buffer, check(u32::try_from(owner))?))?;
+    }
+    assert_eq!(check(ring.publish())?, count - 1);
+    for ordinal in 0..at_ack {
+        backend.0.borrow_mut().descriptors[(tail + ordinal) % count] = complete;
+    }
+    let mut prefix = DrainPrefix::new(check(ring.completed_rx_prefix())?, true);
+    for ordinal in at_ack..at_release {
+        backend.0.borrow_mut().descriptors[(tail + ordinal) % count] = complete;
+    }
+    let mut old = [0; 2];
+    for ordinal in 1..=at_release {
+        let item = check(ring.poll_rx())?.ok_or("release prefix descriptor")?;
+        assert_eq!(item.owner, check(u32::try_from(ordinal))?);
+        if matching.binary_search(&ordinal).is_ok() {
+            old[usize::from(prefix.done())] += 1;
+        }
+        prefix.retired(item.completion.last);
+        assert_eq!(prefix.done(), ordinal >= at_ack);
+    }
+    // Refill actual consumed slots, then cross the physical ring again.
+    for owner in count..count + at_release {
+        check(ring.stage_rx(buffer, check(u32::try_from(owner))?))?;
+    }
+    assert_eq!(check(ring.publish())?, at_release);
+    for ordinal in at_release..observed {
+        backend.0.borrow_mut().descriptors[(tail + ordinal) % count] = complete;
+    }
+    for ordinal in at_release + 1..=observed {
+        let item = check(ring.poll_rx())?.ok_or("subsequent RX descriptor")?;
+        assert_eq!(item.owner, check(u32::try_from(ordinal))?);
+        assert!(prefix.done());
+        if matching.binary_search(&ordinal).is_ok() {
+            old[1] += 1;
+        }
+        prefix.retired(item.completion.last);
+    }
+    assert_eq!(check(ring.completed_rx_prefix())?, 0);
+    ring.begin_drain_after_fence();
+    for ordinal in observed + 1..count + at_release {
+        assert_eq!(
+            check(ring.drain_next())?,
+            Some(check(u32::try_from(ordinal))?)
+        );
+    }
+    assert_eq!(check(ring.drain_next())?, None);
+    assert_eq!(old.iter().sum::<usize>(), matching.len());
+    Ok(old)
+}
+
+#[test]
+fn captured_retirement_prefix_survives_refill_and_physical_wrap() -> Result<(), String> {
+    assert_eq!(
+        replay_retirement_prefix(include_str!("fixtures/bss-retirement-prefix-wyse.txt"))?,
+        [333, 0],
+    );
+    Ok(())
+}
+
+#[test]
+fn physical_sta_ack_prefix_does_not_cover_downstream_pse_backlog() -> Result<(), String> {
+    // All 1535 usable descriptors were complete at the acknowledged
+    // removal. The original host prefix finished, but hardware refilled
+    // another 236 matching old-WCID MAC descriptors beyond it.
+    assert_eq!(
+        replay_retirement_prefix(include_str!("fixtures/bss-retirement-backlog-wyse.txt"))?,
+        [1530, 236],
+    );
+    Ok(())
 }

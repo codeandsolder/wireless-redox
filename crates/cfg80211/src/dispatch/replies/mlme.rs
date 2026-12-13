@@ -244,6 +244,17 @@ impl Mlme {
         })
     }
 
+    /// Report a temporary association refusal with the original AP's
+    /// comeback interval in time units, not converted milliseconds.
+    /// # Errors
+    /// Insufficient output.
+    pub fn comeback(self, peer: [u8; 6], interval_tu: u32, output: Encoding<'_>) -> Result<Event> {
+        self.event(u::NL80211_CMD_ASSOC_COMEBACK, output, |a| {
+            a.push(u::NL80211_ATTR_MAC, &peer)?;
+            a.u32(u::NL80211_ATTR_TIMEOUT, interval_tu)
+        })
+    }
+
     /// Report a protection rejection without treating it as admitted MLME.
     /// The caller retains one gate for the entire interface lifetime and
     /// resets it on the actual connect-result/roam transition. Like cfg80211,

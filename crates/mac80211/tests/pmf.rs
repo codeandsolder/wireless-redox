@@ -504,3 +504,70 @@ fn public_action_protection_is_negotiated_per_peer_and_address_class() {
         assert_eq!(decide(13, true, &body, ACTIVE), Ok(Plan::Clear));
     }
 }
+
+#[test]
+fn software_receive_integrity_rekey_is_atomic_and_does_not_reset_replay() -> TestResult {
+    let scope = Scope::Group {
+        peer: core::num::NonZeroU64::MIN,
+        link: core::num::NonZeroU64::MIN,
+    };
+    let mut keys = check(BipKeys::new_management(scope, true))?;
+    let mut retired = None;
+    let initial = PacketNumber::new(30);
+    let first = check(keys.install_receive_integrity(
+        4,
+        BipAlgorithm::Cmac128,
+        initial,
+        &mut Some([1; 16]),
+        &mut retired,
+    ))?;
+    let epoch = keys.epoch(4).ok_or("first epoch")?;
+    let same = check(keys.install_receive_integrity(
+        4,
+        BipAlgorithm::Cmac128,
+        PacketNumber::new(1),
+        &mut Some([1; 16]),
+        &mut retired,
+    ))?;
+    assert_eq!(same, first);
+    assert_eq!(keys.epoch(4), Some(epoch));
+    assert_eq!(check(keys.floor(first, Traffic::Management))?, initial);
+    let sibling = check(keys.install_receive_integrity(
+        5,
+        BipAlgorithm::Cmac128,
+        None,
+        &mut Some([2; 16]),
+        &mut retired,
+    ))?;
+    let current = keys.epoch(4);
+    let mut duplicate = Some([2; 16]);
+    assert!(
+        keys.install_receive_integrity(
+            4,
+            BipAlgorithm::Cmac128,
+            None,
+            &mut duplicate,
+            &mut retired
+        )
+        .is_err()
+    );
+    assert_eq!(keys.epoch(4), current);
+    assert_eq!(keys.live(5), Some(sibling));
+    assert!(retired.is_none());
+    assert!(duplicate.is_some());
+    let replacement = check(keys.install_receive_integrity(
+        4,
+        BipAlgorithm::Cmac128,
+        PacketNumber::new(5),
+        &mut Some([3; 16]),
+        &mut retired,
+    ))?;
+    assert_ne!(replacement, first);
+    assert_eq!(retired, Some([1; 16]));
+    assert_eq!(
+        check(keys.floor(replacement, Traffic::Management))?,
+        PacketNumber::new(5)
+    );
+    assert!(keys.check_epoch(epoch).is_err());
+    Ok(())
+}

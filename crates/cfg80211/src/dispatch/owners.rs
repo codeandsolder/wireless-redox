@@ -978,6 +978,8 @@ where
     }
     queue.push(packet).map_err(|error| match error {
         crate::endpoint::Rejected::Closed(owner) => (Error::DOWN, owner),
-        crate::endpoint::Rejected::Full(owner) => (Error::BUSY, owner),
+        crate::endpoint::Rejected::Full(owner) | crate::endpoint::Rejected::Paused(owner) => {
+            (Error::BUSY, owner)
+        }
     })
 }

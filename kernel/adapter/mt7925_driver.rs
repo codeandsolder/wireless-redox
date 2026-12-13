@@ -17,7 +17,7 @@ use kernel::{
     sync::{Arc, Mutex},
 };
 use wireless_mt7925::{
-    lifecycle::{self, entry},
+    lifecycle::{self, entry, power},
     session::Epoch,
 };
 
@@ -200,6 +200,12 @@ pub(crate) unsafe trait Frontend: Sized + Send + 'static {
         stations: &Arc<Stations<Self::Account, Self::Status>>,
     ) -> Result<(Self::Events, Self::Receive, [Self::Other; 2])>;
     fn publish(&mut self, port: Arc<Port<Self>>) -> Result;
+    /// Join the upper graph without permanently closing publication.
+    /// Retain the exact partial pause if a producer cannot join.
+    fn pause_upper(&mut self) -> Result;
+    /// Restore the original upper graph after native wake or rollback.
+    /// Must be retryable after a partial pause or restoration.
+    fn resume_upper(&mut self) -> Result;
     fn unpublish(&mut self) -> Result;
     fn retire_frontend(&mut self, retired: &DeviceRetirement<'_, Self>) -> Result;
 }
@@ -222,8 +228,16 @@ impl<P: Frontend> DeviceRetirement<'_, P> {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AdmissionPhase {
+    Private,
+    Open,
+    Paused,
+    Closed,
+}
+
 struct Admission<P: Frontend> {
-    open: bool,
+    phase: AdmissionPhase,
     native: Option<Native<P>>,
 }
 
@@ -240,7 +254,7 @@ impl<P: Frontend> Port<P> {
     fn new(reservation: Reservation) -> Result<Arc<Self>> {
         Ok(Arc::pin_init(
             pin_init!(Self {
-                admission <- kernel::new_mutex!(Admission { open: false, native: None }, "mt7925-pci-entry"),
+                admission <- kernel::new_mutex!(Admission { phase: AdmissionPhase::Private, native: None }, "mt7925-pci-entry"),
                 reservation,
             }),
             GFP_KERNEL,
@@ -256,8 +270,10 @@ impl<P: Frontend> Port<P> {
     /// before unpublish and native retirement. This is a sleepable API.
     pub(crate) fn with_live<R>(&self, operation: impl FnOnce(Live<'_, P>) -> R) -> Result<R> {
         let mut admission = self.admission.lock();
-        if !admission.open {
-            return Err(ENODEV);
+        match admission.phase {
+            AdmissionPhase::Open => {}
+            AdmissionPhase::Paused => return Err(EBUSY),
+            AdmissionPhase::Private | AdmissionPhase::Closed => return Err(ENODEV),
         }
         let live = admission
             .native
@@ -269,6 +285,9 @@ impl<P: Frontend> Port<P> {
 
     fn open(&self) -> Result {
         let mut admission = self.admission.lock();
+        if admission.phase != AdmissionPhase::Private {
+            return Err(EBUSY);
+        }
         if admission
             .native
             .as_mut()
@@ -277,12 +296,12 @@ impl<P: Frontend> Port<P> {
         {
             return Err(EPIPE);
         }
-        admission.open = true;
+        admission.phase = AdmissionPhase::Open;
         Ok(())
     }
 
     fn close(&self) {
-        self.admission.lock().open = false;
+        self.admission.lock().phase = AdmissionPhase::Closed;
     }
 }
 
@@ -318,6 +337,7 @@ impl Failure {
 
 struct Owned<P: Frontend> {
     entry: entry::Owner,
+    power: power::Owner,
     frontend: P,
     port: Arc<Port<P>>,
     publication_attempted: bool,
@@ -346,6 +366,34 @@ impl<P: Frontend> Owned<P> {
             port: &self.port,
             attempted: &mut self.publication_attempted,
         })
+    }
+
+    fn suspend(&mut self, pdev: &pci::Device<Core>) -> Result {
+        if self.entry.state() != entry::State::Live {
+            return Err(ENODEV);
+        }
+        self.power
+            .suspend(&mut Operations {
+                pdev,
+                frontend: &mut self.frontend,
+                port: &self.port,
+                attempted: &mut self.publication_attempted,
+            })
+            .map_err(power_errno)
+    }
+
+    fn resume(&mut self, pdev: &pci::Device<Core>) -> Result {
+        if self.entry.state() != entry::State::Live {
+            return Err(ENODEV);
+        }
+        self.power
+            .resume(&mut Operations {
+                pdev,
+                frontend: &mut self.frontend,
+                port: &self.port,
+                attempted: &mut self.publication_attempted,
+            })
+            .map_err(power_errno)
     }
 
     /// Deliberately retain the complete original owner in its reserved
@@ -429,7 +477,7 @@ impl<P: Frontend> entry::Platform for Operations<'_, P> {
         // operation or new device generation may be admitted here.
         {
             let admission = self.port.admission.lock();
-            if admission.open || admission.native.is_some() {
+            if admission.phase != AdmissionPhase::Closed || admission.native.is_some() {
                 return Err(Failure::Kernel(EBUSY));
             }
         }
@@ -447,6 +495,62 @@ impl<P: Frontend> entry::Platform for Operations<'_, P> {
     }
 }
 
+#[inline(never)]
+fn power_errno(failure: power::Failure<Error>) -> Error {
+    pr_err!("MT7925 power transition failed: {:?}\n", failure);
+    match failure {
+        power::Failure::State(_) => EBUSY,
+        power::Failure::Resume(step) => step.error,
+        power::Failure::Suspend { original, .. } => original.error,
+    }
+}
+
+impl<P: Frontend> power::Platform for Operations<'_, P> {
+    type Error = Error;
+
+    fn pause_upper(&mut self) -> Result {
+        self.frontend.pause_upper()
+    }
+
+    fn suspend_native(&mut self) -> Result {
+        // Acquire the exact Port after all upper producers have joined.
+        // No callback that needs the Port is joined under its mutex.
+        let mut admission = self.port.admission.lock();
+        if admission.phase != AdmissionPhase::Open {
+            return Err(EBUSY);
+        }
+        admission.phase = AdmissionPhase::Paused;
+        let native = admission.native.as_mut().ok_or(ENODEV)?;
+        // SAFETY: the original bus callback owns the PCI device lock;
+        // upper pause completed and the entry gate excludes new access.
+        // Entry to this transaction also requires HIF result exclusion.
+        unsafe { native.suspend_locked(self.pdev) }.map_err(|error| {
+            pr_err!("MT7925 native suspend: {:?}\n", error);
+            native_errno(&error)
+        })
+    }
+
+    fn resume_native(&mut self) -> Result {
+        let mut admission = self.port.admission.lock();
+        if admission.phase != AdmissionPhase::Paused {
+            return Err(EBUSY);
+        }
+        let native = admission.native.as_mut().ok_or(ENODEV)?;
+        // SAFETY: the original bus callback retains PCI device identity,
+        // upper admission is paused and HIF result producers are fenced.
+        unsafe { native.resume_locked(self.pdev) }.map_err(|error| {
+            pr_err!("MT7925 native resume: {:?}\n", error);
+            native_errno(&error)
+        })?;
+        admission.phase = AdmissionPhase::Open;
+        Ok(())
+    }
+
+    fn resume_upper(&mut self) -> Result {
+        self.frontend.resume_upper()
+    }
+}
+
 /// Real Rust PCI driver implementation parameterized by the upper MAC.
 /// The diagnostic instantiates this type without registering it.
 #[pin_data(PinnedDrop)]
@@ -456,6 +560,24 @@ pub(crate) struct Driver<P: Frontend> {
 }
 
 impl<P: Frontend> Driver<P> {
+    /// Original sleepable PCI callback entry, not registered yet.
+    ///
+    /// # Safety
+    /// The original device lock is held and the exact firmware HIF
+    /// result publication/exclusion contract is established.
+    pub(crate) unsafe fn suspend_locked(pdev: &pci::Device<Core>, this: Pin<&Self>) -> Result {
+        this.owner.lock().as_mut().ok_or(ENODEV)?.suspend(pdev)
+    }
+
+    /// Original sleepable PCI wake entry, not registered yet.
+    ///
+    /// # Safety
+    /// Same original device lock and HIF exclusion contract; PCI core
+    /// has restored the configuration and access before calling.
+    pub(crate) unsafe fn resume_locked(pdev: &pci::Device<Core>, this: Pin<&Self>) -> Result {
+        this.owner.lock().as_mut().ok_or(ENODEV)?.resume(pdev)
+    }
+
     #[inline(never)]
     fn prepare(pdev: &pci::Device<Core>) -> Result<KBox<Owned<P>>> {
         if !wireless_mt7925::pci::matches(pdev.vendor_id().as_raw(), pdev.device_id()) {
@@ -485,6 +607,7 @@ impl<P: Frontend> Driver<P> {
         port.admission.lock().native = Some(native);
         Ok(owner.write(Owned {
             entry: entry::Owner::new(),
+            power: power::Owner::new(),
             frontend,
             port,
             publication_attempted: false,

@@ -148,13 +148,15 @@ fn exact_source_revision_survives_refresh_and_retains_independent_ie_owners() ->
     assert_eq!(view.preferred.ssid, Ssid::Named(b"child"));
     assert_eq!(view.preferred.capability, 1);
     assert_eq!(view.preferred.timestamp, 11);
+    assert_eq!(*view.preferred.metadata, meta(10, FREQ));
+    assert_eq!(view.preferred.source(), source);
     assert_eq!(view.preferred.ies.as_ptr(), child_owner);
     assert_eq!(original(&view.preferred)?.ies.as_ptr(), original_ies);
     assert_eq!(provenance(&view.preferred)?.source, source);
     assert_eq!(provenance(&view.preferred)?.identity.offset, first_offset);
     assert!(store.source(child, Kind::Beacon).is_none());
-    let hold = checked(store.select(selection(b"child", OTHER), 10, |v| {
-        v.preferred.ies.as_ptr() == child_owner
+    let (hold, ()) = checked(store.select(selection(b"child", OTHER), 10, |v| {
+        (v.preferred.ies.as_ptr() == child_owner).then_some(())
     }))?;
     assert_eq!(hold.id(), child);
 
@@ -354,7 +356,7 @@ fn direct_refresh_and_hidden_beacon_are_independent_dependencies() -> TestResult
         provenance(&view.beacon.ok_or("hidden beacon")?)?.source,
         beacon
     );
-    let hold = checked(store.select(selection(b"child", OTHER), 2, |_| true))?;
+    let (hold, ()) = checked(store.select(selection(b"child", OTHER), 2, |_| Some(())))?;
     let direct = frame(OTHER, Some(b"child"), true, 3)?;
     let direct_ptr = direct[36..].as_ptr();
     let update = checked(store.inform(direct, meta(3, FREQ)))?;
@@ -593,7 +595,9 @@ fn scan_dump_uses_reconstructed_bssid_ies_and_original_timestamps() -> TestResul
     assert_eq!(nla(attrs, u::NL80211_BSS_SEEN_MS_AGO)?, 1u32.to_ne_bytes());
     assert_eq!(nla(attrs, u::NL80211_BSS_CAPABILITY)?, 1u16.to_ne_bytes());
     assert_eq!(nla(attrs, u::NL80211_BSS_PRESP_DATA)?, []);
-    let hold = checked(store.select(selection(b"child", OTHER), 12, |v| v.has_probe))?;
+    let (hold, ()) = checked(store.select(selection(b"child", OTHER), 12, |v| {
+        v.has_probe.then_some(())
+    }))?;
     assert_eq!(hold.id(), child);
     checked(store.release(hold))?;
     Ok(())

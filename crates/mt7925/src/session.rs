@@ -3,7 +3,11 @@
 
 use core::num::NonZeroU64;
 
-use crate::mcu::{self, Command, Response, Sequence};
+use crate::{
+    hif,
+    mcu::{self, Command, Response, Sequence},
+    pci::RingKind,
+};
 
 /// Boot identity supplied by the device owner, including device instance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,27 +44,43 @@ pub enum Reply {
     Expected,
     /// Match a command-specific firmware event identifier as well as sequence.
     Event(u8),
+    /// Retain the command until a qualified sequence-echoing unified
+    /// unsolicited result is accepted on the dedicated MCU RX stream.
+    UnsolicitedMcuEvent(u8),
     /// Match the unified result event and its command identifier, then decode status.
     UnifiedResult,
+    /// Unified command result on the ordered MCU receive stream.
+    UnifiedMcuResult,
+    /// Address-bound register query on the ordered MCU receive stream.
+    Registers,
 }
 
 impl Reply {
     pub(crate) const fn event_id(self) -> Option<u8> {
         match self {
             Self::Event(id) => Some(id),
-            Self::UnifiedResult => Some(1),
+            Self::Registers => Some(mcu::RegisterQuery::EVENT),
+            Self::UnifiedResult | Self::UnifiedMcuResult => Some(1),
             _ => None,
         }
     }
 
-    pub(crate) fn decode(
+    pub(crate) fn decode<'a>(
         self,
         command: Command,
         sequence: mcu::Sequence,
-        packet: &[u8],
-    ) -> Result<Response<'_>, mcu::Error> {
+        packet: &'a [u8],
+        request: &[u8],
+    ) -> Result<Response<'a>, mcu::Error> {
         let response = command.response(sequence, packet)?;
-        if self != Self::UnifiedResult {
+        if self == Self::Registers {
+            let Response::Data(payload) = response else {
+                return Err(mcu::Error::WrongCommand);
+            };
+            mcu::RegisterQuery::parse(request)?.decode(payload)?;
+            return Ok(response);
+        }
+        if !matches!(self, Self::UnifiedResult | Self::UnifiedMcuResult) {
             return Ok(response);
         }
         let Command::Unified { id, .. } = command else {
@@ -100,11 +120,13 @@ pub enum Error {
     WrongTicket,
     /// Device generation does not match the required epoch.
     WrongEpoch,
+    /// A frame arrived from a ring outside its receive contract.
+    WrongRing,
     /// Unique host transaction serial has been exhausted.
     Exhausted,
     /// Raw firmware scatter cannot reserve a solicited response.
     ScatterReply,
-    /// A result policy was requested for a command without a unified ACK.
+    /// The command and its completion policy or extent do not match.
     ReplyPolicy,
     /// MCU header or response validation failed.
     Wire(mcu::Error),
@@ -113,6 +135,8 @@ pub enum Error {
 /// Unsolicited event view; unknown identifiers remain available to dispatch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Event<'a> {
+    /// Physical receive stream, independent of the wire event identity.
+    pub ring: RingKind,
     /// Primary firmware event identifier.
     pub id: u8,
     /// Extended firmware event identifier.
@@ -127,7 +151,22 @@ pub struct Event<'a> {
     pub payload: &'a [u8],
 }
 
-/// Ingress disposition. Only a matching solicited result retires the owner.
+impl Event<'_> {
+    /// Whether this event belongs to the unified unsolicited namespace.
+    #[must_use = "select the original event namespace"]
+    pub const fn unified(self) -> bool {
+        self.options & 6 == 6
+    }
+
+    /// Whether this event belongs to the legacy unsolicited namespace.
+    #[must_use = "select the original event namespace"]
+    pub const fn legacy(self) -> bool {
+        self.options & 6 == 4
+    }
+}
+
+/// Ingress disposition. A solicited result can retire its reservation here;
+/// a dedicated unsolicited waiter validates and completes its own ticket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ingress<'a> {
     /// Unsolicited event to dispatch without retiring a command.
@@ -206,8 +245,28 @@ impl Session {
         if command == Command::FirmwareScatter && reply != Reply::None {
             return Err(Error::ScatterReply);
         }
-        if reply == Reply::UnifiedResult
-            && !matches!(command, Command::Unified { id, operation: mcu::Operation::Set } if !matches!(id, 0x07 | 0x0e | 0x32 | 0x46))
+        if matches!(reply, Reply::UnsolicitedMcuEvent(_))
+            && !matches!(command, Command::Unified { .. })
+        {
+            return Err(Error::ReplyPolicy);
+        }
+        // HIF BASIC retries the entire original command after allocation
+        // failure. A multi-TLV command can therefore publish multiple
+        // results; reserve CID 7 for the exact typed single-TLV exchange.
+        if hif::is_command(command)
+            && (command != hif::COMMAND
+                || reply != Reply::UnsolicitedMcuEvent(hif::EVENT)
+                || payload_len != hif::REQUEST_LEN)
+        {
+            return Err(Error::ReplyPolicy);
+        }
+        if matches!(reply, Reply::UnifiedResult | Reply::UnifiedMcuResult)
+            && !matches!(command, Command::Unified { id, operation: mcu::Operation::Set } if !matches!(id, 0x0e | 0x32 | 0x46))
+        {
+            return Err(Error::ReplyPolicy);
+        }
+        if (reply == Reply::Registers) != (command == mcu::RegisterQuery::COMMAND)
+            || reply == Reply::Registers && !mcu::RegisterQuery::valid_len(payload_len)
         {
             return Err(Error::ReplyPolicy);
         }
@@ -238,7 +297,12 @@ impl Session {
         let pending = self.prepared(ticket)?;
         self.state = match pending.reply {
             Reply::None => State::Idle,
-            Reply::Expected | Reply::Event(_) | Reply::UnifiedResult => State::Waiting(pending),
+            Reply::Expected
+            | Reply::Event(_)
+            | Reply::UnsolicitedMcuEvent(_)
+            | Reply::UnifiedResult
+            | Reply::UnifiedMcuResult
+            | Reply::Registers => State::Waiting(pending),
         };
         Ok(())
     }
@@ -274,6 +338,29 @@ impl Session {
         }
     }
 
+    // Match the exact waiting reservation. The transport separately checks
+    // its original publication boundary and validates the event payload.
+    pub(crate) fn matches_event(&self, ticket: Ticket, event: Event<'_>) -> bool {
+        matches!(self.state, State::Waiting(pending)
+            if pending.ticket == ticket
+                && pending.reply == Reply::UnsolicitedMcuEvent(event.id))
+            && event.ring == RingKind::RxMcu
+            && event.unified()
+            && event.sequence == ticket.sequence().get()
+    }
+
+    // Only the transport that accepted the original event may complete it.
+    pub(crate) fn complete_event(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if !matches!(self.state, State::Waiting(pending)
+            if pending.ticket == ticket
+                && matches!(pending.reply, Reply::UnsolicitedMcuEvent(_)))
+        {
+            return Err(Error::WrongTicket);
+        }
+        self.state = State::Idle;
+        Ok(())
+    }
+
     /// Complete device recovery after old DMA, firmware and queued events
     /// have been fenced. The adapter supplies a strictly newer epoch.
     ///
@@ -292,12 +379,33 @@ impl Session {
     ///
     /// # Errors
     /// Wrong device epoch or malformed packet; a faulted owner rejects ingress.
-    pub fn receive<'a>(&mut self, epoch: Epoch, packet: &'a [u8]) -> Result<Ingress<'a>, Error> {
+    pub fn receive<'a>(
+        &mut self,
+        epoch: Epoch,
+        ring: RingKind,
+        packet: &'a [u8],
+    ) -> Result<Ingress<'a>, Error> {
+        self.receive_with_admission(epoch, ring, packet, true, &[])
+    }
+
+    /// The original receive owner can exclude an already queued solicited
+    /// record without discarding unrelated unsolicited observations.
+    pub(crate) fn receive_with_admission<'a>(
+        &mut self,
+        epoch: Epoch,
+        ring: RingKind,
+        packet: &'a [u8],
+        accept_solicited: bool,
+        request: &[u8],
+    ) -> Result<Ingress<'a>, Error> {
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
         }
         if self.state == State::Faulted {
             return Err(Error::RecoveryRequired);
+        }
+        if ring.is_tx() {
+            return Err(Error::WrongRing);
         }
         let prefix = packet
             .first_chunk::<40>()
@@ -307,6 +415,7 @@ impl Session {
                 .first_chunk::<{ mcu::RX_HEADER_LEN }>()
                 .ok_or(Error::Wire(mcu::Error::TruncatedResponse))?;
             return Ok(Ingress::Event(Event {
+                ring,
                 id: header[36],
                 extended_id: header[40],
                 sequence: header[37],
@@ -315,9 +424,17 @@ impl Session {
                 payload: &packet[mcu::RX_HEADER_LEN..],
             }));
         }
+        if !accept_solicited {
+            return Ok(Ingress::Unmatched);
+        }
         let State::Waiting(pending) = self.state else {
             return Ok(Ingress::Unmatched);
         };
+        // A solicited frame, even with the same sequence and numeric ID,
+        // cannot release an unsolicited completion reservation.
+        if matches!(pending.reply, Reply::UnsolicitedMcuEvent(_)) {
+            return Ok(Ingress::Unmatched);
+        }
         if let Some(id) = pending.reply.event_id()
             && prefix[36] != id
         {
@@ -325,9 +442,14 @@ impl Session {
         }
         match pending
             .reply
-            .decode(pending.command, pending.ticket.sequence, packet)
+            .decode(pending.command, pending.ticket.sequence, packet, request)
         {
             Ok(response) => {
+                if matches!(pending.reply, Reply::UnifiedMcuResult | Reply::Registers)
+                    && ring != RingKind::RxMcu
+                {
+                    return Err(Error::WrongRing);
+                }
                 self.state = State::Idle;
                 Ok(Ingress::Completed {
                     ticket: pending.ticket,
