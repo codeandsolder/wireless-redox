@@ -1097,8 +1097,13 @@ fn partial_start_and_ambiguous_control_failures_retain_resources_until_fence() -
                 check(activate(&mut owner))?;
                 owner.poll_tx(&mut ()).map(|_| ())
             }
-            Fault::Space | Fault::Stage | Fault::Publish | Fault::ReleaseAll => {
-                return Err("retirement fault belongs to the fenced case".into());
+            Fault::Space
+            | Fault::Stage
+            | Fault::Publish
+            | Fault::ReleaseAll
+            | Fault::Recover
+            | Fault::Restart => {
+                return Err("retained recovery/retirement fault belongs to the fenced case".into());
             }
             Fault::Stop | Fault::Fence => {
                 check(activate(&mut owner))?;
@@ -2551,42 +2556,67 @@ fn retained_ppe_recovery_joins_owners_and_waits_for_both_final_acks() -> Result<
 }
 
 #[test]
-fn failed_retained_rebase_never_replays_even_after_a_new_fence() -> Result<(), String> {
+fn failed_retained_recovery_never_replays_even_after_a_new_fence() -> Result<(), String> {
     use std::cell::Cell;
     use umac_recovery::run_recoveries;
     use wireless_ath12k::htt::umac_recovery::Stage;
-    let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
-    check(activate(&mut owner))?;
-    check(owner.stop(&mut ()))?;
-    trace.borrow_mut().fenced = true;
-    assert!(check(owner.poll_fence(&mut ()))?);
-    run_recoveries([BOOT, PARTNER], &Rc::new(Cell::new(0)), 1, |permit| {
-        if permit.setup().boot() == BOOT && permit.stage() == Stage::PostResetStart {
-            trace.borrow_mut().fault = Some(Fault::Recover);
-            assert_eq!(
-                owner.recover(&mut (), permit),
-                Err(OperationError::Backend(Fault::Recover))
-            );
-            assert_eq!(owner.phase(), Phase::Faulted);
-            trace.borrow_mut().fault = None;
-            check(owner.stop(&mut ()))?;
-            assert!(check(owner.poll_fence(&mut ()))?);
-            assert_eq!(
-                owner.recover(&mut (), permit),
-                Err(OperationError::Local(Error::Identity))
-            );
-        }
-        Ok(true)
-    })?;
-    assert_eq!(
-        trace
+
+    for fault in [Fault::Recover, Fault::Restart] {
+        let (mut owner, trace) = fixture(NonZeroU64::MIN)?;
+        check(activate(&mut owner))?;
+        check(owner.stop(&mut ()))?;
+        trace.borrow_mut().fenced = true;
+        assert!(check(owner.poll_fence(&mut ()))?);
+        run_recoveries([BOOT, PARTNER], &Rc::new(Cell::new(0)), 2, |permit| {
+            if permit.setup().boot() != BOOT {
+                return Ok(true);
+            }
+            if permit.stage() == Stage::PostResetStart {
+                if permit.serial() != NonZeroU64::MIN {
+                    assert_eq!(
+                        owner.recover(&mut (), permit),
+                        Err(OperationError::Local(Error::Identity))
+                    );
+                } else if fault == Fault::Recover {
+                    trace.borrow_mut().fault = Some(fault);
+                    assert_eq!(
+                        owner.recover(&mut (), permit),
+                        Err(OperationError::Backend(fault))
+                    );
+                    assert_eq!(owner.phase(), Phase::Faulted);
+                } else {
+                    check(owner.recover(&mut (), permit))?;
+                    let mut batch = [Some(buffer(0x7000, "fresh")?)];
+                    assert_eq!(check(owner.refill_tx(&mut batch))?, 1);
+                }
+            }
+            if permit.stage() == Stage::PostResetComplete
+                && permit.serial() == NonZeroU64::MIN
+                && fault == Fault::Restart
+            {
+                trace.borrow_mut().fault = Some(fault);
+                assert_eq!(
+                    owner.restart(&mut (), permit),
+                    Err(OperationError::Backend(fault))
+                );
+                assert_eq!(owner.phase(), Phase::Faulted);
+            }
+            if owner.phase() == Phase::Faulted {
+                trace.borrow_mut().fault = None;
+                check(owner.stop(&mut ()))?;
+                assert!(check(owner.poll_fence(&mut ()))?);
+                check(owner.drain_tx(DrainMode::Restart, drop))?;
+            }
+            Ok(true)
+        })?;
+        let count = trace
             .borrow()
             .events
             .iter()
             .filter(|e| matches!(e, Step::Recover(_)))
-            .count(),
-        1
-    );
-    drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
+            .count();
+        assert_eq!(count, 1);
+        drop(check(Owner::retire(&mut Some(owner), &mut ()))?);
+    }
     Ok(())
 }
