@@ -226,6 +226,81 @@ the successful start receipt's seal for the running phase.
 
 ### First single-link AP preparation
 
+#### Retained userspace configuration and startup requirements
+
+The actual admitted fourth RAM root was reverified against #272's
+independent 1010-entry package replay (inventory SHA256
+`fe4989a575b79ce7c345ca39aad390ed1fddfaa31a7beb4a9adc6f54d9baff02`).
+The unmodified retained ARM64 ucode modules, wireless schemas and
+`wifi.ap.generate` produce the real BSS configuration. Run the independent
+offline fixture before the first single-link encrypted trial:
+
+```sh
+scripts/physical-wireless/wave7-ap-userspace.sh "$VERIFIED_RAM_ROOT" "$OUT/ap-userspace"
+```
+
+This runs the exact target musl loader, ucode, schema, BSS generator and
+wpad parser under QEMU in a network-isolated bubblewrap namespace with
+read-only host files and private `/run`. The PHY/device header is an
+explicit test fixture, not a synthesized live radio report. HT20 SAE,
+HT20 SAE+CCMP and HE20 SAE+CCMP produce one BSS with SAE, CCMP, WPA2
+RSN, required PMF, AES-128-CMAC group management and WMM. The exact
+wpad binary accepts the generated BSS and reaches isolated nl80211
+driver initialization, which fails as intended. No RF operation, AP
+activation or native-driver success is inferred. Short passphrase,
+64-digit raw PSK without SAE password, and missing password are rejected
+by the real generator. Plain SAE and explicit SAE+CCMP have identical
+HT20 output. All keys are synthetic; no production credential is used.
+
+The retained `mac80211.sh` is a ucode script, not a shell driver. Its
+normal setup calls `iw reg set`, antenna/distance/TX power and optional
+fragmentation/RTS settings, and invokes `/usr/share/hostap/wdev.uc`
+before hostapd. The latter uses actual nl80211 NEW_INTERFACE (or
+SET_INTERFACE for a reusable fullmac netdev) and rtnetlink link-up,
+not a fabricated interface. The setup script ignores several individual
+`system()` failures; a successful wrapper exit cannot qualify RF or
+netdev readiness. Require original physical owners and live AP proof.
+
+Exact retained wpad (2026.08.07~831364bf, SHA256
+`648fbde34f8fff8fbcccb619bfd09065856c433314ab9537ce815f3b2ea465a2`)
+requires a host-MLME AP management socket even for HT20. Its
+`driver_nl80211.c:3269–3313` registers auth, assoc, reassoc, disassoc,
+deauth and probe requests with an empty frame match; then action
+prefixes 04, 0501, 0503, 0504, 06, 08, 09, 0a, 11, 7e, 7f. The
+retained build enables IEEE80211BE, so the EHT prefixes 250b, 2500,
+2502 are also registered regardless of the requested HT20 configuration.
+Registration failures abort AP setup. Finally it unconditionally sends
+`NL80211_CMD_UNEXPECTED_FRAME` (cmd83, same management socket,
+`driver_nl80211.c:3186–3199`); this too is fatal if rejected. At
+frontend `dc8b3cbb`, the schema has cmd83 but no typed route or original
+RX-event owner. This is a shared cfg80211 gap, not a Wave7-specific
+workaround. Linux 6.18.64 `nl80211.c:15520–15535,19089–19094` requires
+an admin AP/P2P_GO netdev (not necessarily up), one original socket
+per interface (second EBUSY); `mlme.c:828–829` clears the registration
+on socket close. Events unicast WIPHY, IFINDEX, source MAC and optional
+link to that namespace/socket (`nl80211.c:20739–20817`), including
+unexpected class-3 and four-address variants. Bind native socket and
+interface incarnations, require actual RX classification, and preserve
+original ownership. #355 and #360 notified to integrate through their
+shared dispatch/MLME paths.
+
+The real generator also emits a QoS map and beacon protection by
+default. `ap_drv_ops.c:1214–1222` invokes SET_QOS_MAP only when the
+driver advertises QoS mapping, and `wpa_auth_glue.c:67–68` disables
+beacon protection when not advertised. Do not falsely advertise either
+feature; the ordinary PMF IGTK and management delivery remain required.
+`SET_BSS` after beacon setup is sent but its return ignored by wpad;
+implement the actual BSS parameters, not a success-only shim. TX queue
+parameter errors are logged and setup continues. The hostapd config
+fixture does not bypass any mandatory command or supply RF permission.
+
+Sealed evidence on Asus:
+`admissions/wave7-ap-userspace-contract-20261213-c303/contract.sha256`
+(source excerpts with exact hashes, root inventory verification,
+fixture logs and input manifest).
+
+#### Live preparation
+
 After the exact successful non-powered running observation, select the
 physical wiphy from its `wiphy=` records (never assume a phy number).
 Request the approved country through the original native regulatory
