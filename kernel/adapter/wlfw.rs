@@ -650,7 +650,7 @@ struct Worker<C: Control> {
     #[pin]
     closed: Lock<bool, IrqSave>,
     #[pin]
-    state: Mutex<State<C>>,
+    state: Mutex<KBox<State<C>>>,
     #[pin]
     receive: DelayedWork<Self>,
     #[pin]
@@ -878,8 +878,11 @@ impl<C: Control> Registration<C> {
         let mut receive = KVVec::with_capacity(qrtr::RECEIVE_BYTES, GFP_KERNEL)?;
         receive.resize(qrtr::RECEIVE_BYTES, 0, GFP_KERNEL)?;
         let epoch = Instant::now();
-        let state = State {
-            engine: Engine {
+        // Construct the retained state directly in its boot-lifetime allocation.
+        // The mutex initializer then moves only the owning pointer, not a
+        // complete State/Engine temporary through the kernel stack.
+        let state = KBox::new_uninit(GFP_KERNEL)?.write_init(try_init!(State {
+            engine <- try_init!(Engine {
                 control,
                 hif: hif.clone(),
                 resources: resources.clone(),
@@ -891,12 +894,12 @@ impl<C: Control> Registration<C> {
                 reported_phase: None,
                 backlog: Backlog::new(),
                 output,
-            },
+            } ? Error),
             socket: None,
             receive,
             wait: Wait::new(wait_ms),
             joined: false,
-        };
+        } ? Error))?;
         Arc::pin_init(
             pin_init!(Worker {
                 boot,

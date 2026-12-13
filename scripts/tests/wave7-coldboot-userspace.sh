@@ -178,7 +178,7 @@ target "$root/usr/sbin/iw" --version | rg '^iw version [0-9]'
 # Qualify the actual dynamically loaded wireless extensions as well as
 # ordinary applets. Work only on a private copy for the negative cases.
 closure="$(dirname "$(realpath "$0")")/../wave7-package-tool.sh"
-uv run --offline --no-project python -B - "$closure" "$root" "$work" <<'PY'
+uv run --offline --no-project python -B - "$closure" "$root" "$work" "$test_scratch" <<'PY'
 from pathlib import Path
 import re
 import json
@@ -186,7 +186,7 @@ import shutil
 import subprocess
 import sys
 
-implementation, image, scratch = map(Path, sys.argv[1:])
+implementation, image, scratch, tool_scratch = map(Path, sys.argv[1:])
 root = image.resolve(strict=True)
 packages = [line.removeprefix("P:") for line in
             (root / "lib/apk/db/installed").read_text().splitlines()
@@ -195,7 +195,7 @@ packages = [line.removeprefix("P:") for line in
 # only arranges mutation fixtures and assertions, never decodes bytecode.
 def inspect(kind, *args):
     result = subprocess.run(
-        [str(implementation), str(scratch), "wave7-userspace-closure",
+        [str(implementation), str(tool_scratch), "wave7-userspace-closure",
          "inspect", kind, *map(str, args)], check=True,
         capture_output=True, text=True)
     return json.loads(result.stdout)
@@ -348,7 +348,7 @@ def compile_requirements(text):
                     "-s", "-c,no-interp", "-o", str(compiled), str(source)],
                    check=True)
     result = subprocess.run(
-        [str(implementation), str(scratch), "wave7-userspace-closure",
+        [str(implementation), str(tool_scratch), "wave7-userspace-closure",
          "inspect", "bytecode", str(compiled)], capture_output=True, text=True)
     if result.returncode:
         raise ValueError(result.stderr)
