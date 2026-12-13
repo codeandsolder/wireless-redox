@@ -3,7 +3,7 @@
 
 /// Ordered inclusive endpoints. Keep the native signed width in storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ClosedInterval<T> {
+pub struct ClosedInterval<T> {
     lo: T,
     hi: T,
 }
