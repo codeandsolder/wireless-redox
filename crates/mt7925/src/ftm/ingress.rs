@@ -192,6 +192,12 @@ impl<S: DerefMut<Target = [Slot]>> Table<S> {
         self.lost = true;
     }
 
+    /// Whether an RX discontinuity has permanently invalidated this session.
+    #[must_use = "do not start or continue service after an RX discontinuity"]
+    pub const fn discontinued(&self) -> bool {
+        self.lost
+    }
+
     /// Whether this window still retains exactly the admitted pair.
     /// Check again before each bounded service pass: a second eligible
     /// pair or a duplicate received after admission invalidates it.

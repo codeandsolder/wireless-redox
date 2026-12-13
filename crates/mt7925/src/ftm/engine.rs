@@ -387,6 +387,26 @@ impl CoefficientUpload {
         }
     }
 
+    fn final_coefficient(&self, index: usize) -> Option<Coefficient> {
+        let coefficient = *FINAL_FILTER.get(index)?;
+        let value = if self.invert_filter {
+            coefficient.wrapping_neg()
+        } else {
+            coefficient
+        };
+        Some(Coefficient {
+            value: value.cast_unsigned() & 0x1fff,
+            index: u16::try_from(index + 224).ok()?,
+        })
+    }
+
+    // Reissue an original nonzero explicit-index filter entry, not an
+    // auto-incremented differential row. This distinguishes the final
+    // selector from an ordinary complete upload without changing the image.
+    pub(crate) fn marker(&self) -> Option<Coefficient> {
+        self.final_coefficient(0)
+    }
+
     /// Total number of indexed writes, each followed by a set/clear pulse.
     pub const COUNT: usize = 1_344;
 
@@ -413,17 +433,7 @@ impl Iterator for CoefficientUpload {
         }
         self.position += 1;
         if position >= 1_120 {
-            let index = position - 1_120;
-            let coefficient = *FINAL_FILTER.get(index)?;
-            let value = if self.invert_filter {
-                coefficient.wrapping_neg()
-            } else {
-                coefficient
-            };
-            return Some(Coefficient {
-                value: value.cast_unsigned() & 0x1fff,
-                index: u16::try_from(index + 224).ok()?,
-            });
+            return self.final_coefficient(position - 1_120);
         }
         let row = position / 224;
         let step = position % 224;

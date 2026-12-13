@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Bounded physical FTM service on the original native control plane.
 //!
-//! The upper exchange owner must retain the negotiated firmware session,
-//! peer/channel, RF authority and RX admission exclusion across each call.
+//! The upper exchange owner must retain the original firmware producer
+//! exclusion, peer/channel, RF authority and RX admission exclusion from
+//! before idle coefficient programming through negotiated report service.
 //! This adapter does not negotiate a session or advertise calibrated ranging.
 
 use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
@@ -23,6 +24,7 @@ use wireless_mt7925::{
     mac_rx::Metadata,
     mmio::Registers,
     regulatory::{Access, Permit, Phy},
+    regulatory_gate::Ticket,
     session::Epoch,
 };
 
@@ -68,11 +70,22 @@ fn operation<P: Frontend, R>(
 pub(crate) struct Session {
     epoch: Epoch,
     permit: Permit,
+    revision: Ticket,
+    phase: Phase,
     serial: NonZeroU64,
     snapshot: Option<Snapshot>,
     transaction: Option<KBox<Transaction>>,
     capture: Table<KVVec<Slot>>,
     admitted: Option<NonZeroU8>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Phase {
+    Unpublished,
+    Preparing,
+    Prepared,
+    Routed,
+    Restored,
 }
 
 impl Session {
@@ -84,12 +97,42 @@ impl Session {
         permit: Permit,
         scope: ingress::Session,
     ) -> Result<Self> {
+        let mut session = Self::allocate(live, permit, scope)?;
+        session.activate_route(live)?;
+        Ok(session)
+    }
+
+    /// Reserve the same exact upcoming ordinary HT20 exchange before any
+    /// negotiation or report. This API requires independent, continuous
+    /// exclusion of every competing MCU/PHY producer, not just an idle
+    /// register sample or the native control lock. The upper management
+    /// owner must hold that authority until verified restore or recovery.
+    pub(crate) fn reserve_preload<P: Frontend>(
+        live: &mut Live<'_, P>,
+        permit: Permit,
+        scope: ingress::Session,
+        polls: NonZeroU32,
+    ) -> Result<Self> {
+        let mut session = Self::allocate(live, permit, scope)?;
+        operation::<P, _>(live, |owner, registers| {
+            owner.reserve_preload(registers, session.epoch, session.serial, 0, 0, polls)
+        })?
+        .map_err(|_| EIO)?;
+        session.phase = Phase::Preparing;
+        Ok(session)
+    }
+
+    fn allocate<P: Frontend>(
+        live: &mut Live<'_, P>,
+        permit: Permit,
+        scope: ingress::Session,
+    ) -> Result<Self> {
         let epoch = live.inventory.epoch();
+        let revision = live.context.host_gate().admitted().ok_or(EBUSY)?;
         let channel = permit.channel();
         if scope.epoch != epoch
             || scope.channel != channel.control
             || !live.context.ready_for(epoch)
-            || !live.context.rf_allowed()
             || !live.context.regulatory().current(permit)
             || !live.context.offchannel_idle()
             || permit.access() == Access::Listen
@@ -106,25 +149,64 @@ impl Session {
         for _ in 0..ingress::SLOTS {
             slots.push(Slot::default(), GFP_KERNEL)?;
         }
-        let mut capture = Table::new(scope, slots).ok_or(EINVAL)?;
-        let cutoff = operation::<P, _>(live, |owner, registers| {
-            owner
-                .begin(registers, epoch, serial, now_ns)
-                .map_err(|_| EIO)?;
-            owner.ingress_cutoff(serial).map_err(|_| EIO)
-        })??;
-        if !capture.rearm(cutoff) {
-            return Err(EIO);
-        }
-        Ok(Self {
+        let capture = Table::new(scope, slots).ok_or(EINVAL)?;
+        let session = Self {
             epoch,
             permit,
+            revision,
+            phase: Phase::Unpublished,
             serial,
             snapshot: None,
             transaction: None,
             capture,
             admitted: None,
-        })
+        };
+        session.validate::<P>(live, true)?;
+        Ok(session)
+    }
+
+    /// Run one bounded idle upload batch. A completed batch journal stays
+    /// active in the original control plane, blocking RF and power changes.
+    /// The caller may negotiate only after the method returns true.
+    pub(crate) fn preinitialize<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result<bool> {
+        self.validate::<P>(live, true)?;
+        if self.phase != Phase::Preparing {
+            return Err(EBUSY);
+        }
+        let units = NonZeroU32::new(32).ok_or(EINVAL)?;
+        let complete = operation::<P, _>(live, |owner, registers| {
+            owner.preload(registers, self.serial, units, delay_us)
+        })?
+        .map_err(|_| EIO)?;
+        if complete {
+            self.phase = Phase::Prepared;
+        }
+        Ok(complete)
+    }
+
+    /// Transfer the exact prepared reservation into the negotiated route.
+    /// The caller has independently retained producer exclusion throughout
+    /// negotiation and excludes the RX admission cutoff transition.
+    pub(crate) fn activate<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result {
+        if self.phase != Phase::Prepared {
+            return Err(EBUSY);
+        }
+        self.activate_route(live)
+    }
+
+    fn activate_route<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result {
+        self.validate::<P>(live, true)?;
+        let cutoff = operation::<P, _>(live, |owner, registers| {
+            owner
+                .begin(registers, self.epoch, self.serial, now_ns)
+                .map_err(|_| EIO)?;
+            owner.ingress_cutoff(self.serial).map_err(|_| EIO)
+        })??;
+        self.phase = Phase::Routed;
+        if !self.capture.rearm(cutoff) {
+            return Err(EIO);
+        }
+        Ok(())
     }
 
     fn validate<P: Frontend>(&self, live: &Live<'_, P>, measurement: bool) -> Result {
@@ -132,11 +214,20 @@ impl Session {
             return Err(ENODEV);
         }
         if measurement
-            && (!live.context.rf_allowed() || !live.context.regulatory().current(self.permit))
+            && (!live.context.host_gate().current(self.revision)
+                || !live.context.regulatory().current(self.permit)
+                || self.capture.discontinued())
         {
             return Err(EBUSY);
         }
         Ok(())
+    }
+
+    fn validate_routed<P: Frontend>(&self, live: &Live<'_, P>) -> Result {
+        if self.phase != Phase::Routed {
+            return Err(EBUSY);
+        }
+        self.validate::<P>(live, true)
     }
 
     /// Observe or revalidate the original held latch while the upper
@@ -146,7 +237,7 @@ impl Session {
         live: &mut Live<'_, P>,
         budget: NonZeroU64,
     ) -> Result<Option<Snapshot>> {
-        self.validate::<P>(live, true)?;
+        self.validate_routed::<P>(live)?;
         if self.transaction.is_some() {
             return Err(EBUSY);
         }
@@ -201,7 +292,7 @@ impl Session {
         live: &mut Live<'_, P>,
         poll_budget: u32,
     ) -> Result<ingress::Receipt> {
-        self.validate::<P>(live, true)?;
+        self.validate_routed::<P>(live)?;
         if self.transaction.is_some() {
             return Err(EBUSY);
         }
@@ -228,7 +319,7 @@ impl Session {
         &mut self,
         live: &mut Live<'_, P>,
     ) -> Result<Option<RetiredReport>> {
-        self.validate::<P>(live, true)?;
+        self.validate_routed::<P>(live)?;
         let vector = self.admitted.ok_or(EINVAL)?;
         if !self.capture.retained(vector) {
             return Err(EIO);
@@ -253,12 +344,32 @@ impl Session {
         Ok(receipt)
     }
 
-    /// Retire pending work and restore the original firmware route. RF
-    /// revocation forbids measurement but must not prevent exact cleanup.
+    /// Retire pending work and restore the original firmware route, or
+    /// cancel a pre-negotiation reservation without starting another
+    /// coefficient. The upper owner must first tear down any unactivated
+    /// negotiation and retain the original idle authority for cancellation.
+    /// RF revocation forbids measurement but must not prevent exact cleanup.
+    /// Returns true only after verified release; repeat pending cancellation.
     /// On uncertainty retain the physical owner for device recovery.
-    pub(crate) fn restore<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result {
+    pub(crate) fn restore<P: Frontend>(&mut self, live: &mut Live<'_, P>) -> Result<bool> {
         self.capture.discontinue();
         self.validate::<P>(live, false)?;
+        match self.phase {
+            Phase::Preparing | Phase::Prepared => {
+                let units = NonZeroU32::new(32).ok_or(EINVAL)?;
+                let complete = operation::<P, _>(live, |owner, registers| {
+                    owner.cancel_preload(registers, self.serial, units, delay_us)
+                })?
+                .map_err(|_| EIO)?;
+                if complete {
+                    self.phase = Phase::Restored;
+                }
+                return Ok(complete);
+            }
+            Phase::Routed => {}
+            Phase::Restored => return Ok(true),
+            Phase::Unpublished => return Err(EINVAL),
+        }
         if let Some(transaction) = self.transaction.as_deref_mut() {
             operation::<P, _>(live, |owner, registers| {
                 owner.cancel(registers, self.serial, transaction, delay_us)
@@ -277,6 +388,8 @@ impl Session {
         operation::<P, _>(live, |owner, registers| {
             owner.restore(registers, self.serial)
         })?
-        .map_err(|_| EIO)
+        .map_err(|_| EIO)?;
+        self.phase = Phase::Restored;
+        Ok(true)
     }
 }

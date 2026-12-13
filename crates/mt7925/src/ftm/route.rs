@@ -9,6 +9,8 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 
+mod preload;
+
 use super::{
     PhyTimingInput, TimingReport,
     admission::{Candidate, LatchWindow, checked_ordinary_snapshot},
@@ -156,6 +158,7 @@ struct Session {
     held: Option<Held>,
     last_phy: Option<PhyTimingInput>,
     coefficients: Option<(Banks, CoefficientImage)>,
+    preloaded_selector: Option<u32>,
     page: Option<mmio::L2Page>,
     selector: SelectorWitness,
     residual: Option<u32>,
@@ -171,6 +174,7 @@ pub struct Owner {
     next: u64,
     last_session: u64,
     active: Option<Session>,
+    preparing: Option<(NonZeroU64, preload::Preload)>,
     faulted: bool,
 }
 
@@ -183,6 +187,7 @@ impl Owner {
             next: 0,
             last_session: 0,
             active: None,
+            preparing: None,
             faulted: false,
         }
     }
@@ -193,10 +198,10 @@ impl Owner {
         self.faulted
     }
 
-    /// Whether the original host route journal remains retained.
+    /// Whether the pre-negotiation reservation or host route journal remains retained.
     #[must_use = "do not release session or BAR ownership before restoration"]
     pub const fn active(&self) -> bool {
-        self.active.is_some()
+        self.active.is_some() || self.preparing.is_some()
     }
 
     fn session<E>(&self, serial: NonZeroU64) -> Result<&Session, Error<E>> {
@@ -214,16 +219,127 @@ impl Owner {
             self.faulted = true;
             if let Some(session) = self.active.as_mut() {
                 session.coefficients = None;
+                session.preloaded_selector = None;
             }
         }
         result
     }
 
+    /// Reserve the original idle PHY for this one upcoming exchange and
+    /// capture its disabled-gate and selector witnesses. The caller must
+    /// already hold continuous, independent exclusion of all competing
+    /// PHY/MCU producers, RF changes and power/reset transitions, through
+    /// upload, negotiation, activation and report retirement. Neither
+    /// this reservation nor an idle register observation grants exclusion.
+    /// No coefficient, route or ACK register is written by reservation.
+    ///
+    /// # Errors
+    /// Foreign or reused session, busy route, invalid geometry or idle state,
+    /// register access or remap failure.
+    pub fn reserve_preload<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        epoch: Epoch,
+        session: NonZeroU64,
+        width: u8,
+        primary: u8,
+        polls: NonZeroU32,
+    ) -> Result<(), Error<B::Error>> {
+        if self.faulted {
+            return Err(Error::Recovery);
+        }
+        if self.active() || self.profile.0 != epoch || session.get() <= self.last_session {
+            return Err(Error::State);
+        }
+        let result = preload::Preload::new(registers, width, primary, polls);
+        let prepared = if registers.is_faulted() {
+            self.fault(result)?
+        } else {
+            result?
+        };
+        self.last_session = session.get();
+        self.preparing = Some((session, prepared));
+        Ok(())
+    }
+
+    /// Advance the original coefficient upload before negotiation. Keep
+    /// the same reservation and physical exclusion across every bounded
+    /// batch. A completed upload retains the reservation until activation
+    /// or explicit cancellation, not merely until the last register write.
+    ///
+    /// # Errors
+    /// Foreign/cancelled reservation, lost original idle witness, exhausted
+    /// budget, physical access or remap failure. An uncertain operation
+    /// retains the owner for recovery rather than permitting another session.
+    pub fn preload<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        session: NonZeroU64,
+        units: NonZeroU32,
+        delay: impl FnMut(u32),
+    ) -> Result<bool, WorkError<B::Error>> {
+        self.advance_preload(registers, session, units, delay, false)
+    }
+
+    /// Cancel an idle reservation before negotiation, finishing only an
+    /// already-started coefficient command. Returns true when the physical
+    /// idle boundary and remap restoration are verified, without certifying
+    /// any image. A pending cancellation must be advanced with this method.
+    ///
+    /// # Errors
+    /// Foreign reservation, lost idle/producer authority or uncertain command.
+    pub fn cancel_preload<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        session: NonZeroU64,
+        units: NonZeroU32,
+        delay: impl FnMut(u32),
+    ) -> Result<bool, WorkError<B::Error>> {
+        self.advance_preload(registers, session, units, delay, true)
+    }
+
+    fn advance_preload<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        session: NonZeroU64,
+        units: NonZeroU32,
+        delay: impl FnMut(u32),
+        cancel: bool,
+    ) -> Result<bool, WorkError<B::Error>> {
+        if self.faulted {
+            return Err(WorkError::Route(Error::Recovery));
+        }
+        let (_, preparation) = self
+            .preparing
+            .as_mut()
+            .filter(|(serial, _)| *serial == session)
+            .ok_or(WorkError::Route(Error::Identity))?;
+        if !cancel && preparation.cancelling() {
+            return Err(WorkError::Route(Error::State));
+        }
+        let result = preparation.advance(registers, units, delay, cancel);
+        match result {
+            Ok(done) => {
+                if done && cancel {
+                    self.preparing = None;
+                }
+                Ok(done)
+            }
+            Err(error) => {
+                self.faulted = true;
+                Err(error)
+            }
+        }
+    }
+
     /// Install only the observed active-bank host route after the original
     /// MAC session negotiated with firmware. No route change is attempted
     /// before the stock ready state and original firmware state are present.
-    /// The caller excludes RX admission through the clock sample taken after
-    /// verified publication, using the same clock as its ingress timestamps.
+    /// A matching completed pre-negotiation reservation is consumed here;
+    /// continuous producer exclusion remains the caller's responsibility.
+    /// A cold exchange may also start without such a reservation. The caller
+    /// excludes RX admission through the clock sample taken after verified
+    /// publication, using the same clock as its ingress timestamps.
     ///
     /// # Errors
     /// Stale session, unsupported state, register error or uncertain write.
@@ -237,9 +353,17 @@ impl Owner {
         if self.faulted {
             return Err(Error::Recovery);
         }
-        if self.active.is_some() || self.profile.0 != epoch || session.get() <= self.last_session {
+        if self.active.is_some() || self.profile.0 != epoch {
             return Err(Error::State);
         }
+        let prepared = match &self.preparing {
+            Some((serial, preparation)) if *serial == session => {
+                Some(preparation.completed().ok_or(Error::State)?)
+            }
+            Some(_) => return Err(Error::Identity),
+            None if session.get() > self.last_session => None,
+            None => return Err(Error::State),
+        };
         let original = read(registers, ROUTE)?;
         if original != STOCK
             || read(registers, READY)? & STATUS != IDLE
@@ -247,15 +371,37 @@ impl Owner {
         {
             return Err(Error::State);
         }
+        let (coefficients, preloaded_selector) = if let Some((image, marker)) = prepared {
+            let result = registers.scoped(|registers| {
+                preload::verify_marker(registers, marker)?;
+                if read(registers, ROUTE)? != original
+                    || read(registers, READY)? & STATUS != IDLE
+                    || physical(registers, STATE)? != 6
+                {
+                    return Err(Error::Identity);
+                }
+                Ok(())
+            });
+            self.fault(result)?;
+            (
+                Some((Banks::new(0, 0).ok_or(Error::Input)?, image)),
+                Some(marker),
+            )
+        } else {
+            (None, None)
+        };
         self.last_session = session.get();
-        // Install the journal before the potentially ambiguous posted write.
+        // Transition the retained reservation into the physical route
+        // journal before the potentially ambiguous posted write.
+        self.preparing = None;
         self.active = Some(Session {
             serial: session,
             since: 0,
             original,
             held: None,
             last_phy: None,
-            coefficients: None,
+            coefficients,
+            preloaded_selector,
             page: None,
             selector: SelectorWitness::default(),
             residual: None,
@@ -504,6 +650,7 @@ impl Owner {
             transaction.state = WorkState::Done;
             if let Some(active) = self.active.as_mut() {
                 active.coefficients = None;
+                active.preloaded_selector = None;
             }
         }
         if result? {
@@ -547,6 +694,7 @@ impl Owner {
                 }
                 if let Some(active) = self.active.as_mut() {
                     active.coefficients = None;
+                    active.preloaded_selector = None;
                     active.selector = SelectorWitness::default();
                 }
                 Err(WorkError::Engine(error))
@@ -627,6 +775,7 @@ impl Owner {
             .map_err(WorkError::Route)?;
         let active = self.active.as_mut().ok_or(WorkError::Route(Error::State))?;
         active.coefficients = None;
+        active.preloaded_selector = None;
         active.residual = None;
         active.abort = true;
         Ok(())
@@ -652,6 +801,7 @@ impl Owner {
         self.acknowledge(registers, snapshot)?;
         let active = self.active.as_mut().ok_or(Error::State)?;
         active.coefficients = None;
+        active.preloaded_selector = None;
         active.residual = None;
         active.abort = true;
         Ok(())
@@ -845,6 +995,8 @@ enum WorkState {
 pub enum WorkError<E> {
     /// Route or report identity failure.
     Route(Error<E>),
+    /// Failure of the exclusive idle coefficient program or its cancellation.
+    Coefficient(EngineFault<Error<E>>),
     /// Original estimator failure and its cleanup result.
     Engine(EngineFailure<Error<E>>),
     /// Physical cancellation cleanup failure.
@@ -920,6 +1072,19 @@ impl<B: mmio::Io, D: FnMut(u32)> Engine<'_, B, D> {
         if self.route.active.as_ref().is_some_and(|s| s.page.is_some()) {
             return Ok(());
         }
+        if let Some(marker) = self
+            .route
+            .active
+            .as_ref()
+            .and_then(|s| s.preloaded_selector)
+        {
+            // Before any measurement writes, re-observe the marker under
+            // the held report. Later batches can legitimately be busy;
+            // the first estimator selector read independently checks it.
+            self.verify_owner()?;
+            let result = preload::verify_marker(self.registers, marker);
+            self.route.fault(result)?;
+        }
         // These are the same two independent read-only witnesses used
         // by the physical stock-kernel lab on the qualified Wyse firmware.
         // Never assume all L2 targets support offset addressing.
@@ -988,6 +1153,19 @@ impl<B: mmio::Io, D: FnMut(u32)> EngineIo for Engine<'_, B, D> {
         self.access(address)?;
         let result = physical(self.registers, address);
         if address == INDEXED_SELECTOR
+            && let Some(marker) = self
+                .route
+                .active
+                .as_mut()
+                .and_then(|s| s.preloaded_selector.take())
+        {
+            // The first real selector read is after report preparation,
+            // and before the estimator's own first indexed write.
+            if !matches!(&result, Ok(actual) if *actual == marker) {
+                return self.route.fault(Err(Error::Identity));
+            }
+        }
+        if address == INDEXED_SELECTOR
             && let Some(requested) = self.selector_request.take()
             && let Some(session) = self.route.active.as_mut()
         {
@@ -1006,6 +1184,15 @@ impl<B: mmio::Io, D: FnMut(u32)> EngineIo for Engine<'_, B, D> {
 
     fn write(&mut self, address: u32, value: u32) -> Result<(), Self::Error> {
         self.access(address)?;
+        if address == INDEXED_SELECTOR
+            && self
+                .route
+                .active
+                .as_ref()
+                .is_some_and(|s| s.preloaded_selector.is_some())
+        {
+            return self.route.fault(Err(Error::Identity));
+        }
         self.selector_request = None;
         let result = self
             .registers

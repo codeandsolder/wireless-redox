@@ -520,6 +520,12 @@ impl<S: Iterator<Item = Coefficient>> CoefficientSequence<S> {
         }
     }
 
+    // A caller may cancel without issuing another command only after
+    // both busy polls and the clear strobe of the previous command.
+    pub(crate) const fn between_commands(&self) -> bool {
+        matches!(self.phase, UploadPhase::Select) && self.wait.is_none()
+    }
+
     /// Advance one bounded original command or busy poll.
     ///
     /// Returns true once after the last clear poll. Any error permanently

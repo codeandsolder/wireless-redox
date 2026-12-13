@@ -179,13 +179,14 @@ impl EngineIo for Device {
             }
         }
         if address == STATUS {
+            let available = self.register(STATUS) & (1 << 27);
             if self.busy != 0 {
                 if !self.stuck {
                     self.busy -= 1;
                 }
-                return Ok((1 << 27) | 1);
+                return Ok(available | 1);
             }
-            return Ok(1 << 27);
+            return Ok(available);
         }
         if address == DATA {
             let index = (self.register(SELECTOR) >> 5) & 0xfff;
@@ -234,7 +235,7 @@ impl EngineIo for Device {
                 0x1a => {
                     self.selected_sample = Some((value >> 5) & 0xfff);
                 }
-                4 if self.uploads < 1344 => {
+                4 if self.coefficient != CoefficientPort::Idle => {
                     if value & 1 != 0 {
                         if self.coefficient != CoefficientPort::Selected(value & !1) {
                             return Err(BusFault::Failed);
@@ -251,7 +252,8 @@ impl EngineIo for Device {
         }
         if address == CONTROL && value & 2 != 0 && previous & 2 == 0 {
             // The physical engine now owns the candidate bank.
-            assert_eq!(self.uploads, 1344);
+            assert!(self.uploads >= CoefficientUpload::COUNT);
+            assert_eq!(self.coefficient, CoefficientPort::Idle);
             self.stages += 1;
             self.busy = 1;
         }
@@ -2101,6 +2103,52 @@ mod physical_route {
             })
         }
 
+        fn idle_for_preload(&mut self, ready: u32) {
+            let mut bus = self.bus.borrow_mut();
+            bus.ready = ready;
+            bus.device.registers.insert(STATE, 1);
+            bus.device.registers.insert(STATE + 4, 255);
+        }
+
+        fn reserve(&mut self, width: u8, primary: u8) -> Result<(), String> {
+            check(self.owner.reserve_preload(
+                &mut self.registers,
+                EPOCH,
+                NonZeroU64::MIN,
+                width,
+                primary,
+                NonZeroU32::new(30_000).ok_or("polls")?,
+            ))
+        }
+
+        fn preload(&mut self, units: u32) -> Result<bool, String> {
+            check(self.owner.preload(
+                &mut self.registers,
+                NonZeroU64::MIN,
+                NonZeroU32::new(units).ok_or("units")?,
+                |_| {},
+            ))
+        }
+
+        fn finish_preload(&mut self) -> Result<(), String> {
+            for _ in 0..1000 {
+                if self.preload(32)? {
+                    return Ok(());
+                }
+                let bus = self.bus.borrow();
+                assert_eq!((bus.l1, bus.l2), (0x1234, 0x8765_4320));
+                assert_eq!((bus.route, bus.acks, bus.route_writes), (0xd803, 0, 0));
+            }
+            Err("preload did not finish".into())
+        }
+
+        fn negotiated(&mut self) {
+            let mut bus = self.bus.borrow_mut();
+            bus.ready = 0xe000_0012;
+            bus.device.registers.insert(STATE, 6);
+            bus.device.registers.insert(STATE + 4, 0);
+        }
+
         fn begin(&mut self) -> Result<(), String> {
             check(
                 self.owner
@@ -2161,6 +2209,220 @@ mod physical_route {
                 || 120,
             ))
         }
+    }
+
+    #[test]
+    fn original_idle_program_is_retained_until_exact_negotiated_route() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        f.idle_for_preload(0x2000_0000);
+        f.reserve(0, 0)?;
+        assert!(f.owner.active());
+        assert_eq!(f.bus.borrow().device.writes, 0);
+        assert!(f.begin().is_err(), "incomplete reservation activated");
+        f.finish_preload()?;
+        {
+            let bus = f.bus.borrow();
+            let expected: Vec<_> = include_bytes!("ftm/engine-coefficients.bin")
+                .chunks_exact(4)
+                .take(1344)
+                .map(|w| {
+                    (u32::from(u16::from_le_bytes([w[0], w[1]])) << 17)
+                        | (u32::from(u16::from_le_bytes([w[2], w[3]])) << 5)
+                        | 0x14
+                })
+                .collect();
+            let mut marked = expected.clone();
+            marked.push(expected[1120]);
+            let actual: Vec<_> = bus
+                .device
+                .write_log
+                .iter()
+                .filter(|(addr, word)| *addr == SELECTOR && word & 0x1e == 0x14)
+                .map(|(_, word)| word & !1)
+                .collect();
+            assert_eq!(actual, marked);
+            assert_eq!(bus.device.uploads, 1345);
+            assert_eq!(bus.device.writes, 4035);
+            assert_eq!(bus.device.register(SELECTOR), 0x3e20_1c04);
+            assert!(
+                bus.device
+                    .write_log
+                    .iter()
+                    .all(|(addr, _)| *addr == SELECTOR)
+            );
+            assert_eq!((bus.route, bus.acks, bus.route_writes), (0xd803, 0, 0));
+        }
+        f.negotiated();
+        assert!(
+            f.owner
+                .begin(
+                    &mut f.registers,
+                    EPOCH,
+                    NonZeroU64::new(2).ok_or("serial")?,
+                    || 100
+                )
+                .is_err()
+        );
+        f.begin()?;
+        let snapshot = f.hold(110)?;
+        let mut transaction = f.admit(110, snapshot, [Fixture::candidate(105)?])?;
+        for _ in 0..1000 {
+            if f.service(&mut transaction)?.is_some() {
+                break;
+            }
+        }
+        {
+            let bus = f.bus.borrow();
+            assert_eq!(bus.acks, 1);
+            assert_eq!(
+                bus.device.uploads, 1345,
+                "reloaded preinitialized coefficients"
+            );
+            assert_eq!((bus.l1, bus.l2), (0x1234, 0x8765_4320));
+        }
+        check(f.owner.restore(&mut f.registers, NonZeroU64::MIN))?;
+        assert!(!f.owner.active());
+        assert!(f.begin().is_err(), "retired reservation serial reused");
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_finishes_only_the_inflight_coefficient() -> Result<(), String> {
+        for units in 0..=7 {
+            let mut f = Fixture::new()?;
+            f.idle_for_preload(0x4000_0000);
+            f.reserve(0, 0)?;
+            if units != 0 {
+                assert!(!f.preload(units)?);
+            }
+            let selected = f
+                .bus
+                .borrow()
+                .device
+                .write_log
+                .iter()
+                .filter(|(addr, word)| *addr == SELECTOR && word & 0x1e == 0x14)
+                .count();
+            for _ in 0..20 {
+                if check(f.owner.cancel_preload(
+                    &mut f.registers,
+                    NonZeroU64::MIN,
+                    NonZeroU32::MIN,
+                    |_| {},
+                ))? {
+                    break;
+                }
+                assert!(f.owner.active());
+                assert!(f.preload(1).is_err(), "cancelled program resumed");
+            }
+            let bus = f.bus.borrow();
+            assert!(!f.owner.active());
+            assert!(!f.owner.faulted());
+            assert_eq!(bus.device.uploads, selected);
+            assert_eq!(bus.device.coefficient, CoefficientPort::Idle);
+            assert_eq!(bus.device.writes, 3 * selected);
+            assert_eq!((bus.route, bus.route_writes, bus.acks), (0xd803, 0, 0));
+            assert_eq!((bus.l1, bus.l2), (0x1234, 0x8765_4320));
+            drop(bus);
+            assert!(f.reserve(0, 0).is_err(), "cancelled serial reused");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn idle_authority_changes_retain_faulted_reservation_without_more_writes() -> Result<(), String>
+    {
+        for change in 0..5 {
+            let mut f = Fixture::new()?;
+            f.idle_for_preload(0x2000_0000);
+            f.reserve(0, 0)?;
+            assert!(!f.preload(1)?);
+            let writes = f.bus.borrow().device.writes;
+            {
+                let mut bus = f.bus.borrow_mut();
+                match change {
+                    0 => bus.ready = 0x4000_0000,
+                    1 => {
+                        bus.device.registers.insert(STATE + 4, 0);
+                    }
+                    2 => {
+                        bus.device.registers.insert(SELECTOR, 0x37e4);
+                    }
+                    3 => {
+                        bus.device.registers.insert(0x830a_3050, 0xcc);
+                    }
+                    _ => {
+                        bus.device.registers.insert(STATUS, 0);
+                    }
+                }
+            }
+            assert!(f.preload(1).is_err());
+            assert!(f.owner.faulted() && f.owner.active());
+            assert!(
+                f.owner
+                    .cancel_preload(&mut f.registers, NonZeroU64::MIN, NonZeroU32::MIN, |_| {})
+                    .is_err()
+            );
+            let bus = f.bus.borrow();
+            assert_eq!(bus.device.writes, writes);
+            assert_eq!((bus.route, bus.acks, bus.route_writes), (0xd803, 0, 0));
+            assert_eq!((bus.l1, bus.l2), (0x1234, 0x8765_4320));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn marker_loss_at_negotiation_or_first_estimator_access_faults_original_owner()
+    -> Result<(), String> {
+        for when in 0..3 {
+            let mut f = Fixture::new()?;
+            f.idle_for_preload(0x4000_0000);
+            f.reserve(0, 0)?;
+            f.finish_preload()?;
+            f.negotiated();
+            if when == 0 {
+                f.bus.borrow_mut().device.registers.insert(SELECTOR, 0x37e4);
+                assert!(f.begin().is_err());
+                assert_eq!(f.bus.borrow().route_writes, 0);
+            } else {
+                f.begin()?;
+                let snapshot = f.hold(110)?;
+                let mut transaction = f.admit(110, snapshot, [Fixture::candidate(105)?])?;
+                if when == 2 {
+                    // Finish initial preparation before mutating the marker.
+                    assert!(
+                        check(f.owner.service(
+                            &mut f.registers,
+                            NonZeroU64::MIN,
+                            &mut transaction,
+                            NonZeroU32::MIN,
+                            |_| {},
+                            || 120
+                        ))?
+                        .is_none()
+                    );
+                }
+                f.bus.borrow_mut().device.registers.insert(SELECTOR, 0x37e4);
+                let mut failed = false;
+                for _ in 0..20 {
+                    match f.service(&mut transaction) {
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                        Ok(None) => {}
+                        Ok(Some(_)) => return Err("marker loss published a report".into()),
+                    }
+                }
+                assert!(failed);
+            }
+            assert!(f.owner.faulted() && f.owner.active());
+            let bus = f.bus.borrow();
+            assert_eq!(bus.acks, 0);
+            assert_eq!(bus.device.uploads, 1345);
+            assert_eq!((bus.l1, bus.l2), (0x1234, 0x8765_4320));
+        }
+        Ok(())
     }
 
     type CaptureTable =

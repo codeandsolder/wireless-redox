@@ -1148,7 +1148,7 @@ mod production_ftm_check {
     use super::{
         lifecycle_check::Diagnostic, mt7925_driver::Live, mt7925_production::ftm::Session,
     };
-    use core::num::NonZeroU64;
+    use core::num::{NonZeroU32, NonZeroU64};
     use kernel::prelude::*;
     use wireless_ieee80211::frame::Frame;
     use wireless_mac80211::{ranging::ExchangeId, telemetry::Stamp};
@@ -1161,6 +1161,19 @@ mod production_ftm_check {
     #[used]
     static BEGIN: fn(&mut Live<'_, Diagnostic>, Permit, ingress::Session) -> Result<Session> =
         Session::begin::<Diagnostic>;
+    #[used]
+    static RESERVE_PRELOAD: fn(
+        &mut Live<'_, Diagnostic>,
+        Permit,
+        ingress::Session,
+        NonZeroU32,
+    ) -> Result<Session> = Session::reserve_preload::<Diagnostic>;
+    #[used]
+    static PREINITIALIZE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result<bool> =
+        Session::preinitialize::<Diagnostic>;
+    #[used]
+    static ACTIVATE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result =
+        Session::activate::<Diagnostic>;
     #[used]
     static OBSERVE: fn(
         &mut Session,
@@ -1189,6 +1202,6 @@ mod production_ftm_check {
     static SERVICE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result<Option<RetiredReport>> =
         Session::service::<Diagnostic>;
     #[used]
-    static RESTORE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result =
+    static RESTORE: fn(&mut Session, &mut Live<'_, Diagnostic>) -> Result<bool> =
         Session::restore::<Diagnostic>;
 }
