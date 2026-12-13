@@ -551,7 +551,7 @@ static JOIN_RETIRE: fn(
     &mut Shared,
     &mut Option<Cleanup>,
 ) -> DResult<Option<KBox<StationOwner>>> = Interfaces::finish_retirement;
-type Admin = super::production_owners::Admin<CompositeProfile, CompositeFrontend, ()>;
+type Admin = super::native_netdev::Admin<CompositeProfile, CompositeFrontend, ()>;
 #[used]
 static CALLBACK_UP: fn(&Admin, InterfaceId) -> Result =
     <Admin as super::native_netdev::Control>::up;

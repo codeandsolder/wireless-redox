@@ -18,9 +18,7 @@ use super::{
     genl::Net,
     mt7925_driver::{DeviceRetirement, Frontend, Port},
     mt7925_wiphy::Published,
-    native_netdev,
     netdev::{Endpoint, Transmit},
-    production_core::Core,
     production_interface::{Child, Creation},
     production_station::{Datapath, StationOwner},
     wireless_core::Arena,
@@ -597,66 +595,5 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
                     }
                 })?;
         Ok(station)
-    }
-}
-
-/// Actual netdev administrative callbacks projected into the original
-/// composite Core. No callback takes the Port or waits for physical work.
-/// The device callback is responsible for scheduling retained MLME/scan
-/// effects after updating these owners.
-pub(crate) struct Admin<I, F, G> {
-    pub(crate) core: Core<I, F, G>,
-    pub(crate) up: fn(&mut F, &mut Registry<'_, I>, InterfaceId) -> DResult<()>,
-    pub(crate) down: fn(&mut F, &mut Registry<'_, I>, InterfaceId) -> DResult<()>,
-    pub(crate) drained: fn(&mut F, &mut Registry<'_, I>, InterfaceId) -> DResult<()>,
-    pub(crate) renamed: fn(&mut F, &mut Registry<'_, I>, InterfaceId, [u8; 16]) -> DResult<()>,
-    pub(crate) wake: fn(&Core<I, F, G>, WiphyId),
-}
-
-impl<I, F, G> native_netdev::Control for Admin<I, F, G>
-where
-    I: ProfileSource + Send + 'static,
-    F: Send + 'static,
-    G: Send + 'static,
-{
-    fn up(&self, id: InterfaceId) -> Result {
-        self.core
-            .live(id.wiphy(), |frontend, registry| {
-                (self.up)(frontend, registry, id)
-            })
-            .and_then(core::convert::identity)
-            .map_err(|error| Error::from_errno(error.linux()))
-    }
-
-    fn down(&self, id: InterfaceId) {
-        let result = self
-            .core
-            .terminal(id.wiphy(), |frontend, registry| {
-                (self.down)(frontend, registry, id)
-            })
-            .and_then(core::convert::identity);
-        if result.is_err() {
-            pr_err!("wireless-redox MT7925 admin close failed\n");
-        }
-        (self.wake)(&self.core, id.wiphy());
-    }
-
-    fn host_drained(&self, id: InterfaceId) {
-        let result = self
-            .core
-            .terminal(id.wiphy(), |frontend, registry| {
-                (self.drained)(frontend, registry, id)
-            })
-            .and_then(core::convert::identity);
-        if result.is_err() {
-            pr_err!("wireless-redox MT7925 host drain join failed\n");
-        }
-        (self.wake)(&self.core, id.wiphy());
-    }
-
-    fn renamed(&self, id: InterfaceId, name: [u8; 16]) {
-        let _ = self.core.terminal(id.wiphy(), |frontend, registry| {
-            (self.renamed)(frontend, registry, id, name)
-        });
     }
 }
