@@ -155,8 +155,15 @@ literal global require() calls (ucode bytecode v2/v3). The verifier
 walks function and instruction boundaries, including closure captures,
 spread arguments, and import operands; it does not search arbitrary
 strings for module names. Direct unresolved require references fail
-admission. Native providers must exist inside the admitted root. Both imported paths and resolved symlink targets contribute
-concrete package ownership edges.
+admission. Native providers must exist inside the admitted root. Named
+native imports are decoded from DYNLOAD operands and checked against
+the actual initialized target module's exported keys; the compiler
+alone does not check these. Resolve the real hostapd and wpa_supplicant
+executable paths, deduplicate their common wpad ELF, and check its actual
+loader scope with every native module used by the embedded scripts.
+This is a loader-only probe, not radio service startup. Both imported
+paths and resolved symlink targets contribute concrete package ownership
+edges, including the executable-to-embedded-script relationship.
 Each owner is solved in a new empty APK database against only the exact
 authenticated installed APK versions. For userspace, the actual musl
 loader's owner (libc) and its dependency closure form the explicit
@@ -167,11 +174,20 @@ The original 129-package retained set is rejected for the genuine
 wpad to wifi-scripts dependency. Replaying the actual OpenWrt package
 rules with merged #82, replacing only the three corrected APKs in a
 private signed test repository, and installing that exact 129-package
-set yields 125 observed owned paths, 430 edges (316 ELF, 42 script,
-16 symlink, 52 native ucode imports, 4 runtime require calls) and 69 independent owner solves,
+set yields 127 observed owned paths, 434 edges (316 ELF, 42 script,
+18 symlink, 52 native ucode imports, 4 runtime require calls, 2 embedded
+script relationships) and 69 independent owner solves,
 all passing. The real target compiler identifies all 52 native imports
 across the 15 wireless scripts/modules. Runtime calls add ubus for
 hostapd.uc, wpa_supplicant.uc and wdev.uc, plus nl80211 for wifi-detect.uc.
+The named-import inventory contains 43 script/module/export requirements
+(12 unique keys across fs and digest); all exist in the actual initialized
+extensions. The embedded wpad loader resolves fs, nl80211, rtnl, ubus and
+uloop, for both hostapd and supplicant. Negative cases rename the real
+fs readfile export without breaking initialization, and substitute the
+real BusyBox ELF for wpad without breaking CLI ucode. Both are rejected
+by the corresponding new checks. Evidence:
+admissions/wave7-ucode-exports-20261213-55152fa1/.
 The real metadata regression
 `scripts/tests/wave7-production-package.sh --userspace-package-dependencies
 APK ROOT REPOSITORY KEYS ARCH SCRATCH` removes the hostapd-common to

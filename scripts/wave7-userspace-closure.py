@@ -113,6 +113,37 @@ def required_ucode_modules(packages: Iterable[str]) -> set[str]:
     return modules
 
 
+def ucode_module_exports(root: Path, relative: Path) -> tuple[set[str], list[dict]]:
+    """Initialize the real target extension and enumerate its exported keys."""
+    module = relative.relative_to(UCODE_DIRECTORY).with_suffix("")
+    if not contained_file(root, relative) or any(
+        not re.fullmatch(r"[a-zA-Z0-9_]+", part) for part in module.parts
+    ):
+        return set(), [{"file": str(relative), "reason": "missing or invalid ucode module"}]
+    pattern = str(root / UCODE_DIRECTORY / "*.so")
+    expression = (
+        f"REQUIRE_SEARCH_PATH = [{json.dumps(pattern)}]; "
+        f"let module = require({json.dumps('.'.join(module.parts))}); "
+        'if (type(module) != "object") exit(1); print(keys(module));'
+    )
+    result = subprocess.run(
+        [*target_command(root), str(root / "usr/bin/ucode"), "-e", expression],
+        capture_output=True, text=True, timeout=30,
+    )
+    try:
+        exports = json.loads(result.stdout)
+        if (result.returncode or result.stderr or not isinstance(exports, list) or
+                not all(isinstance(name, str) for name in exports) or
+                len(exports) != len(set(exports))):
+            raise ValueError("invalid module exports")
+    except ValueError:
+        return set(), [{
+            "file": str(relative), "reason": "target ucode initialization failed",
+            "status": result.returncode, "stderr": result.stderr, "stdout": result.stdout,
+        }]
+    return set(exports), []
+
+
 def runtime_plugins(root: Path, required: set[str]) -> tuple[list[dict], list[dict]]:
     """Use installed plugin namespaces and real process owners, not a global symbol union."""
     records, failures = [], []
@@ -132,30 +163,10 @@ def runtime_plugins(root: Path, required: set[str]) -> tuple[list[dict], list[di
         failures.extend(errors)
         if errors:
             continue
-        # The real ucode runtime must also find the entry symbol and execute
-        # module initialization. Restrict its search path to the admitted image
-        # instead of allowing fallback to host files or another module tree.
-        module = relative.relative_to(UCODE_DIRECTORY).with_suffix("")
-        if any(not re.fullmatch(r"[a-zA-Z0-9_-]+", part) for part in module.parts):
-            failures.append({"file": str(relative), "reason": "invalid ucode module name"})
-            continue
-        pattern = str(root / UCODE_DIRECTORY / "*.so")
-        expression = (
-            f"REQUIRE_SEARCH_PATH = [{json.dumps(pattern)}]; "
-            f"print(type(require({json.dumps('.'.join(module.parts))})));"
-        )
-        result = subprocess.run(
-            [*target_command(root), str(root / ucode), "-e", expression],
-            capture_output=True, text=True, timeout=30,
-        )
-        record["initialized"] = (
-            result.returncode == 0 and result.stdout == "object" and not result.stderr
-        )
-        if not record["initialized"]:
-            failures.append({
-                "file": str(relative), "reason": "target ucode initialization failed",
-                "status": result.returncode, "stderr": result.stderr, "stdout": result.stdout,
-            })
+        exports, errors = ucode_module_exports(root, relative)
+        record["initialized"] = not errors
+        record["exports"] = sorted(exports)
+        failures.extend(errors)
 
     # The other runtime owners are selected by actual OpenWrt install paths:
     # pppd's versioned plugin directory, uclient's TLS dlopen provider, and
@@ -223,7 +234,7 @@ class BytecodeReader:
         return data
 
 
-def runtime_requirements(program: bytes) -> set[str]:
+def bytecode_requirements(program: bytes) -> tuple[set[str], dict[str, set[str]]]:
     """Resolve direct literal calls to global require; reject unresolved references.
 
     This is not a general dynamic-language dependency analysis. Aliasing through
@@ -278,6 +289,7 @@ def runtime_requirements(program: bytes) -> set[str]:
     if reader.offset != len(reader.data):
         raise ValueError("trailing ucode bytecode")
     requirements = set()
+    imports: dict[str, set[str]] = {}
     for _, code in functions:
         stream = BytecodeReader(code)
         instructions = []
@@ -297,7 +309,20 @@ def runtime_requirements(program: bytes) -> set[str]:
             elif name == "IMPORT" and operand >> 16 == 0xFFFF:
                 stream.take(2 + (operand & 0xFFFF) * 4)
             elif name == "DYNLOAD":
-                stream.take((operand & 0xFFFF) * 4)
+                # Named imports encode their actual exported keys, not local
+                # aliases. The module name is the preceding literal LOAD.
+                names = [constants[stream.integer()] for _ in range(operand & 0xFFFF)]
+                if names:
+                    if not instructions or instructions[-1][0] != "LOAD":
+                        raise ValueError("unresolved named ucode import")
+                    module = constants[instructions[-1][1]]
+                    if module is None or any(key is None for key in names):
+                        raise ValueError("invalid named ucode import")
+                    if not re.fullmatch(rb"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*", module):
+                        raise ValueError("unsupported named native ucode module")
+                    imports.setdefault(module.decode("ascii"), set()).update(
+                        key.decode("utf-8") for key in names
+                    )
             instructions.append((name, operand))
         for i, (name, operand) in enumerate(instructions):
             argument = None
@@ -316,11 +341,12 @@ def runtime_requirements(program: bytes) -> set[str]:
             if not re.fullmatch(rb"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*", argument):
                 raise ValueError("unsupported ucode module name")
             requirements.add(argument.decode("ascii"))
-    return requirements
+    return requirements, imports
 
 
 def wireless_script_closure(
-    root: Path, scratch: Path, selected: Iterable[str] = ()
+    root: Path, scratch: Path, selected: Iterable[str] = (),
+    exports: dict[str, set[str]] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Compile the real wireless ucode graph without running any radio service.
 
@@ -378,11 +404,13 @@ def wireless_script_closure(
         "-L", str(root / UCODE_DIRECTORY),
     ]
     records, failures = [], []
+    exports = {} if exports is None else dict(exports)
     with tempfile.TemporaryDirectory(prefix="wireless-ucode.", dir=scratch) as name:
         work = Path(name).resolve(strict=True)
         for relative in sorted(entries | libraries):
             record = {"file": str(relative), "kind": "module" if relative in libraries else "script",
-                      "sources": [], "dynamic_modules": [], "runtime_modules": []}
+                      "sources": [], "dynamic_modules": [], "runtime_modules": [],
+                      "named_native_imports": {}}
             records.append(record)
             if not contained_file(root, relative):
                 failures.append({"file": str(relative), "reason": "missing or escaping wireless script"})
@@ -462,8 +490,10 @@ def wireless_script_closure(
                     entry_seen = True
                 if entry_seen:
                     sources.add(str(actual.relative_to(root)))
+            imports = {}
             try:
-                for module in sorted(runtime_requirements(output.read_bytes())):
+                requirements, imports = bytecode_requirements(output.read_bytes())
+                for module in sorted(requirements):
                     # Default runtime resolution prefers native extensions.
                     # Require an admitted native provider; do not execute an
                     # arbitrary .uc module or resolve relative to the host.
@@ -475,6 +505,31 @@ def wireless_script_closure(
                 failures.append({"file": str(relative),
                                  "reason": "unqualified runtime ucode require",
                                  "detail": str(error)})
+            # The compiler can emit a named native import without looking
+            # at the DSO's exports. Check the real initialized module, using
+            # one export inventory per provider in this image.
+            for module, names in sorted(imports.items()):
+                provider = UCODE_DIRECTORY / (module.replace(".", "/") + ".so")
+                provider_name = str(provider)
+                record["named_native_imports"][provider_name] = sorted(names)
+                if provider_name not in dynamic_modules:
+                    failures.append({
+                        "file": str(relative), "reason": "native import resolution differs from compiler",
+                        "module": provider_name,
+                    })
+                    continue
+                if provider_name not in exports:
+                    actual, errors = ucode_module_exports(root, provider)
+                    failures.extend(errors)
+                    if errors:
+                        continue
+                    exports[provider_name] = actual
+                missing = names - exports[provider_name]
+                if missing:
+                    failures.append({
+                        "file": str(relative), "reason": "missing named native ucode exports",
+                        "module": provider_name, "missing": sorted(missing),
+                    })
             record["sources"] = sorted(sources)
             record["dynamic_modules"] = sorted(dynamic_modules)
             if escaped or not entry_seen:
@@ -482,6 +537,41 @@ def wireless_script_closure(
                     "file": str(relative), "reason": "wireless compiler opened unadmitted inputs",
                     "outside": sorted(escaped), "entry_observed": entry_seen,
                 })
+    return records, failures
+
+
+def embedded_ucode_scopes(root: Path, scripts: Iterable[dict]) -> tuple[list[dict], list[dict]]:
+    """Check native modules in the actual executable embedding the VM.
+
+    The CLI module probe establishes initialization and exports. The wpad
+    loader probe additionally resolves the same ELF in its real host process;
+    it deliberately does not start hostapd or the supplicant.
+    """
+    consumers: dict[tuple[Path, Path], dict[str, str]] = {}
+    records, failures = [], []
+    for script in scripts:
+        script_path = Path(script["file"])
+        if script_path not in WPAD_SCRIPT_ENTRYPOINTS:
+            continue
+        executable = Path("usr/sbin") / script_path.stem
+        if not contained_file(root, executable):
+            failures.append({
+                "file": str(executable), "reason": "missing or escaping embedded VM executable",
+                "script": str(script_path),
+            })
+            continue
+        owner = (root / executable).resolve().relative_to(root)
+        for module in set(script["dynamic_modules"]) | set(script["runtime_modules"]):
+            consumers.setdefault((owner, Path(module)), {})[str(executable)] = str(script_path)
+    for (owner, module), entrypoints in sorted(consumers.items()):
+        record, errors = loader_closure(root, owner, module)
+        record["kind"] = "embedded-ucode"
+        record["entrypoints"] = [
+            {"executable": executable, "script": script}
+            for executable, script in sorted(entrypoints.items())
+        ]
+        records.append(record)
+        failures.extend(errors)
     return records, failures
 
 
@@ -538,12 +628,17 @@ def audit(root: Path, required: set[str], scratch: Path, selected: Iterable[str]
     plugins, failures = runtime_plugins(root, required)
     report["runtime_plugins"] = plugins
     report["failures"].extend(failures)
-    scripts, failures = wireless_script_closure(root, scratch, selected)
+    exports = {p["file"]: set(p["exports"]) for p in plugins
+               if p["kind"] == "ucode" and p.get("initialized")}
+    scripts, failures = wireless_script_closure(root, scratch, selected, exports)
     report["wireless_scripts"] = scripts
+    report["failures"].extend(failures)
+    embedded, failures = embedded_ucode_scopes(root, scripts)
+    report["embedded_ucode_scopes"] = embedded
     report["failures"].extend(failures)
     exercised = {
         (root / lib["path"]).resolve().relative_to(root)
-        for record in report["dynamic_executables"] + plugins
+        for record in report["dynamic_executables"] + plugins + embedded
         for lib in record["libraries"]
     }
     # An unreferenced DSO can require symbols from its eventual consumer.
@@ -608,7 +703,8 @@ def package_graph(root: Path, report: dict, apk: Path, repo: Path,
             add(path, actual, "symlink")
         return actual
 
-    for scope in report["dynamic_executables"] + report["runtime_plugins"]:
+    for scope in (report["dynamic_executables"] + report["runtime_plugins"] +
+                  report["embedded_ucode_scopes"]):
         providers = {}
         for library in scope["libraries"]:
             name, path = library["name"], library["path"]
@@ -628,6 +724,12 @@ def package_graph(root: Path, report: dict, apk: Path, repo: Path,
                 provider = providers[dependency]
                 add(actual, provider, "elf")
                 resolve(provider)
+    for scope in report["embedded_ucode_scopes"]:
+        for entry in scope["entrypoints"]:
+            executable = entry["executable"]
+            if resolve(executable) != scope["owner"]:
+                raise ValueError(f"Embedded VM executable differs from loader scope: {executable}")
+            add(executable, entry["script"], "embedded-ucode-script")
     for script in report["wireless_scripts"]:
         for source in script["sources"]:
             add(script["file"], source, "script")
@@ -682,6 +784,7 @@ def main() -> int:
         f"{len(report['dynamic_executables'])} dynamic executables, "
         f"{len(report['runtime_plugins'])} runtime extensions, "
         f"{len(report['wireless_scripts'])} wireless scripts/modules, "
+        f"{len(report['embedded_ucode_scopes'])} embedded VM loader scopes, "
         f"{len(report['unexercised_shared_objects'])} unexercised shared objects, "
         f"{len(report['failures'])} failures"
     )

@@ -260,6 +260,50 @@ hostap = next(s for s in scripts if s["file"] == "usr/share/hostap/hostapd.uc")
 assert {"usr/lib/ucode/fs.so", "usr/lib/ucode/nl80211.so",
         "usr/lib/ucode/rtnl.so"} <= set(hostap["dynamic_modules"]), hostap
 assert "usr/lib/ucode/ubus.so" in hostap["runtime_modules"], hostap
+assert {"readfile", "open", "access"} <= set(
+    hostap["named_native_imports"]["usr/lib/ucode/fs.so"]), hostap
+embedded, errors = audit["embedded_ucode_scopes"](root, scripts)
+assert not errors, errors
+assert {scope["file"] for scope in embedded} == {
+    "usr/lib/ucode/" + name + ".so"
+    for name in ("fs", "nl80211", "rtnl", "ubus", "uloop")
+}
+assert all(scope["owner"] == "usr/sbin/wpad" and
+           {entry["executable"] for entry in scope["entrypoints"]} ==
+           {"usr/sbin/hostapd", "usr/sbin/wpa_supplicant"}
+           for scope in embedded), embedded
+# Simulate a real extension version with a changed exported API, without
+# altering its ELF layout, loader dependencies or module initialization.
+fs_module = candidate / "usr/lib/ucode/fs.so"
+fs_original = fs_module.read_bytes()
+assert fs_original.count(b"readfile\0") == 1
+fs_module.write_bytes(fs_original.replace(b"readfile\0", b"readfake\0"))
+record, errors = audit["loader_closure"](candidate, Path("usr/bin/ucode"),
+                                       Path("usr/lib/ucode/fs.so"))
+assert not errors, errors
+exports, errors = audit["ucode_module_exports"](candidate, Path("usr/lib/ucode/fs.so"))
+assert not errors and "readfake" in exports and "readfile" not in exports, errors
+_, errors = audit["wireless_script_closure"](candidate, scratch)
+assert any(error.get("file") == hostap["file"] and
+           error.get("reason") == "missing named native ucode exports" and
+           "readfile" in error.get("missing", []) for error in errors), errors
+fs_module.write_bytes(fs_original)
+# A valid ELF can resolve in its own scope and the extensions can still
+# initialize in CLI ucode while the embedded consumer cannot load them.
+wpad = candidate / "usr/sbin/wpad"
+wpad_original = wpad.read_bytes()
+shutil.copyfile(candidate / "bin/busybox", wpad)
+_, errors = audit["loader_closure"](candidate, Path("usr/sbin/wpad"))
+assert not errors, errors
+_, errors = audit["runtime_plugins"](candidate, required)
+assert not errors, errors
+_, errors = audit["embedded_ucode_scopes"](candidate, scripts)
+assert any(error.get("file") == "usr/lib/ucode/fs.so" and
+           error.get("status", 0) != 0 for error in errors), errors
+wpad.write_bytes(wpad_original)
+_, errors = audit["embedded_ucode_scopes"](candidate, scripts)
+assert not errors, errors
+print("WAVE7_EMBEDDED_UCODE_AND_NAMED_EXPORT_CONTRACT_PASS")
 # Compile real target bytecode for direct, escaped and nested requires.
 # A string/comment or unrelated object property must not create an edge.
 source = scratch / "requires.uc"
@@ -271,7 +315,7 @@ def compile_requirements(text):
     subprocess.run([*audit["target_command"](root), str(root / "usr/bin/ucode"),
                     "-s", "-c,no-interp", "-o", str(compiled), str(source)],
                    check=True)
-    return audit["runtime_requirements"](compiled.read_bytes())
+    return audit["bytecode_requirements"](compiled.read_bytes())[0]
 
 
 assert compile_requirements(r'''// require("absent")

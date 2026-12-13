@@ -113,6 +113,10 @@ if [[ ${1:-} == --userspace-package-dependencies && $# == 7 ]]; then
         .provider=="ucode-mod-ubus" and .kind=="ucode-require" and
         .file=="usr/share/hostap/hostapd.uc" and .dependency=="usr/lib/ucode/ubus.so")' \
         "$work/qualified.json" >/dev/null
+    jq -e 'any(.edges[]; .consumer=="wpad-basic-mbedtls" and
+        .provider=="wpad-basic-mbedtls" and .kind=="embedded-ucode-script" and
+        .file=="usr/sbin/hostapd" and .dependency=="usr/share/hostap/hostapd.uc")' \
+        "$work/qualified.json" >/dev/null
     "$test_apk" adbdump "$work/userspace-package-solve/packages.adb" > "$work/index.txt"
     # Remove one declared dependency from each real package independently.
     # Both providers remain installed in the original root and repository.
