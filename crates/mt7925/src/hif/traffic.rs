@@ -2,11 +2,11 @@
 //! Live transport-idle predicates of the qualified `PCIe` HIF firmware.
 
 use super::{
-    GateObservation, PcieGateLayout, RX_FILTER_CID, WOW_CID, classify_identity, combine, read_words,
+    GateObservation, PcieGateLayout, RX_FILTER_CID, WOW_CID, classify_identity, combine,
+    read_words, timer_idle,
 };
 use crate::{
     dma::DMA_BUSY,
-    firmware,
     pci::{RINGS, RingKind, WFDMA_BASE},
 };
 
@@ -358,15 +358,6 @@ fn generated_tx_idle<E>(
         GateObservation::Pending
     } else {
         GateObservation::Confirmed
-    })
-}
-
-fn timer_idle<E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<GateObservation, E> {
-    Ok(match firmware::observe_timer_dispatch(read)? {
-        firmware::TimerDispatch::Idle => GateObservation::Confirmed,
-        firmware::TimerDispatch::Active => GateObservation::Pending,
-        firmware::TimerDispatch::LayoutMismatch => GateObservation::LayoutMismatch,
-        firmware::TimerDispatch::Unavailable => GateObservation::Unavailable,
     })
 }
 
