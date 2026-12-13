@@ -78,6 +78,19 @@ entry points and unresolved extension-only DT_NEEDED while ordinary
 ucode executable resolution remains valid. No hardware activity is
 needed for these checks.
 
+## Retained kernel module development
+
+The development build consumes the complete `kernel-payload.expected`
+from the same admitted image as its ABI receipt. The shared payload
+verifier checks every original path, file type, size and digest, including
+`modules.builtin` and `modules.builtin.modinfo`. Run it against the
+retained module tree before compilation, the private snapshot before
+replacing the driver, and the original tree again before admission.
+The full payload receipt is bound into `admission-receipt.sha256`.
+ELF dependency closure alone does not establish this property.
+The signed-APK inventory regression derives ABI-suffixed names from
+resolved package metadata and includes the real ucode runtime closure.
+
 ## Exact artifact acceptance
 
 Build in a dedicated OpenWrt tree with the real target kernel and managed
