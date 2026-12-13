@@ -703,6 +703,18 @@ impl ApPeer {
         self.physical.identity()
     }
 
+    pub(crate) const fn target(&self) -> VifTarget {
+        self.target
+    }
+
+    pub(crate) const fn address(&self) -> [u8; 6] {
+        self.address
+    }
+
+    pub(crate) fn physical(&self) -> &super::data_peer::Owner {
+        &self.physical
+    }
+
     // Keep the firmware capability snapshot, band projection, negotiation
     // output and power-save registration out of one kernel stack frame.
     #[inline(never)]

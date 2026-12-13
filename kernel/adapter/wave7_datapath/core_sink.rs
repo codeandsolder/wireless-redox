@@ -267,6 +267,19 @@ impl<I: ProfileSource, F, G, H: Signals> CoreSink<I, F, G, H> {
         }
     }
 
+    /// Route ordered control completion without requiring live admission.
+    /// The callback must not reenter HIF or the shared Core.
+    pub(crate) fn with_terminal_owner<T>(
+        &self,
+        operation: impl FnOnce(&mut F) -> T,
+    ) -> dispatch::Result<T> {
+        let target = self.target().ok_or(dispatch::Error::STALE)?;
+        target.core.terminal(target.id, |frontend, _| {
+            target.owner(frontend)?;
+            Ok(operation(frontend))
+        })?
+    }
+
     /// Caller has sealed and joined all physical and software producers.
     pub(crate) fn detach(&self) -> dispatch::Result<()> {
         if !self.empty() {

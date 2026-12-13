@@ -196,18 +196,24 @@ impl htc::Protocol for Protocol {
             | Event::Echo { .. }
             | Event::Discard
             | Event::ManagementRx { .. } => (),
+            event @ (Event::Vdev { .. } | Event::Key { .. } | Event::Peer { .. }) => {
+                match self.0.sink.with_terminal_owner(|owner| owner.control_receipt(event)) {
+                    Ok(Ok(())) => (),
+                    result => {
+                        pr_err!("Wave7 control receipt failed: {:?} {:?} {:?}\n", boot, event, result);
+                        self.0.halt();
+                    }
+                }
+            }
             // No radar detector or role was enabled by this frontend.
             // Retire instead of acknowledging an unmatched observation
             // or retrying it on a fresh boot with no RF history update.
             Event::Radar { .. }
             | Event::Scan { .. }
-            | Event::Key { .. }
             | Event::ManagementTx { .. }
             | Event::Twt { .. }
             | Event::UlOfdma { .. }
             | Event::BeaconStatus { .. }
-            | Event::Vdev { .. }
-            | Event::Peer { .. }
             | Event::SawfQueue { .. }
             | Event::SawfDynamic { .. }
             | Event::LinkQueryReport { .. }

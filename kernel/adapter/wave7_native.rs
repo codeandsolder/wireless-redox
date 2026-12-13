@@ -44,6 +44,8 @@ use super::{
     wave7_services::{PhysicalRadios, Services},
 };
 
+#[path = "wave7_native/ap.rs"]
+mod ap;
 #[path = "wave7_native/data.rs"]
 mod data;
 
@@ -78,6 +80,18 @@ impl Device {
             .as_deref_mut()
             .ok_or(dispatch::Error::STALE)?
             .project())
+    }
+
+    pub(super) fn control_receipt(
+        &mut self,
+        event: wireless_ath12k::htc_ingress::Event,
+    ) -> core::result::Result<(), super::ap_control::Failure> {
+        self.data
+            .as_deref_mut()
+            .ok_or(super::ap_control::Failure::Kernel(ENODEV))?
+            .receipt(event)?;
+        self.credit();
+        Ok(())
     }
 
     pub(super) fn data_drained(&self) -> bool {
@@ -559,4 +573,45 @@ impl<B: Backend> kernel::Module for Module<B> {
         }?;
         Ok(Self { _owner: owner })
     }
+}
+
+// Compile the actual retained AP reservation/provision/attachment routes
+// against the native production module ABI. This is not a hardware fence
+// or a publication of AP capability.
+#[cfg(wireless_redox_composition_check)]
+mod ap_composition {
+    use super::*;
+    use wireless_ath12k::peer::Single;
+    use wireless_cfg80211::inventory::{LinkId, Physical};
+
+    type Failure = super::super::ap_control::Failure;
+    type Outcome<T> = core::result::Result<T, Failure>;
+    type Runtime<'a> = hif_start::Runtime<'a, Protocol>;
+
+    #[used]
+    static RESERVE_BSS: fn(
+        &mut data::Data,
+        &Runtime<'_>,
+        &Registry<'_, Published>,
+        dispatch::Socket,
+        Target,
+        LinkId,
+        Physical,
+        Arc<super::super::netdev::TxStats>,
+        u32,
+    ) -> Outcome<()> = data::Data::reserve_bss::<Protocol, Published>;
+
+    #[used]
+    static PROVISION_BSS: fn(
+        &mut data::Data,
+        &mut Runtime<'_>,
+        &Registry<'_, Published>,
+        InterfaceId,
+    ) -> Outcome<ap::Progress> = data::Data::provision_bss::<Protocol, Published>;
+
+    #[used]
+    static ATTACH_GROUP: fn(&mut data::Data, InterfaceId) -> Outcome<()> = data::Data::attach_group;
+
+    #[used]
+    static ATTACH_PEER: fn(&mut data::Data, Single) -> Outcome<()> = data::Data::attach_peer;
 }

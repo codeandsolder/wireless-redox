@@ -112,8 +112,12 @@ impl Owner {
         self.tx.retire_wmi(receipt.ok_or(EIO)?).map_err(|_| EINVAL)
     }
 
+    pub(super) fn expects_wmi(&self, receipt: wmi_key::Receipt) -> bool {
+        self.awaiting.map(|(ticket, _)| ticket) == Some(receipt.ticket())
+    }
+
     pub(super) fn wmi_complete(&mut self, receipt: wmi_key::Receipt) -> Result {
-        if self.awaiting.map(|(ticket, _)| ticket) != Some(receipt.ticket()) {
+        if !self.expects_wmi(receipt) {
             return Err(EINVAL);
         }
         self.retire_wmi(Some(receipt))?;

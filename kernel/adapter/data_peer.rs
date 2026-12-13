@@ -594,6 +594,14 @@ impl Owner {
         Ok(())
     }
 
+    /// Route an exact WMI receipt to the retained key transaction. A
+    /// firmware peer number or MAC address is not a transaction identity.
+    pub(crate) fn expects_key(&self, receipt: wireless_ath12k::wmi_key::Receipt) -> bool {
+        self.key
+            .as_deref()
+            .is_some_and(|key| key.expects_wmi(receipt))
+    }
+
     pub(crate) fn key_complete(&mut self, receipt: wireless_ath12k::wmi_key::Receipt) -> Result {
         self.key.as_deref_mut().ok_or(ENODEV)?.wmi_complete(receipt)
     }
