@@ -107,6 +107,7 @@ struct CapturedReport {
 
 /// Original received peer timestamp claim and the source frame, whose
 /// current dialog/exchange identity can differ from the measured frame.
+///
 /// It does not own a TMR and does not establish remote timestamp validity,
 /// clock continuity, or physical retirement.
 #[derive(Debug, Eq, PartialEq)]
@@ -183,7 +184,7 @@ impl DialogSlot {
         self.original.is_none() && self.following.is_none() && !self.ambiguous && !self.consumed
     }
 
-    fn original(&mut self, frame: CapturedFrame) -> bool {
+    const fn original(&mut self, frame: CapturedFrame) -> bool {
         if self.original.is_some() {
             // No on-air incarnation disambiguates reuse within this
             // session. Retain the first observation, never replace it.
@@ -194,7 +195,7 @@ impl DialogSlot {
         self.following.is_some()
     }
 
-    fn following(&mut self, feedback: Following) -> bool {
+    const fn following(&mut self, feedback: Following) -> bool {
         if self.following.is_some() {
             self.ambiguous = true;
         } else {
@@ -245,8 +246,9 @@ impl DialogSlot {
     }
 }
 
-/// Caller-provided, preallocated storage. The two independent namespaces
-/// share the allocation, not their lifetimes: RX-vector entries are scoped
+/// Caller-provided, preallocated storage.
+///
+/// The two independent namespaces share the allocation, not their lifetimes: RX-vector entries are scoped
 /// to an actual physical latch/ACK cutoff, dialog entries to the complete
 /// original ranging session. Never clear dialog evidence on physical ACK.
 #[derive(Clone, Copy, Debug, Default)]
