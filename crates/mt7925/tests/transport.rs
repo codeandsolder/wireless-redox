@@ -1947,13 +1947,23 @@ fn unowned_wake_commands_cannot_publish_or_consume_the_session() -> Result<(), E
                 Reply::Expected,
                 Reply::UnifiedResult,
                 Reply::UnifiedMcuResult,
-                Reply::UnsolicitedMcuEvent(3),
             ] {
                 assert_eq!(
                     transport.transact(command, reply, &request),
                     Err(Error::Session(session::Error::UnsupportedCommand))
                 );
             }
+            assert_eq!(
+                transport.send_and_wait_unified_mcu_event(
+                    command,
+                    &request,
+                    3,
+                    |_| Ok::<_, ()>(())
+                ),
+                Err(wireless_mt7925::transport::EventFailure::Transport(
+                    Error::Session(session::Error::UnsupportedCommand)
+                ))
+            );
             assert!(transport.is_idle());
         }
     }

@@ -294,16 +294,16 @@ fn timer_idle<E>(read: &mut impl FnMut(u32) -> Result<u32, E>) -> Result<GateObs
 }
 
 impl PcieGateLayout {
-    /// Observe that the independent WoW RX owner is unconfigured and idle.
+    /// Observe that the independent `WoW` RX owner is unconfigured and idle.
     ///
-    /// Ordinary HIF suspension is not WoW mode. The original wake command
+    /// Ordinary HIF suspension is not `WoW` mode. The original wake command
     /// can retain RX objects outside PSE/WFDMA; STOP can disarm the owner
     /// while leaving wake triggers configured. Verify the original CID,
     /// both trigger fields, armed byte, head/tail/count, metadata count
     /// and exact wake timer in forward/reverse order, with recovery and
     /// WM timer-dispatch guards. Ignore unrelated packed neighbor fields.
     ///
-    /// The caller excludes WoW command publication for this boot epoch.
+    /// The caller excludes `WoW` command publication for this boot epoch.
     /// This is not an execution fence for arbitrary firmware callbacks
     /// or a guarantee that previously published packets have reached RX.
     ///
