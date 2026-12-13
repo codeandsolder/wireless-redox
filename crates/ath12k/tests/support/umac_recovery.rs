@@ -130,10 +130,10 @@ impl PairOps for Firmware {
         if self.unstable_after_host[index] {
             self.unstable[index] = true;
         }
-        if let Some((after, member, request)) = self.request_after_host {
-            if after == index {
-                self.request(member, request);
-            }
+        if let Some((after, member, request)) = self.request_after_host
+            && after == index
+        {
+            self.request(member, request);
         }
         Ok(self.host_done[index])
     }
