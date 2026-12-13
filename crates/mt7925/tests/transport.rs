@@ -1967,7 +1967,7 @@ fn unowned_wake_commands_cannot_publish_or_consume_the_session() -> Result<(), E
             assert!(transport.is_idle());
         }
     }
-    assert!(link.writes.is_empty());
+    assert_eq!(link.writes.len(), 0);
     // Numeric CID 5 in the independent legacy namespace is not WoW.
     let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
     transport.send(
