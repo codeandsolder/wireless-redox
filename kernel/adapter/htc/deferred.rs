@@ -161,7 +161,7 @@ impl<P: Protocol> Controller<P> {
                     .enqueue_delayed::<Arc<super::Shared<P>>, 0>(self.shared.clone(), 0);
             }
             Ok(false) => (),
-            Err(packet) => drop(packet),
+            Err(packet) => return self.receive_terminal_suspend(packet),
         }
         poll_pipe
     }
@@ -170,7 +170,7 @@ impl<P: Protocol> Controller<P> {
     /// callback or ordinary service publication can be revived here.
     #[inline(never)]
     fn receive_terminal_suspend(&self, packet: CpuReceived<CpuPacket>) -> Option<u8> {
-        let (received, closed) = {
+        let (received, closed) = self.shared.peers.with_probe(|peers, group| {
             let mut ingress = self.shared.ingress.lock();
             if self.suspend_admission().is_err()
                 || !ingress
@@ -179,12 +179,12 @@ impl<P: Protocol> Controller<P> {
             {
                 return None;
             }
-            let received = ingress.receive(packet, CpuPacket::bytes, None);
+            let received = ingress.receive(packet, peers, group, Self::ul_stamp);
             let closed = ingress.is_closed();
             self.shared.suspend_changed.notify_all();
-            (received, closed)
-        };
-        if let Ok(Event::Control(control)) = received.result {
+            Some((received, closed))
+        })?;
+        if let Ok(Event::Control(control)) = received.result() {
             pr_info!(
                 "Wave7 terminal HTC control: boot={:?} event={:?}\n",
                 self.shared.boot,
@@ -192,10 +192,13 @@ impl<P: Protocol> Controller<P> {
             );
         }
         if closed {
-            let reason = received.result.err().unwrap_or(htc_ingress::Error::Closed);
+            let reason = received
+                .result()
+                .err()
+                .unwrap_or(htc_ingress::Error::Closed);
             self.report_fault(Fault::Ingress(reason));
         }
-        drop(received.owner);
+        drop(received);
         None
     }
 

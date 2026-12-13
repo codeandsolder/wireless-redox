@@ -1814,7 +1814,7 @@ impl<P: htc::Protocol> Owner<P> {
             hif,
             pending,
             ..
-        } = &mut *state;
+        } = &mut **state;
         let frame = pending.as_mut().ok_or(EINVAL)?;
         if frame.ticket() != Some(htc::Ticket::Suspend(ticket)) {
             return Err(EINVAL);
