@@ -2795,3 +2795,50 @@ lint and a new test read-error inference error were corrected; the
 new exact-revision qualification also includes the physical result
 source and backlog regression fixtures. The stale diagnostic witness
 references were updated to the original current retirement APIs.
+
+
+### Shared CNM deferred queues (2026-12-13)
+
+The exact firmware ROM enqueues mixed-kind messages into queue 0 at
+0x022116ec (00849256..00849270). The drain unlinks the record, clears both
+links and decrements the count before calling the dispatch thunk
+(008492ac..008492c2). CNM state handlers may insert the same message into
+a second intrusive list at 0x02249d34 (e00441ee..e0044208), which e0044b20
+subsequently drains. The captured request/cancel/result mapping at
+0x02218250 maps kind 3 to cancel 4 and result 5. The result handler
+e00a796e reads BSS/token but drives shared scan state; e0046072 uses
+shared BSS selectors and e003d2d0 iterates the station table. A generic
+BSS-selector filter over all queued records would not establish cleanup.
+
+Two stock-driver read-only experiments, with exact live layout/SER
+checks and original state restoration, produced 286 samples / 7146 ROM
+queue views and 606 samples / 9084 paired queue views. Nine
+passive scans completed and four aborted. The first run
+captured two consistent kind-4 views and its unlink. The second captured
+kind 4 at 0x02230a8c with identity 0x00001c00 (BSS 0, token 28), while the
+original kind-3 request remained at 0x02230aec with the same identity.
+It also captured two consistent kind-5 views while the timer dispatcher
+was idle. Both kinds subsequently exhibited the original unlink shape.
+The secondary queue was empty in all 9084 views; its ability to retain
+messages follows from the original insertion/drain, not a positive
+physical capture. A queue can retain work after the timer becomes idle.
+
+The existing scheduler observer now brackets its known BSS reference
+walks with both shared queue heads in forward/reverse order, requiring
+self-linked heads, count zero, live table identities and idle original
+WM timer dispatch, inside the original recovery bracket. This checks
+observable quiescence prerequisites, not exclusion of a detached
+handler, other producer, or previously published data. No WCID or BSS
+reuse may follow from these samples alone. The fixture retains actual
+queue head/node words and independent successful layout guard values;
+combining those with older local-retirement captures is a modeled
+regression, not a single atomic physical snapshot.
+
+Raw source, scripts, hashes and captures:
+`/home/jan/analysis/mt7925-station-fence-20261210/deferred-cnm-queue-20261213-9b6d2fde/`.
+First run.log SHA256
+1343a22dd8b342e6fba92b0fa6017b0ceed3dce41f6489dd12b27b4f2caf9def;
+two-queues/run.log SHA256
+f5288f5699b32f40f5a8c91743251bf31b8ac86eedf33951bf64b918c6ffa127.
+Both original stock driver/firmware, disconnected managed WLAN,
+administrative state and wired management path were verified restored.

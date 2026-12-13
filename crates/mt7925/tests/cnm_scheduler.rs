@@ -10,8 +10,17 @@ mod recovery_guard;
 
 type Registers = BTreeMap<u32, u32>;
 
+fn deferred(name: &str) -> Result<Registers, ()> {
+    registers(include_str!("fixtures/cnm-deferred-wyse.txt"), name)
+}
+
+// Model the older six-list observations with an independently captured
+// idle deferred state. Neither this composition nor the original captures
+// establish a single atomic firmware snapshot or producer exclusion.
 fn sample(name: &str) -> Result<Registers, ()> {
-    registers(include_str!("fixtures/cnm-request-wyse.txt"), name)
+    let mut sample = registers(include_str!("fixtures/cnm-request-wyse.txt"), name)?;
+    sample.extend(deferred("DOWN")?);
+    Ok(sample)
 }
 
 fn registers(capture: &str, name: &str) -> Result<Registers, ()> {
@@ -57,7 +66,8 @@ fn observed_scheduler_references_and_bss_retirement() -> Result<(), ()> {
         ("CONNECTED 2", [false, true, true, true]),
         ("DOWN", [true; 4]),
     ] {
-        let registers = registers(include_str!("fixtures/cnm-scheduler-wyse.txt"), phase)?;
+        let mut registers = registers(include_str!("fixtures/cnm-scheduler-wyse.txt"), phase)?;
+        registers.extend(deferred("DOWN")?);
         for (bss, retired) in (0..4).zip(expected) {
             assert_eq!(
                 observe(layout, bss, &registers),
@@ -221,6 +231,98 @@ fn scheduler_cleanup_cannot_cross_firmware_recovery() -> Result<(), ()> {
                 read(&original, a)
             }
         }),
+        Err(())
+    );
+    Ok(())
+}
+
+#[test]
+fn physical_deferred_messages_prevent_cleanup_even_without_local_references() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    let idle = sample("DOWN")?;
+    for bss in 0..4 {
+        assert_eq!(observe(layout, bss, &idle)?, BssObservation::Clean);
+        for phase in ["ROM_KIND4", "ROM_KIND5", "ROM_UNLINK"] {
+            let mut observed = idle.clone();
+            // Replay the captured queue geometry independently of the
+            // already-retired local owners. The kind-5 capture actually
+            // had both timer-dispatch reads idle; for kind 4, additionally
+            // model timer retirement to isolate its pending queue owner.
+            observed.extend(deferred(phase)?);
+            assert_eq!(observe(layout, bss, &observed)?, BssObservation::Pending);
+            observed.insert(0x0222_fdc4, 0);
+            assert_eq!(observe(layout, bss, &observed)?, BssObservation::Pending);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn deferred_cleanup_requires_both_consistent_heads_and_idle_dispatch() -> Result<(), ()> {
+    let layout = Layout::qualify(Digests::WYSE).ok_or(())?;
+    let idle = sample("DOWN")?;
+    // The second list was empty in the passive-scan capture. Model its
+    // statically verified insertion/retirement shape, not a physical event.
+    for (address, value, expected) in [
+        (0x0224_9d34, 0x0223_0a8c, BssObservation::Pending),
+        (0x0224_9d38, 0x0223_0a8c, BssObservation::Pending),
+        (0x0224_9d3c, 1, BssObservation::Pending),
+        (0x0224_9d34, u32::MAX, BssObservation::Unavailable),
+        (0x0221_16f4, u32::MAX, BssObservation::Unavailable),
+        (0x0221_1330, 0, BssObservation::LayoutMismatch),
+        (0x0221_5eb0, 0, BssObservation::LayoutMismatch),
+        (0x0221_5ec8, u32::MAX, BssObservation::Unavailable),
+        (0x0222_fdc4, 0x100, BssObservation::Pending),
+        (0x0222_fdc4, 0x200, BssObservation::LayoutMismatch),
+        (0x0221_43c0, 0, BssObservation::LayoutMismatch),
+    ] {
+        let mut observed = idle.clone();
+        observed.insert(address, value);
+        assert_eq!(observe(layout, 0, &observed)?, expected, "{address:08x}");
+    }
+    // A transfer or new enqueue between the two head observations is
+    // not clean even when the remaining scheduler data stays retired.
+    for sentinel in [0x0221_16ec, 0x0224_9d34] {
+        for changed_read in 1..=4 {
+            let mut seen = 0;
+            assert_eq!(
+                layout.observe_cnm_scheduler(0, |address| {
+                    if address == sentinel + 8 {
+                        seen += 1;
+                        if seen == changed_read {
+                            return Ok(1);
+                        }
+                    }
+                    read(&idle, address)
+                })?,
+                BssObservation::Pending
+            );
+            assert_eq!(seen, changed_read);
+        }
+    }
+    for busy_read in 1..=4 {
+        let mut seen = 0;
+        assert_eq!(
+            layout.observe_cnm_scheduler(0, |address| {
+                if address == 0x0222_fdc4 {
+                    seen += 1;
+                    if seen == busy_read {
+                        return Ok(0x100);
+                    }
+                }
+                read(&idle, address)
+            })?,
+            BssObservation::Pending
+        );
+        assert_eq!(seen, busy_read);
+    }
+    // A capture without the new physical state is not a complete observation.
+    assert_eq!(
+        observe(
+            layout,
+            0,
+            &registers(include_str!("fixtures/cnm-request-wyse.txt"), "DOWN")?
+        ),
         Err(())
     );
     Ok(())

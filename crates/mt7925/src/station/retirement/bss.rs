@@ -210,7 +210,7 @@ const PRIVATE_TIMERS: [(u32, u32); 9] = [
     (0x2c8, 0xe004_b72a),
 ];
 
-const fn timer_observation(timer: firmware::TimerDispatch) -> BssObservation {
+pub(super) const fn timer_observation(timer: firmware::TimerDispatch) -> BssObservation {
     match timer {
         firmware::TimerDispatch::Idle => BssObservation::Clean,
         firmware::TimerDispatch::Active => BssObservation::Pending,
