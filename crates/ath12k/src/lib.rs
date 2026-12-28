@@ -123,6 +123,7 @@ pub mod wlfw;
 pub mod wmi;
 pub mod wmi_assoc;
 pub mod wmi_beacon;
+pub mod wmi_bss_channel;
 pub mod wmi_calibration;
 pub mod wmi_dfs;
 pub mod wmi_echo;
