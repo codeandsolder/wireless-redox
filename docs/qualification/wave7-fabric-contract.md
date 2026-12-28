@@ -3,7 +3,15 @@
 Status: independent offline reconstruction, with prior physical identity and
 clock receipts and a matching captured root core. No production DMA fence
 or full-board cold-reset witness is established. This does not replace #354
-or the diagnostic cold-boot qualification in #404.
+or the diagnostic cold-boot qualification, whose remaining physical AP and
+traffic criteria moved from #404 to #470.
+
+The [13 and 23 December retained DMA evidence](wave7-retained-umac.md)
+adds physical paired OFF/local-stop and retained PAS results, then one
+off-air, same-boot paired UMAC reset. Aggregate idle did not indicate
+completion, and no independent fabric drainage or terminal release was
+qualified. The later operator-confirmed cold stock return is a diagnostic
+restoration receipt, not a complete independent reset-domain guarantee.
 
 ## Conclusions for implementation
 
