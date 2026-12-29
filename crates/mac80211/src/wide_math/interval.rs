@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Checked closed intervals independent of measurement units.
 
-/// Ordered inclusive endpoints. Keep the native signed width in storage.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ClosedInterval<T> {
-    lo: T,
-    hi: T,
-}
+use super::ClosedInterval;
 
 impl<T: Copy> ClosedInterval<T> {
     pub(crate) const fn point(value: T) -> Self {

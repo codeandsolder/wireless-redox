@@ -10,7 +10,13 @@
 use core::num::NonZeroU128;
 
 mod interval;
-pub(crate) use interval::ClosedInterval;
+
+/// Ordered inclusive endpoints. Keep the native signed width in storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ClosedInterval<T> {
+    lo: T,
+    hi: T,
+}
 
 /// Exact unsigned quotient and remainder for every nonzero divisor.
 #[must_use = "retain the exact quotient and remainder"]
