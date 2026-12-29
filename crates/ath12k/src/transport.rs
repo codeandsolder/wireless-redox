@@ -41,6 +41,7 @@ use wireless_mac80211::{
 mod ap_removal;
 mod link_query;
 mod peer_link_priority;
+pub mod temperature;
 
 /// Identity supplied by the owning device lifecycle. Each device identifier
 /// must be unique among live devices; generations must never be reused
@@ -126,6 +127,8 @@ pub enum Error {
     Twt(twt_dialog::Error),
     /// A firmware radar report could not be routed unambiguously.
     Radar(wmi_dfs::Error),
+    /// A temperature event did not contain one complete temperature record.
+    TemperatureRecord,
     /// Calibration-version response or correlation failed.
     CalibrationVersion(wmi_calibration::Error),
     /// Original echo wire or reservation validation failed.
@@ -1309,6 +1312,7 @@ pub struct Transport {
     twt_used: [TwtUse; twt_owner::HANDLES],
     calibration_query: Option<ControlTicket>,
     calibration_report: Option<wmi_calibration::Observation>,
+    temperature: Option<temperature::Reading>,
     lmac: Option<dp_lmac::Program>,
     monitor_pending: Option<Command>,
     tx_monitor: Option<tx_monitor::Program>,
@@ -1381,6 +1385,7 @@ impl TransportSlot {
             twt_used: [TwtUse::EMPTY; twt_owner::HANDLES],
             calibration_query: None,
             calibration_report: None,
+            temperature: None,
             lmac: None,
             monitor_pending: None,
             tx_monitor: None,
@@ -4886,6 +4891,7 @@ impl Transport {
                     || matches!(
                         id,
                         wmi::MessageId::CAL_VERSION_QUERY
+                            | wmi::MessageId::GET_TEMPERATURE
                             | wmi::MessageId::SCAN
                             | wmi::MessageId::STOP_SCAN
                             | wmi::MessageId::INSTALL_KEY
@@ -5803,6 +5809,11 @@ impl Transport {
                     id if id.get() == clock_telemetry::SNAPSHOT_EVENT_ID => {
                         self.apply_credits(frame.trailer)?;
                         return Ok(self.snapshot_event(endpoint, binding, frame.payload));
+                    }
+                    wmi::MessageId::TEMPERATURE => {
+                        self.apply_credits(frame.trailer)?;
+                        self.record_temperature(endpoint, frame.payload)?;
+                        return Ok(service);
                     }
                     wmi::MessageId::RADAR_DETECTED => {
                         return self.accept_radar(endpoint, binding, frame);

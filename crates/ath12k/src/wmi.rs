@@ -35,6 +35,10 @@ impl MessageId {
     pub const BEACON_TX_STATUS: Self = Self(0x7004);
     /// Management frame transmission completion event.
     pub const MGMT_TX_COMPLETE: Self = Self(0x7006);
+    /// Query one physical radio's temperature.
+    pub const GET_TEMPERATURE: Self = Self(0x4010);
+    /// Physical radio's temperature observation (no transaction ID).
+    pub const TEMPERATURE: Self = Self(0x4008);
     /// Query the `SoC` calibration metadata and board version.
     pub const CAL_VERSION_QUERY: Self = Self(0x402a);
     /// Firmware calibration-version response.
@@ -141,6 +145,10 @@ impl Header {
 pub struct Tag(pub u16);
 
 impl Tag {
+    /// PDEV temperature command (reserved parameter followed by PDEV ID).
+    pub const GET_TEMPERATURE: Self = Self(342);
+    /// PDEV temperature report (signed Celsius followed by PDEV ID).
+    pub const TEMPERATURE: Self = Self(343);
     /// Wave 7 calibration-version response record.
     pub const CAL_VERSION_REPORT: Self = Self(0x274);
     /// Fixed PDEV DFS PHY-error offload enable command record.
