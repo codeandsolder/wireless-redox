@@ -964,7 +964,7 @@ ap_preflight_seal() (
 ap_configure() (
     [[ $# == 9 ]] || usage
     local campaign=$1 worker=$2 lease=$3 pins=$4 running=$5 preflight=$6 mode=$7 credentials=$8 out=$9
-    local hold values key phy freq country boot rc=0 dev="$running/development-pins.txt"
+    local hold values key phy freq country boot rc=0 dev="$running/development-pins.txt" credential_json
     local -a args
     [[ $mode == HT20 || $mode == HE20 ]] || die 'explicit supported 20 MHz mode required'
     # The credentials file is never copied into the evidence directory,
@@ -973,8 +973,12 @@ ap_configure() (
         die 'expected small private JSON credentials file'
     [[ $(stat -c %a "$credentials") =~ ^[46]00$ ]] ||
         die 'credentials file must be owner-only readable'
-    jq -se 'length==1 and (.[0] | type=="object" and (keys==["key","ssid"]) and
-           (.key|type=="string") and (.ssid|type=="string"))' "$credentials" >/dev/null 2>&1 ||
+    # Render one validated ASCII JSON object on one line. The quoted
+    # here-document below cannot expand shell syntax or end inside a string.
+    # The target BusyBox image does not include a base64 applet.
+    credential_json=$(jq -acse 'select(length==1) | .[0] |
+        select(type=="object" and (keys==["key","ssid"]) and
+               (.key|type=="string") and (.ssid|type=="string"))' "$credentials" 2>/dev/null) ||
         die 'invalid credential JSON'
     lease_check "$worker" "$lease"
     hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
@@ -1016,9 +1020,8 @@ ap_configure() (
     # The one-shot remote command starts before any response is relied on.
     # A transport failure or timeout never authorizes another reload.
     {
-        printf '%s\n' 'ap_credentials() {' "base64 -d <<'AP_CREDENTIALS_B64'"
-        base64 <"$credentials"
-        printf '%s\n' AP_CREDENTIALS_B64 '}'
+        printf '%s\n' 'ap_credentials() {' "cat <<'AP_CREDENTIALS_JSON'"
+        printf '%s\n' "$credential_json" AP_CREDENTIALS_JSON '}'
         printf '%s\n' 'ap_config_program() {' "cat <<'AP_CONFIG_PROGRAM'"
         cat "$here/wave7-ap-config.uc"
         printf '%s\n' AP_CONFIG_PROGRAM '}'
@@ -2667,7 +2670,9 @@ FIXTURE
 
     # Real host transaction, simulated transport; inspect the exact
     # script sent over stdin, never log it or include it in the receipt.
-    printf '%s\n' '{"ssid":"fixture network","key":"synthetic-fixture-key"}' >"$tmp/ap-credentials.json"
+    cat >"$tmp/ap-credentials.json" <<'CREDENTIAL_TEST'
+{"ssid":"fixture $HOME\nAP_CREDENTIALS_JSON\n","key":"synthetic-fixture-key$(echo literal)"}
+CREDENTIAL_TEST
     chmod 600 "$tmp/ap-credentials.json"
     cat >"$tmp/ap-configure-campaign" <<'FIXTURE'
 #!/bin/bash
@@ -2679,8 +2684,8 @@ script=$(cat)
 ! [[ $* == *synthetic-fixture-key* ]] || exit 99
 grep -Fxq 'ap_credentials() {' <<<"$script" || exit 99
 grep -Fxq 'ap_config_program() {' <<<"$script" || exit 99
-encoded=$(awk '/^base64 -d <<.AP_CREDENTIALS_B64./ {inside=1; next} /^AP_CREDENTIALS_B64$/ {inside=0;exit} inside' <<<"$script")
-[[ $(printf '%s' "$encoded" | base64 -d) == "$(cat "$root/ap-credentials.json")" ]] || exit 99
+credentials=$(awk '/^ap_credentials\(\) \{/ {inside=1} inside {print} /^}$/ && inside {exit}' <<<"$script")
+[[ $(printf '%s\n' "$credentials" ap_credentials | sh -eu) == "$(jq -ac . "$root/ap-credentials.json")" ]] || exit 99
 # The actual selection is checked by the host and by the target.
 [[ ${!#} == *" phy0 2412 PL HT20 "* ]] || exit 99
 printf 'called\n' >>"$root/ap-configure-calls"
