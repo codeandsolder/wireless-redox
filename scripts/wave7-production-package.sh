@@ -580,6 +580,10 @@ check_image_root_replay() (
     local replay scripts epoch username uid_start gid_start report_dir overlay=${5:-$1/files}
     local -a id_map=() sandbox
     scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+    # Standalone callers also need the managed host tool built before the
+    # replay sandbox hides the compiler sockets.
+    "$scripts/wave7-package-tool.sh" "$scratch" --prepare ||
+        fail 'failed to prepare root inventory verifier'
     replay=$(mktemp -d "$scratch/root-replay.XXXXXXXX")
     trap 'rm -rf -- "$replay"' EXIT
     mkdir "$replay/root" "$replay/keys"
@@ -625,7 +629,6 @@ MAKE
             --repositories-file /dev/null query --installed --fields name --format json '*' > /dev/null ||
             return 1
     fi
-    test -s "$scratch/wave7-tools/manifest.json" || fail 'missing prepared root inventory verifier'
     report_dir=$(realpath -e -- "$(dirname -- "$report")") || return 1
     "${sandbox[@]}" --bind "$report_dir" "$report_dir" -- \
         "$scripts/wave7-package-tool.sh" "$scratch" wave7-root-inventory \
