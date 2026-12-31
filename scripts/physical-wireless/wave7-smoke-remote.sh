@@ -1347,6 +1347,14 @@ coldboot_ap_policy() {
         printf '%s  %s\n' "$expected" "$path"
     done
 }
+# The target BusyBox tr lacks character classes. Only the four JSON
+# whitespace bytes may surround or separate the braces of an empty reply.
+coldboot_ap_empty_object() {
+    local compact
+    compact=$(printf '%s' "$1" | tr -d ' \t\r\n') || return 1
+    [ "$compact" = '{}' ]
+}
+
 # netifd's original config_init merges service-provided device/interface
 # data into UCI, so the file alone is not the complete admitted input.
 # Keep these checks silent: pending changes or service data may contain keys.
@@ -1357,7 +1365,7 @@ coldboot_ap_sources_clear() {
     printf '%s\n' "$changes" | awk '/^[-]?(wireless|network)[.]/{bad=1} END{exit bad}' || return 1
     for kind in wifi-device wifi-iface; do
         data=$(ubus -t 2 call service get_data "{\"type\":\"$kind\"}") || return 1
-        [ "$(printf '%s' "$data" | tr -d '[:space:]')" = '{}' ] || return 1
+        coldboot_ap_empty_object "$data" || return 1
     done
 }
 
@@ -1371,7 +1379,7 @@ coldboot_ap_config_idle() {
         [ -z "$current" ] || return 1
     fi
     current=$(ubus -t 2 call network.wireless status '{}') || return 1
-    [ "$(printf '%s' "$current" | tr -d '[:space:]')" = '{}' ] || return 1
+    coldboot_ap_empty_object "$current" || return 1
     current=$(iw dev) || return 1
     printf '%s\n' "$current" | awk 'NF && $0 !~ /^phy#[0-9]+$/ {bad=1} END{exit bad}'
 }

@@ -221,6 +221,9 @@ ucode() {
 jsonfilter() {
     qemu-aarch64 "$root/lib/ld-musl-aarch64.so.1" --library-path "$root/lib:$root/usr/lib" "$root/usr/bin/jsonfilter" "$@"
 }
+tr() {
+    qemu-aarch64 "$root/lib/ld-musl-aarch64.so.1" --library-path "$root/lib:$root/usr/lib" "$root/bin/busybox" tr "$@"
+}
 ap_config_program() { cat "$here/wave7-ap-config.uc"; }
 ap_credentials() {
     if [[ $scenario == development-late-bytes ]]; then
@@ -260,9 +263,9 @@ wifi() {
 }
 ubus() {
     case "$*" in
-        '-t 2 call network.wireless status {}') printf '{}\n' ;;
+        '-t 2 call network.wireless status {}') printf '{\n\t\n}\n' ;;
         '-t 2 call service get_data {"type":"wifi-device"}'|'-t 2 call service get_data {"type":"wifi-iface"}')
-            if [[ $scenario == foreign-service || $scenario == active-foreign-service ]]; then printf '{"foreign":{}}\n'; else printf '{}\n'; fi
+            if [[ $scenario == foreign-service || $scenario == active-foreign-service ]]; then printf '{"foreign":{}}\n'; else printf '{\n\t\n}\n'; fi
             ;;
         '-t 2 call network.wireless status {"device":"diag_radio"}')
             if [[ $scenario == held ]]; then
