@@ -151,6 +151,18 @@ printf 'W7RF\002\002\001\000PL\000\000' >"$rf_file"
 truncate -s 76 "$rf_file"
 printf '%s  %s\n' "$(digest "$rf_file")" "$rf_profile" >"$rf_root/etc/wave7/native-radio-firmware-ap.sha256"
 printf 'helper fixture\n' >"$rf_root/lib/functions/wave7-native-ap.sh"
+rf_hash=$(digest "$rf_file")
+module=wireless_ath12k_coldboot_native
+note_dir="/sys/module/$module/notes"
+mkdir -p "$note_dir" /tmp/wave7-development
+printf 'original module note\n' >"$note_dir/.note.gnu.build-id"
+original_note=$(digest "$note_dir/.note.gnu.build-id")
+printf 'replacement module\n' >/tmp/replacement.ko
+replacement_hash=$(digest /tmp/replacement.ko)
+replacement_path="/tmp/wave7-development/$replacement_hash.ko"
+mv /tmp/replacement.ko "$replacement_path"
+printf 'replacement module note\n' >/tmp/replacement.note
+replacement_note=$(digest /tmp/replacement.note)
 cat >/etc/config/network <<'NETWORK'
 config interface 'lan'
     option device 'br-lan'
@@ -164,7 +176,6 @@ network_hash=$(digest /etc/config/network)
 boot_id() { printf '%s\n' "$boot"; }
 wired_path() { printf 'wired_port=lan1\n'; }
 ram_root() { :; }
-coldboot_loaded_artifact() { :; }
 coldboot_payload_matches() {
     [[ $scenario != changed-static-payload && $scenario != late-static-payload ]]
 }
@@ -174,15 +185,31 @@ coldboot_ap_waveform() {
     [[ $1 == / ]] || return 1
     bash "$here/wave7-smoke-remote.sh" coldboot-ap-waveform "$rf_root" "${@:2}"
 }
+# Point the real RF guard at the fixture root while retaining manifest
+# and digest validation. The target's system root is read-only here.
+# shellcheck source=/dev/null
+source <(declare -f coldboot_ap_rf_matches | sed '1s/coldboot_ap_rf_matches/fixture_ap_rf_matches/')
+coldboot_ap_rf_matches() {
+    [[ $1 == / ]] && fixture_ap_rf_matches "$rf_root" "$2"
+}
 coldboot_ap_preflight() {
+    local parent=$fixture_parent
+    [[ $scenario != development-wrong-radio ]] || parent=/foreign
+    if [[ $# == 14 ]]; then
+        coldboot_loaded_artifact "" "$5" "$7" "${10}" "${11}" || return 1
+    fi
     printf 'ap_preflight_boot=%s\nwiphy_name=phy0\nwiphy_index=0\nphysical_parent=%s\nfrequency_mhz=2412\nwidth_mhz=20\ncountry=PL\nchannel_observation=* 2412 MHz [1] (20.0 dBm)\nCOLD_BOOT_AP_PREFLIGHT_PASS\n' \
-        "$boot" "$fixture_parent"
+        "$boot" "$parent"
 }
 coldboot_ap_identity() {
     local reported_parent=$fixture_parent
     [[ $scenario != wrong-parent ]] || reported_parent=/foreign
     printf 'boot_id=%s\ninterface=wave7-diag-ap0\nrole=AP\nifindex=17\nwiphy_index=0\nwiphy_name=phy0\nwdev=0x1\nmac=%s\nphysical_parent=%s\nwired_port=lan1\n' \
         "$boot" "$fixture_mac" "$reported_parent"
+    if [[ $# == 12 ]]; then
+        coldboot_loaded_artifact "" "$5" "$7" "${10}" "${11}" || return 1
+        printf 'loaded_development_sha256=%s\n' "${10}"
+    fi
 }
 uci() {
     qemu-aarch64 "$root/lib/ld-musl-aarch64.so.1" --library-path "$root/lib:$root/usr/lib" "$root/sbin/uci" "$@"
@@ -196,6 +223,9 @@ jsonfilter() {
 }
 ap_config_program() { cat "$here/wave7-ap-config.uc"; }
 ap_credentials() {
+    if [[ $scenario == development-late-bytes ]]; then
+        printf 'changed staged replacement\n' >"$replacement_path"
+    fi
     if [[ $scenario == wrong-credentials ]]; then printf '%s' '{"ssid":"fixture","key":"short"}'
     else cat "$fixture/credentials.json"; fi
 }
@@ -267,8 +297,19 @@ case "$scenario" in
     prior-config) mkdir /tmp/wave7-coldboot-ap-configure ;;
     wrong-selection) selection=$(printf wrong | stream_digest) ;;
 esac
-args=("$stock" "$boot" 6.18.64 "$knote" wireless_ath12k_coldboot_native fixture fixture fixture fixture \
-    phy0 2412 PL HT20 "$selection")
+args=("$stock" "$boot" 6.18.64 "$knote" "$module" fixture "$original_note" fixture fixture)
+replacement=()
+case "$scenario" in
+    development-*)
+        cp /tmp/replacement.note "$note_dir/.note.gnu.build-id"
+        [[ $scenario != development-wrong-rf ]] || rf_hash=$(printf wrong | stream_digest)
+        [[ $scenario != development-wrong-note ]] || replacement_note=$(printf wrong | stream_digest)
+        replacement=("$replacement_hash" "$replacement_note" "$rf_hash")
+        # A legacy development replacement can observe but cannot enable RF.
+        [[ $scenario != development-unpinned ]] || replacement=("$replacement_hash" "$replacement_note")
+        ;;
+esac
+args+=("${replacement[@]}" phy0 2412 PL HT20 "$selection")
 rc=0
 # Run in a normal errexit shell, not as the condition of an if statement.
 set +e
@@ -281,6 +322,14 @@ fi
 cat /tmp/transaction.log
 [[ $(digest /etc/config/network) == "$network_hash" ]]
 case "$scenario" in
+    development-success)
+        [[ $rc == 0 && $(cat /tmp/reloads) == reload ]]
+        rg -Fxq COLD_BOOT_AP_CONFIGURE_PASS /tmp/transaction.log
+        rg -Fxq "loaded_development_sha256=$replacement_hash" /tmp/transaction.log
+        coldboot_ap_active_identity "${args[@]:0:9}" "$replacement_hash" "$replacement_note" \
+            wave7-diag-ap0 phy0 2412 PL >/tmp/active-identity
+        rg -Fxq "loaded_development_sha256=$replacement_hash" /tmp/active-identity
+        ;;
     success)
         [[ $rc == 0 && $(cat /tmp/reloads) == reload ]]
         rg -Fxq COLD_BOOT_AP_CONFIGURE_PASS /tmp/transaction.log
@@ -374,7 +423,8 @@ esac
 printf 'PASS remote AP transaction %s\n' "$scenario"
 TRANSACTION
 for scenario in success reload-fail held wrong-channel wrong-bssid wrong-parent wrong-ssid wrong-credentials \
-    existing-config existing-interface pending-network prior-attempt prior-config wrong-selection changed-regulatory foreign-service changed-static-payload; do
+    existing-config existing-interface pending-network prior-attempt prior-config wrong-selection changed-regulatory foreign-service changed-static-payload \
+    development-success development-wrong-rf development-wrong-note development-late-bytes development-unpinned development-wrong-radio; do
     # The successful lifecycle includes the complete active-binding mutation suite.
     budget=30
     [[ $scenario != success ]] || budget=180

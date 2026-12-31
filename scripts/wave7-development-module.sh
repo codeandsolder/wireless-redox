@@ -8,14 +8,25 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 # shellcheck source=wave7-production-package.sh
 source "$here/wave7-production-package.sh"
 [[ $# == 7 ]] || fail 'usage: PROFILE OPENWRT KERNEL ADMISSION_DIR ORIGINAL_MODULE SOURCE_REV NEW_EVIDENCE_DIR'
-profile=$1
+development_profile=$1
 live=${WIRELESS_REDOX_LIVE_UMAC_TEST:-0}
-[[ $live == 0 || ( $live == 1 && $profile == coldboot ) ]] ||
+[[ $live == 0 || ( $live == 1 && $development_profile == coldboot ) ]] ||
     fail 'live UMAC test requires the coldboot profile'
 shift
 original_name=wireless_ath12k_coldboot_native
-case "$profile" in
+ap=0
+rf=
+admission_status=verified-diagnostic-ram
+admission_label=diagnostic
+case "$development_profile" in
     coldboot) module=$original_name; powered=0; idle=0 ;;
+    coldboot-ap)
+        module=$original_name; powered=0; idle=0; ap=1
+        admission_status=verified-coldboot-ap-ram
+        admission_label=AP
+        # shellcheck source=wave7-coldboot-ap-receipt.sh
+        source "$here/wave7-coldboot-ap-receipt.sh"
+        ;;
     powered-reo) module=wireless_ath12k_powered_diagnostic; powered=1; idle=0 ;;
     powered-idle) module=wireless_ath12k_powered_diagnostic; powered=1; idle=1 ;;
     *) fail 'unknown development module profile' ;;
@@ -45,8 +56,8 @@ vermagic=$(modinfo -F vermagic "$original")
 [[ -n "$vermagic" && " $vermagic " != *" mod_unload "* ]] || fail 'wrong diagnostic module vermagic'
 # Bind all witnesses to the one completed admission, including the
 # exact ordered Kbuild input inventory. No independent ABI argument.
-test "$(cat "$admission/status")" = verified-diagnostic-ram ||
-    fail 'verified diagnostic RAM admission required'
+test "$(cat "$admission/status")" = "$admission_status" ||
+    fail "verified $admission_label RAM admission required"
 test "$(cat "$admission/openwrt-revision")" = "$(git -C "$tree" rev-parse HEAD)" ||
     fail 'admitted OpenWrt revision differs'
 test -f "$abi" || fail 'admitted kernel ABI receipt missing'
@@ -58,8 +69,30 @@ test "$(cat "$admission/kernel-release")" = "$release" ||
 base=$(dirname "$kernel")
 ram_debug="$base/vmlinux-initramfs.debug"
 ram_image="$base/vmlinux-initramfs"
-admitted_inputs=$(sha256sum "$tree/.config" "$kernel/.config" "$kernel/Module.symvers" \
-    "$ram_debug" "$ram_image" "$original")
+admission_files=(status openwrt-revision kernel-release inputs.sha256 abi-inputs.sha256 module-closure.json kernel-payload.expected)
+image_inputs=("$tree/.config" "$kernel/.config" "$kernel/Module.symvers" "$ram_debug" "$ram_image" "$original")
+if (( ap )); then
+    [[ -f $admission/ap-package.sha256 && ! -L $admission/ap-package.sha256 ]] ||
+        fail 'AP package seal missing'
+    ap_seal=$(wave7_ap_receipt_manifest "$admission") || fail 'incomplete AP package admission'
+    printf '%s\n' "$ap_seal" | cmp -s - "$admission/ap-package.sha256" || fail 'AP package seal differs'
+    root=${original%/lib/modules/"$release/$original_name.ko"}
+    [[ $root != "$original" ]] || fail 'original AP module must be in the admitted RAM root'
+    rf_profile="$root/lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin"
+    [[ -f $rf_profile && ! -L $rf_profile && $(stat -c %s "$rf_profile") == 76 ]] ||
+        fail 'original AP RF profile missing'
+    rf=$(cat "$admission/wave7-rf.sha256")
+    [[ $rf =~ ^[0-9a-f]{64}$ ]] &&
+        printf '%s\n' "$rf" | cmp -s - <(modinfo -F wave7_rf_sha256 "$original") &&
+        [[ $(sha256sum "$rf_profile") == "$rf  $rf_profile" ]] ||
+        fail 'original AP module and RF profile differ'
+    ram_config="$base/vmlinux-initramfs.config"
+    [[ $(sed -n '5p' "$admission/inputs.sha256") == "$(sha256sum "$ram_config")" ]] ||
+        fail 'admitted embedded RAM kernel configuration differs'
+    admission_files+=(ap-package.sha256 wave7-rf.sha256)
+    image_inputs+=("$ram_config" "$rf_profile")
+fi
+admitted_inputs=$(sha256sum "${image_inputs[@]}")
 while IFS= read -r line; do
     rg -Fxq -- "$line" "$admission/inputs.sha256" || fail 'admitted RAM image input differs'
 done <<< "$admitted_inputs"
@@ -82,12 +115,17 @@ trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 printf '%s\n' "$inputs" > "$evidence/abi-inputs.sha256"
 printf '%s\n' "$admitted_inputs" > "$evidence/admitted-inputs.sha256"
-sha256sum "$admission/"{status,openwrt-revision,kernel-release,inputs.sha256,abi-inputs.sha256,module-closure.json,kernel-payload.expected} \
+sha256sum "${admission_files[@]/#/$admission/}" \
     > "$evidence/admission-receipt.sha256"
 printf '%s\n' "$revision" > "$evidence/module-source.txt"
-printf '%s\n' "$profile" > "$evidence/module-profile.txt"
+printf '%s\n' "$development_profile" > "$evidence/module-profile.txt"
 git -C "$tree" rev-parse HEAD > "$evidence/openwrt-revision"
 sha256sum "$original" > "$evidence/original-module.sha256"
+if (( ap )); then
+    printf '%s\n' "$ap_seal" > "$evidence/ap-package.sha256"
+    cp -- "$admission/inputs.sha256" "$evidence/ap-inputs.sha256"
+    printf '%s\n' "$rf" > "$evidence/wave7-rf.sha256"
+fi
 mkdir "$work/source" "$work/module"
 git -C "$repo" archive "$revision" | tar -xf - -C "$work/source"
 cmp "$work/source/kernel/probe/patches/0002-genl-native-dispatch.patch" \
@@ -99,11 +137,11 @@ cat > "$work/development.mk" <<'MAKE'
 .PHONY: wave7-development-module
 wave7-development-module:
 	test "$(LINUX_DIR)" -ef "$(DEV_KERNEL)"
-	$(KERNEL_MAKE) M="$(DEV_SOURCE)" MO="$(DEV_OUTPUT)" WIRELESS_REDOX_COLD_BOOT=1 WIRELESS_REDOX_WAVE7_AP=0 WIRELESS_REDOX_WAVE7_RF_SHA256= WIRELESS_REDOX_LIVE_UMAC_RECOVERY=$(DEV_LIVE) WIRELESS_REDOX_LIVE_UMAC_TEST=$(DEV_LIVE) WIRELESS_REDOX_POWERED_DIAGNOSTIC=$(DEV_POWERED) WIRELESS_REDOX_POWERED_IDLE_TRIAL=$(DEV_IDLE) modules
+	$(KERNEL_MAKE) M="$(DEV_SOURCE)" MO="$(DEV_OUTPUT)" WIRELESS_REDOX_COLD_BOOT=1 WIRELESS_REDOX_WAVE7_AP=$(DEV_AP) WIRELESS_REDOX_WAVE7_RF_SHA256=$(DEV_RF) WIRELESS_REDOX_LIVE_UMAC_RECOVERY=$(DEV_LIVE) WIRELESS_REDOX_LIVE_UMAC_TEST=$(DEV_LIVE) WIRELESS_REDOX_POWERED_DIAGNOSTIC=$(DEV_POWERED) WIRELESS_REDOX_POWERED_IDLE_TRIAL=$(DEV_IDLE) modules
 MAKE
 make -C "$tree/package/kernel/wireless-redox" "TOPDIR=$tree" -f Makefile \
     -f "$work/development.mk" "DEV_KERNEL=$kernel" \
-    "DEV_LIVE=$live" "DEV_SOURCE=$work/source/kernel/production/ath12k" \
+    "DEV_AP=$ap" "DEV_RF=$rf" "DEV_LIVE=$live" "DEV_SOURCE=$work/source/kernel/production/ath12k" \
     "DEV_OUTPUT=$work/module" "DEV_POWERED=$powered" "DEV_IDLE=$idle" \
     -j8 V=s wave7-development-module > "$evidence/build.log" 2>&1
 # Verify actual Kbuild switch selection; an older source may ignore a
@@ -117,13 +155,17 @@ check_cfg() {
 }
 test -s "$work/module/.module.o.cmd"
 check_cfg cold_boot 1
-check_cfg wave7_ap 0
+check_cfg wave7_ap "$ap"
 check_cfg live_umac_recovery "$live"
 check_cfg live_umac_test "$live"
 printf 'live_umac_recovery=%s\nlive_umac_test=%s\n' "$live" "$live" > "$evidence/live-config.txt"
 check_cfg powered_diagnostic "$powered"
 check_cfg powered_idle_trial "$idle"
 printf 'cold_boot=1\npowered_diagnostic=%s\npowered_idle_trial=%s\n' "$powered" "$idle" > "$evidence/module-config.txt"
+if (( ap )); then
+    check_cfg powered_pas_trial 0
+    printf 'wave7_ap=1\n' >> "$evidence/module-config.txt"
+fi
 check_kbuild_stack "$work/module" "$module" > "$evidence/stack.log"
 # Retain a smaller uncompressed ELF suitable for tmpfs insmod, preserving
 # the exact linked build ID. No package or boot policy is changed.
@@ -133,7 +175,15 @@ check_kbuild_module "$work/module" "$module" "$work/$module.ko" "$work"
 test "$(modinfo -F vermagic "$work/$module.ko")" = "$vermagic"
 llvm-readelf -h "$work/$module.ko" > "$evidence/module.elf"
 rg -q 'Machine:[[:space:]]+AArch64' "$evidence/module.elf"
-test -z "$(modinfo -F wave7_rf_sha256 "$work/$module.ko")" || fail 'development module must not carry an AP profile'
+if (( ap )); then
+    modinfo -F wave7_rf_sha256 "$work/$module.ko" | cmp -s - "$evidence/wave7-rf.sha256" ||
+        fail 'development AP module RF pin differs'
+    llvm-objcopy --dump-section ".note.gnu.build-id=$work/original.note" "$original" /dev/null
+    test -s "$work/original.note" || fail 'missing original AP module build ID'
+    ! cmp -s "$work/kbuild.note" "$work/original.note" || fail 'AP replacement has the original module build ID'
+else
+    test -z "$(modinfo -F wave7_rf_sha256 "$work/$module.ko")" || fail 'development module must not carry an AP profile'
+fi
 modinfo "$work/$module.ko" > "$evidence/modinfo.txt"
 test -z "$(modinfo -F alias "$work/$module.ko")" || fail 'development module must not autoload'
 # Replay the real kernel's complete module closure with just this
@@ -158,6 +208,11 @@ sha256sum -c "$evidence/abi-inputs.sha256"
 sha256sum -c "$evidence/admitted-inputs.sha256"
 sha256sum -c "$evidence/admission-receipt.sha256"
 sha256sum -c "$evidence/original-module.sha256"
+if (( ap )); then
+    wave7_ap_receipt_manifest "$admission" | cmp -s - "$evidence/ap-package.sha256" ||
+        fail 'AP package admission changed during build'
+    cmp -s "$admission/inputs.sha256" "$evidence/ap-inputs.sha256"
+fi
 check_kernel_payload_receipt "$module_root" "$payload" "$release"
 check_clean_tree "$tree"
 mv "$work/$module.ko" "$evidence/"
