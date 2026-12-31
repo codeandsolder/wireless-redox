@@ -298,7 +298,7 @@ observation_artifact() {
     if [[ $phase == running ]]; then
         expected=$(field "$pins" module_note_sha256) || return 1
         if [[ -n $dev ]]; then
-            coldboot_development_identity "$dev" || return 1
+            coldboot_development_identity "$dev" "$pins" || return 1
             expected=$(field "$dev" module_note_sha256) || return 1
             [[ $(field "$obs" loaded_development_sha256) == "$(field "$dev" module_sha256)" ]] || return 1
         elif rg -q '^loaded_development_sha256=' "$obs"; then
@@ -405,12 +405,30 @@ manifest_input() {
         NF==2 && substr($2,length($2)-length(suffix)+1)==suffix {n++; hash=$1}
         END {if(n!=1) exit 1; print hash}' "$1"
 }
+development_ap_inputs() {
+    local pins=$1 admission=$2 rf expected file line
+    for file in ap-package.sha256 ap-inputs.sha256 wave7-rf.sha256 live-config.txt; do
+        [[ -s $admission/$file && -f $admission/$file && ! -L $admission/$file ]] || return 1
+    done
+    cmp -s "$pins/ap-package.sha256" "$admission/ap-package.sha256" || return 1
+    rf=$(field "$pins/pins.txt" wave7_rf_sha256) || return 1
+    printf '%s\n' "$rf" | cmp -s - "$admission/wave7-rf.sha256" || return 1
+    for file in abi-inputs.sha256 wave7-rf.sha256 ap-inputs.sha256; do
+        expected=${file#ap-}
+        [[ $(rg -Fxc "$(digest "$admission/$file")  $expected" "$admission/ap-package.sha256") == 1 ]] || return 1
+    done
+    [[ $(manifest_input "$admission/admitted-inputs.sha256" wireless_ath12k_coldboot_native.ko) == "$(field "$pins/pins.txt" module_sha256)" &&
+       $(manifest_input "$admission/admitted-inputs.sha256" vmlinux-initramfs.config) == "$(field "$pins/pins.txt" config_sha256)" &&
+       $(manifest_input "$admission/admitted-inputs.sha256" wave7-rf-v1.bin) == "$rf" ]] || return 1
+    while IFS= read -r line; do
+        [[ $(rg -Fxc -- "$line" "$admission/ap-inputs.sha256") == 1 ]] || return 1
+    done < "$admission/admitted-inputs.sha256"
+    printf 'live_umac_recovery=0\nlive_umac_test=0\n' | cmp -s - "$admission/live-config.txt"
+}
 development_pins() (
     local pins=$1 admission=$2 profile module source hash note bytes expected record name
+    local -a ap_files=()
     read_pins "$pins" >/dev/null || die 'invalid retained image pins'
-    if grep -Fq 'wave7_rf_sha256=' "$pins/pins.txt"; then
-        die 'a board-pinned AP image must load its original module'
-    fi
     [[ -d $admission && ! -L $admission ]] || die 'development admission directory required'
     for name in status module-profile.txt module-source.txt module-config.txt openwrt-revision \
         original-module.sha256 admitted-inputs.sha256 abi-inputs.sha256 admission-receipt.sha256 \
@@ -421,18 +439,30 @@ development_pins() (
     profile=$(cat "$admission/module-profile.txt")
     case "$profile" in
         coldboot) module=wireless_ath12k_coldboot_native; expected=$'cold_boot=1\npowered_diagnostic=0\npowered_idle_trial=0' ;;
+        coldboot-ap)
+            module=wireless_ath12k_coldboot_native
+            expected=$'cold_boot=1\npowered_diagnostic=0\npowered_idle_trial=0\nwave7_ap=1'
+            ap_files=(ap-package.sha256 ap-inputs.sha256 wave7-rf.sha256 live-config.txt)
+            development_ap_inputs "$pins" "$admission" || die 'development AP admission differs from the original AP image'
+            ;;
         powered-reo) module=wireless_ath12k_powered_diagnostic; expected=$'cold_boot=1\npowered_diagnostic=1\npowered_idle_trial=0' ;;
         powered-idle) module=wireless_ath12k_powered_diagnostic; expected=$'cold_boot=1\npowered_diagnostic=1\npowered_idle_trial=1' ;;
         *) die 'unknown development profile' ;;
     esac
+    if [[ $profile != coldboot-ap ]] && rg -q '^wave7_rf_sha256=' "$pins/pins.txt"; then
+        die 'a board-pinned AP image requires the coldboot-ap profile for replacement'
+    fi
     [[ $(cat "$admission/module-config.txt") == "$expected" ]] || die 'actual development configuration differs'
     source=$(cat "$admission/module-source.txt")
     [[ $source =~ ^[0-9a-f]{40}$ && $(cat "$admission/openwrt-revision") == "$(field "$pins/pins.txt" openwrt_revision)" ]] ||
         die 'development source or retained OpenWrt revision differs'
     [[ $(manifest_input "$admission/original-module.sha256" wireless_ath12k_coldboot_native.ko) == "$(field "$pins/pins.txt" module_sha256)" &&
-       $(manifest_input "$admission/abi-inputs.sha256" .config) == "$(field "$pins/pins.txt" config_sha256)" &&
        $(manifest_input "$admission/admitted-inputs.sha256" vmlinux-initramfs) == "$(field "$pins/pins.txt" flat_kernel_sha256)" ]] ||
         die 'development admission does not identify retained image'
+    if [[ $profile != coldboot-ap ]]; then
+        [[ $(manifest_input "$admission/abi-inputs.sha256" .config) == "$(field "$pins/pins.txt" config_sha256)" ]] ||
+            die 'development ABI configuration does not identify retained image'
+    fi
     [[ -f $admission/$module.ko && ! -L $admission/$module.ko ]] || die 'qualified module missing'
     receipt_sealed development_module_seal "$admission" module.sha256 || die 'development module seal differs'
     jq -e --arg old wireless_ath12k_coldboot_native --arg new "$module" \
@@ -440,18 +470,33 @@ development_pins() (
         die 'development module closure has conflicting owners'
     hash=$(digest "$admission/$module.ko") || return 1
     note=$(digest "$admission/module.note") || return 1
+    if [[ $profile == coldboot-ap ]]; then
+        if ! { [[ $hash != "$(field "$pins/pins.txt" module_sha256)" &&
+           $note != "$(field "$pins/pins.txt" module_note_sha256)" &&
+           $(modinfo -F name "$admission/$module.ko") == "$module" &&
+           -z $(modinfo -F alias "$admission/$module.ko") ]] &&
+            modinfo -F wave7_rf_sha256 "$admission/$module.ko" | cmp -s - "$admission/wave7-rf.sha256" &&
+            llvm-objcopy --dump-section .note.gnu.build-id=/dev/stdout "$admission/$module.ko" /dev/null |
+                cmp -s - "$admission/module.note"; }; then
+            die 'development AP module RF pin or linked build note differs'
+        fi
+    fi
     bytes=$(stat -c %s "$admission/$module.ko") || return 1
     [[ $bytes =~ ^[1-9][0-9]{0,8}$ ]] || die 'invalid replacement module size'
     record=$(cd "$admission" || return 1; sha256sum status module-profile.txt module-source.txt module-config.txt openwrt-revision \
         original-module.sha256 admitted-inputs.sha256 abi-inputs.sha256 admission-receipt.sha256 \
-        module-closure.json stack.log module.sha256 module.elf modinfo.txt build.log | sha256sum) || return 1
+        module-closure.json stack.log module.sha256 module.elf modinfo.txt build.log "${ap_files[@]}" | sha256sum) || return 1
     printf 'profile=%s\nmodule=%s\nsource=%s\nmodule_sha256=%s\nmodule_note_sha256=%s\nmodule_bytes=%s\nqualification_sha256=%s\n' \
         "$profile" "$module" "$source" "$hash" "$note" "$bytes" "${record%% *}"
+    if [[ $profile == coldboot-ap ]]; then
+        printf 'wave7_rf_sha256=%s\nap_package_sha256=%s\n' \
+            "$(field "$pins/pins.txt" wave7_rf_sha256)" "$(field "$pins/pins.txt" ap_package_sha256)"
+    fi
 )
 development_module_seal() (
     cd "$1" || return 1
     case "$(cat module-profile.txt)" in
-        coldboot) sha256sum wireless_ath12k_coldboot_native.ko module.note ;;
+        coldboot|coldboot-ap) sha256sum wireless_ath12k_coldboot_native.ko module.note ;;
         powered-reo|powered-idle) sha256sum wireless_ath12k_powered_diagnostic.ko module.note ;;
         *) return 1 ;;
     esac
@@ -616,6 +661,12 @@ development_result() {
         [[ $(field "$dev" source) =~ ^[0-9a-f]{40}$ && $(field "$dev" module_bytes) =~ ^[1-9][0-9]{0,8}$ ]] || die 'invalid replacement identity'
     case "$profile:$module" in
         coldboot:wireless_ath12k_coldboot_native) terminal=COLD_BOOT_DEVELOPMENT_START_PASS ;;
+        coldboot-ap:wireless_ath12k_coldboot_native)
+            coldboot_development_identity "$dev" "$out/pins.txt" &&
+                [[ $(field "$out/start.stdout" development_wave7_rf_sha256) == "$(field "$dev" wave7_rf_sha256)" ]] ||
+                die 'replacement AP profile differs'
+            terminal=COLD_BOOT_AP_DEVELOPMENT_START_PASS
+            ;;
         powered-reo:wireless_ath12k_powered_diagnostic|powered-idle:wireless_ath12k_powered_diagnostic) terminal=POWERED_DIAGNOSTIC_COMPLETED ;;
         *) die 'wrong development profile or module' ;;
     esac
@@ -627,18 +678,29 @@ development_result() {
     development_stage_result "$out" "$boot" || return 1
     printf '%s\n' "$boot"
 }
-# Only the non-powered coldboot development profile is eligible for
-# running AP observations. A successful powered trial is not discovery.
+# Native discovery accepts only the matching non-powered profile.
 coldboot_development_identity() {
-    local dev=$1
+    local dev=$1 pins=$2
     [[ -f $dev && ! -L $dev &&
-       $(field "$dev" profile) == coldboot &&
        $(field "$dev" module) == wireless_ath12k_coldboot_native &&
        $(field "$dev" source) =~ ^[0-9a-f]{40}$ &&
        $(field "$dev" module_bytes) =~ ^[1-9][0-9]{0,8}$ ]] &&
         hash_value "$(field "$dev" module_sha256)" &&
         hash_value "$(field "$dev" module_note_sha256)" &&
-        hash_value "$(field "$dev" qualification_sha256)"
+        hash_value "$(field "$dev" qualification_sha256)" || return 1
+    case "$(field "$dev" profile)" in
+        coldboot) ! rg -q '^wave7_rf_sha256=' "$pins" ;;
+        coldboot-ap)
+            local rf package
+            rf=$(field "$pins" wave7_rf_sha256) && package=$(field "$pins" ap_package_sha256) || return 1
+            hash_value "$rf" && hash_value "$package" &&
+                [[ $(field "$dev" wave7_rf_sha256) == "$rf" &&
+                   $(field "$dev" ap_package_sha256) == "$package" &&
+                   $(field "$dev" module_sha256) != "$(field "$pins" module_sha256)" &&
+                   $(field "$dev" module_note_sha256) != "$(field "$pins" module_note_sha256)" ]]
+            ;;
+        *) return 1 ;;
+    esac
 }
 verify_started() {
     local pins=$1 stock=$2 hold=$3 previous=$4 stock_boot
@@ -649,8 +711,8 @@ verify_started() {
     case "$(cat "$previous/status")" in
         started-diagnostic) start_result "$previous" "$stock_boot" ;;
         started-development-diagnostic)
-            coldboot_development_identity "$previous/development-pins.txt" ||
-                die 'powered development trial is not native discovery'
+            coldboot_development_identity "$previous/development-pins.txt" "$pins/pins.txt" ||
+                die 'no matching development profile for native discovery'
             development_result "$previous" "$stock_boot"
             ;;
         *) die 'successful one-shot receipt required' ;;
@@ -691,6 +753,9 @@ start() (
         printf '%s\n' "$dev_pins" >"$out/development-pins.txt"
         command[0]=coldboot-development-start
         command+=("$(field "$out/development-pins.txt" profile)" "$(field "$out/development-pins.txt" module_sha256)" "$(field "$out/development-pins.txt" module_note_sha256)")
+        if [[ $(field "$out/development-pins.txt" profile) == coldboot-ap ]]; then
+            command+=("$(field "$out/development-pins.txt" wave7_rf_sha256)")
+        fi
         result=development_result
         status='started-development-diagnostic'
         staged_module=$(field "$out/development-pins.txt" module)
@@ -834,7 +899,7 @@ measurement_pins() (
         die 'incomplete diagnostic running observation'
     if [[ -e $running/development-pins.txt || -L $running/development-pins.txt ]]; then
         dev="$running/development-pins.txt"
-        coldboot_development_identity "$dev" || die 'invalid running replacement'
+        coldboot_development_identity "$dev" "$pins/pins.txt" || die 'invalid running replacement'
         replacement=("$(field "$dev" module_sha256)" "$(field "$dev" module_note_sha256)")
     fi
     observation_artifact "$running/observation.txt" "$pins/pins.txt" running "$dev" ||
@@ -899,7 +964,7 @@ ap_preflight_seal() (
 ap_configure() (
     [[ $# == 9 ]] || usage
     local campaign=$1 worker=$2 lease=$3 pins=$4 running=$5 preflight=$6 mode=$7 credentials=$8 out=$9
-    local hold values key phy freq country boot rc=0
+    local hold values key phy freq country boot rc=0 dev="$running/development-pins.txt"
     local -a args
     [[ $mode == HT20 || $mode == HE20 ]] || die 'explicit supported 20 MHz mode required'
     # The credentials file is never copied into the evidence directory,
@@ -934,6 +999,9 @@ ap_configure() (
     key=$(bash "$remote" coldboot-ap-preflight-key "$preflight/preflight.txt") ||
         die 'incomplete AP selection'
     hash_value "$key" || die 'invalid AP selection digest'
+    if [[ -f $dev && $(field "$dev" profile) == coldboot-ap ]]; then
+        args+=("$(field "$dev" wave7_rf_sha256)")
+    fi
     args=(coldboot-ap-configure "${args[@]}" "$phy" "$freq" "$country" "$mode" "$key")
     safe_args "${args[@]}"
     mkdir -- "$out" || die 'cannot create AP configure receipt'
@@ -1055,6 +1123,9 @@ ap_config_result() (
     if [[ -e $running/development-pins.txt || -L $running/development-pins.txt ]]; then
         [[ $(field "$report" loaded_development_sha256) == "$(field "$running/development-pins.txt" module_sha256)" ]] ||
             die 'configured replacement differs'
+        if [[ $(field "$running/development-pins.txt" profile) == coldboot-ap ]]; then
+            [[ $parent == "$ipq" ]] || die 'AP replacement must use the original integrated radio'
+        fi
     elif rg -q '^loaded_development_sha256=' "$report"; then
         die 'unexpected configured replacement'
     fi
@@ -2140,8 +2211,7 @@ FIXTURE
     done
     development_module_seal "$admission" >"$admission/module.sha256"
     development_pins "$tmp/pins" "$admission" >"$tmp/dev-pins"
-    # Even a complete replacement admission cannot substitute a module
-    # into the image that owns an independently qualified AP profile.
+    # A board-pinned AP image selects only a matching AP replacement.
     local ap_pins="$tmp/ap-pins" rf_hash
     cp -a "$tmp/pins" "$ap_pins"
     rf_hash=$(digest "$tmp/pins/config")
@@ -2159,9 +2229,58 @@ FIXTURE
     pin_seal "$ap_pins" >"$ap_pins/pins.sha256"
     read_pins "$ap_pins" >/dev/null
     reject development_pins "$ap_pins" "$admission"
+    local ap_admission="$tmp/ap-development" ap_module=wireless_ath12k_coldboot_native
+    cp -a "$admission" "$ap_admission"
+    printf 'coldboot-ap\n' >"$ap_admission/module-profile.txt"
+    printf 'cold_boot=1\npowered_diagnostic=0\npowered_idle_trial=0\nwave7_ap=1\n' >"$ap_admission/module-config.txt"
+    printf 'live_umac_recovery=0\nlive_umac_test=0\n' >"$ap_admission/live-config.txt"
+    printf '{"modules":{"wireless_ath12k_coldboot_native":{}}}\n' >"$ap_admission/module-closure.json"
+    printf '%s\n' "$rf_hash" >"$ap_admission/wave7-rf.sha256"
+    printf '%s  /kernel/.config\n' "$(digest "$ap_pins/kernel.note")" >"$ap_admission/abi-inputs.sha256"
+    cat "$ap_admission/original-module.sha256" >>"$ap_admission/admitted-inputs.sha256"
+    printf '%s  /original/vmlinux-initramfs.config\n%s  /original/wave7-rf-v1.bin\n' \
+        "$(field "$ap_pins/pins.txt" config_sha256)" "$rf_hash" >>"$ap_admission/admitted-inputs.sha256"
+    cp "$ap_admission/admitted-inputs.sha256" "$ap_admission/ap-inputs.sha256"
+    (
+        cd "$ap_admission"
+        sha256sum abi-inputs.sha256 wave7-rf.sha256
+        sha256sum ap-inputs.sha256 | sed 's/  ap-inputs.sha256$/  inputs.sha256/'
+    ) >"$ap_admission/ap-package.sha256"
+    cp "$ap_admission/ap-package.sha256" "$ap_pins/ap-package.sha256"
+    sed -i "s/^ap_package_sha256=.*/ap_package_sha256=$(digest "$ap_pins/ap-package.sha256")/" "$ap_pins/pins.txt"
+    pin_seal "$ap_pins" >"$ap_pins/pins.sha256"
+    cat >"$tmp/ap-development-fixture.c" <<EOF
+__attribute__((section(".modinfo"), used))
+static const char name[] = "name=$ap_module";
+__attribute__((section(".modinfo"), used))
+static const char rf[] = "wave7_rf_sha256=$rf_hash";
+EOF
+    TMPDIR="$tmp" cc -shared -nostdlib -Wl,--build-id "$tmp/ap-development-fixture.c" -o "$ap_admission/$ap_module.ko"
+    llvm-objcopy --dump-section ".note.gnu.build-id=$ap_admission/module.note" "$ap_admission/$ap_module.ko" /dev/null
+    development_module_seal "$ap_admission" >"$ap_admission/module.sha256"
+    development_pins "$ap_pins" "$ap_admission" >"$tmp/ap-dev-pins"
+    coldboot_development_identity "$tmp/ap-dev-pins" "$ap_pins/pins.txt"
+    reject development_pins "$tmp/pins" "$ap_admission"
+    reject coldboot_development_identity "$tmp/ap-dev-pins" "$tmp/pins/pins.txt"
+    for x in ap-package.sha256 ap-inputs.sha256 abi-inputs.sha256 wave7-rf.sha256 live-config.txt admitted-inputs.sha256; do
+        cp "$ap_admission/$x" "$tmp/ap-dev-good"
+        printf 'changed\n' >"$ap_admission/$x"
+        reject development_pins "$ap_pins" "$ap_admission"
+        cp "$tmp/ap-dev-good" "$ap_admission/$x"
+    done
+    cp "$ap_admission/module.note" "$tmp/ap-dev-good"
+    printf 'wrong linked note\n' >"$ap_admission/module.note"
+    development_module_seal "$ap_admission" >"$ap_admission/module.sha256"
+    reject development_pins "$ap_pins" "$ap_admission"
+    cp "$tmp/ap-dev-good" "$ap_admission/module.note"
+    development_module_seal "$ap_admission" >"$ap_admission/module.sha256"
+    sed "s/^wave7_rf_sha256=.*/wave7_rf_sha256=$(digest "$ap_pins/kernel.note")/" "$tmp/ap-dev-pins" >"$tmp/wrong-ap-dev-pins"
+    reject coldboot_development_identity "$tmp/wrong-ap-dev-pins" "$ap_pins/pins.txt"
     sed -i "s/^wave7_rf_sha256=.*/wave7_rf_sha256=$(digest "$ap_pins/kernel.note")/" "$ap_pins/pins.txt"
     pin_seal "$ap_pins" >"$ap_pins/pins.sha256"
     reject read_pins "$ap_pins"
+    sed -i "s/^wave7_rf_sha256=.*/wave7_rf_sha256=$rf_hash/" "$ap_pins/pins.txt"
+    pin_seal "$ap_pins" >"$ap_pins/pins.sha256"
     dev_hash=$(field "$tmp/dev-pins" module_sha256)
     dev_note=$(field "$tmp/dev-pins" module_note_sha256)
     stock_boot=$(field "$tmp/stock/stock.txt" boot_id)
@@ -2241,6 +2360,11 @@ case "$command" in
         printf 'insertion\n' >>"${0%/*}/dev-insertions"
         cat "${0%/*}/dev-output"
         ;;
+    *coldboot-development-start*coldboot-ap*)
+        [[ ${command##* } == "$(cat "${0%/*}/ap-development/wave7-rf.sha256")" ]] || exit 99
+        cat >/dev/null
+        cat "${0%/*}/ap-dev-output"
+        ;;
     *) exit 99 ;;
 esac
 FIXTURE
@@ -2261,6 +2385,27 @@ FIXTURE
        $(development_result "$tmp/dev-start" "$stock_boot") == "$fixture_boot" ]] || die 'development result not admitted'
     receipt_sealed start_seal "$tmp/dev-start" start.sha256
     receipt_sealed development_stage_seal "$tmp/dev-start" stage.sha256
+    local ap_before="$tmp/ap-unexposed" ap_start="$tmp/ap-dev-start" ap_hash ap_note
+    ap_hash=$(field "$tmp/ap-dev-pins" module_sha256)
+    ap_note=$(field "$tmp/ap-dev-pins" module_note_sha256)
+    cp -a "$tmp/unexposed-receipt" "$ap_before"
+    cp "$ap_pins/"{pins.txt,pins.sha256} "$ap_before/"
+    sed -i "s/^payload_sha256=.*/payload_sha256=$(field "$ap_pins/pins.txt" payload_sha256)/" "$ap_before/observation.txt"
+    observation_seal "$ap_before" >"$ap_before/observation.sha256"
+    {
+        cat "$ap_before/observation.txt"
+        sed -n -e 's/^development_profile=powered-idle$/development_profile=coldboot-ap/' \
+            -e "s/$dev_module/$ap_module/g" -e "s/$dev_hash/$ap_hash/g" -e "s/$dev_note/$ap_note/g" \
+            -e '/^development_\|^COLD_BOOT_IRQ_SNAPSHOT_PASS \|^COLD_BOOT_LIVE_LOG_READY$\|^ABOUT_TO_INSMOD /p' "$tmp/dev-output"
+        printf 'development_wave7_rf_sha256=%s\nCOLD_BOOT_AP_DEVELOPMENT_START_PASS\n' "$rf_hash"
+    } >"$tmp/ap-dev-output"
+    start "$tmp/dev-campaign" fixture "$lease" "$ap_pins" "$tmp/stock" "$ap_before" "$tmp/witness" 30 "$ap_start" "$ap_admission"
+    [[ $(verify_started "$ap_pins" "$tmp/stock" "$fixture_hold" "$ap_start") == "$fixture_boot" ]] ||
+        die 'AP replacement start rejected'
+    cmp "$ap_admission/$ap_module.ko" "$stage_root/tmp/wave7-development/$ap_hash.ko"
+    sed -i '/^development_wave7_rf_sha256=/d' "$ap_start/start.stdout"
+    start_seal "$ap_start" >"$ap_start/start.sha256"
+    reject verify_started "$ap_pins" "$tmp/stock" "$fixture_hold" "$ap_start"
     reject start_result "$tmp/dev-start" "$stock_boot"
     reject verify_started "$tmp/pins" "$tmp/stock" "$fixture_hold" "$tmp/dev-start"
     reject observe running "$tmp/failing-campaign" fixture "$lease" "$tmp/pins" "$tmp/stock" "$tmp/dev-start" "$tmp/powered-running"

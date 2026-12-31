@@ -1289,6 +1289,31 @@ bytes and loaded note before and after the shared traffic measurement.
 No alternate powered-module owner can satisfy this route. The persistent
 recovery hold remains until verified cold stock restoration.
 
+For faster driver iterations on an admitted AP RAM image, explicitly build
+the `coldboot-ap` development profile:
+
+```sh
+scripts/wave7-development-module.sh coldboot-ap \
+    "$OPENWRT" "$KERNEL" "$VERIFIED_COLD_BOOT_AP_RAM" "$ORIGINAL_MODULE" \
+    "$CANDIDATE_COMMIT" "$NEW_MODULE_ADMISSION"
+```
+
+Use the exact OpenWrt and Kbuild trees and original installed module recorded
+by the `verified-coldboot-ap-ram` package verifier. The builder checks the
+admitted build ABI and the separately embedded RAM kernel config. It
+selects the same RF digest from the original module and retained profile,
+checks the package seal, and requires a distinct replacement build ID.
+
+Use the existing `development-pins`, `development-start`, and `observe
+running` commands with AP observation pins from `prepare --ap`. Startup
+stages the exact ELF in tmpfs while the module owner is absent, takes the
+original boot's one-shot reservation, and verifies the replacement build
+note before invoking the retained country helper. Then use the existing
+`ap-preflight`, `ap-configure`, and traffic proof against the original
+integrated radio and RF profile. The receipts identify the replacement
+and apply to that supervised development boot. Publish and qualify the
+signed AP image separately for a release.
+
 ### Paired-suspend physical successor (2026-12-13)
 
 The retained fourth diagnostic FIT (SHA256

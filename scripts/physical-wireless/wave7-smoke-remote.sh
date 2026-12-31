@@ -706,6 +706,13 @@ coldboot_rf_manifest() (
     sha256sum "$selector"
 )
 
+coldboot_ap_rf_matches() {
+    local root="$1" expected="$2" profile=lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin
+    [ -n "$expected" ] || return 1
+    coldboot_rf_manifest "$root" >/dev/null &&
+        [ "$(digest "$root/$profile")" = "$expected" ]
+}
+
 # The complete emitted FIT is verified separately by the packaging owner.
 # This runtime subset binds shared boot policy, modules, all preinit
 # hooks, original firmware bytes and the automatic late-boot policy.
@@ -1009,7 +1016,7 @@ coldboot_powered_state() {
 }
 
 coldboot_dev_insert() {
-    local path="$1" module="$2" attempt="$3" hash="$4" remaining state records
+    local path="$1" module="$2" attempt="$3" hash="$4" note="$5" rf="$6" remaining state records
     case "$module" in
         wireless_ath12k_coldboot_native) remaining=45 ;;
         wireless_ath12k_powered_diagnostic) remaining=75 ;;
@@ -1029,6 +1036,17 @@ coldboot_dev_insert() {
             case "$state" in 0) return 0 ;; 1) return 1 ;; 2) ;; *) return 1 ;; esac
         else
             if wave7_native_radio_check /sys "$module" running separate; then
+                if [ -n "$rf" ]; then
+                    if ! { coldboot_loaded_artifact "" "$module" "" "$hash" "$note" &&
+                        coldboot_ap_rf_matches / "$rf"; }; then
+                        die 'loaded AP replacement or retained RF profile differs'
+                    fi
+                    # The exact retained image supplies the country helper.
+                    # shellcheck source=/dev/null
+                    . /lib/functions/wave7-native-ap.sh
+                    wave7_native_ap_country /sys /lib/firmware /etc/wave7/native-radio-firmware-ap.sha256 ||
+                        die 'Wave7 integrated AP regulatory selection failed'
+                fi
                 return 0
             fi
             records=$(dmesg) || return 1
@@ -1046,10 +1064,11 @@ coldboot_development_start() (
     local stock="$1" expected="$2" release="$3" knote="$4"
     local original="$5" original_hash="$6" original_note="$7" config="$8" payload="$9"
     shift 9
-    local profile="$1" hash="$2" note="$3" module marker value rc=0
+    local profile="$1" hash="$2" note="$3" rf="${4:-}" module marker value rc=0
     local attempt=/tmp/wave7-coldboot-attempt directory=/tmp/wave7-development path
+    local selector=/etc/wave7/native-radio-firmware-ap.sha256
     case "$profile" in
-        coldboot) module=wireless_ath12k_coldboot_native ;;
+        coldboot|coldboot-ap) module=wireless_ath12k_coldboot_native ;;
         powered-reo|powered-idle) module=wireless_ath12k_powered_diagnostic ;;
         *) die 'unknown development profile' ;;
     esac
@@ -1060,6 +1079,16 @@ coldboot_development_start() (
     [ "$expected" != none ] || die 'sealed pre-exposure boot required'
     coldboot_snapshot unexposed "$stock" "$expected" "$release" "$knote" \
         "$original" "$original_hash" "$original_note" "$config" "$payload" || return 1
+    if [ "$profile" = coldboot-ap ]; then
+        case "$rf" in *[!0-9a-f]*) die 'invalid AP profile digest' ;; esac
+        if ! { [ "${#rf}" -eq 64 ] && [ "$hash" != "$original_hash" ] && [ "$note" != "$original_note" ] &&
+            coldboot_ap_rf_matches / "$rf"; }; then
+            die 'AP replacement or retained RF profile differs'
+        fi
+    else
+        [ "$#" -eq 3 ] && [ ! -e "$selector" ] && [ ! -L "$selector" ] ||
+            die 'retained AP image requires the coldboot-ap profile for replacement'
+    fi
     path="$directory/$hash.ko"
     [ -d "$directory" ] && [ ! -L "$directory" ] &&
         [ -f "$path" ] && [ ! -L "$path" ] && [ "$(digest "$path")" = "$hash" ] ||
@@ -1073,7 +1102,7 @@ coldboot_development_start() (
         /tmp/wave7-firstboot-hard-panic.pid /proc/self/mountinfo "$attempt" || return 1
     printf 'development_profile=%s\ndevelopment_module=%s\ndevelopment_module_sha256=%s\n' "$profile" "$module" "$hash"
     coldboot_irq_snapshot "$expected" pre-start /proc || return 1
-    coldboot_live_log coldboot_dev_insert "$path" "$module" "$attempt" "$hash" || rc=$?
+    coldboot_live_log coldboot_dev_insert "$path" "$module" "$attempt" "$hash" "$note" "$rf" || rc=$?
     dmesg | tail -160 >&2
     coldboot_irq_snapshot "$expected" post-start /proc || return 1
     [ "$(boot_id)" = "$expected" ] || die 'boot changed during startup'
@@ -1082,13 +1111,18 @@ coldboot_development_start() (
     printf 'development_loaded_note=%s\n' "$note"
     [ "$rc" = 0 ] || die 'development start failed; cold power required before next attempt'
     printf 'development_boot=%s\n' "$expected"
-    if [ "$module" = wireless_ath12k_powered_diagnostic ]; then
-        printf 'POWERED_DIAGNOSTIC_COMPLETED\n'
-    else
-        iw phy
-        iw dev
-        printf 'COLD_BOOT_DEVELOPMENT_START_PASS\n'
-    fi
+    case "$profile" in
+        powered-reo|powered-idle) printf 'POWERED_DIAGNOSTIC_COMPLETED\n' ;;
+        coldboot-ap)
+            iw phy && iw dev || return 1
+            printf 'development_wave7_rf_sha256=%s\nCOLD_BOOT_AP_DEVELOPMENT_START_PASS\n' "$rf"
+            ;;
+        coldboot)
+            iw phy
+            iw dev
+            printf 'COLD_BOOT_DEVELOPMENT_START_PASS\n'
+            ;;
+    esac
 )
 
 # Read-only evidence from the original boot, including partial/failed
@@ -1477,12 +1511,20 @@ coldboot_ap_configure() (
     local stock="$1" id="$2" release="$3" knote="$4" module="$5"
     local modhash="$6" mnote="$7" config="$8" payload="$9"
     shift 9
-    local phy freq country mode preflight_key replacement_hash="" replacement_note=""
+    local phy freq country mode preflight_key replacement_hash="" replacement_note="" replacement_rf=""
     local preflight channel channel_line current_channel wired network_hash attempt=/tmp/wave7-coldboot-ap-configure
     local ap=wave7-diag-ap0 result index parent host_status _ net_status enabled=0 staged=0
     case "$#" in
         5) phy="$1"; freq="$2"; country="$3"; mode="$4"; preflight_key="$5" ;;
         7) replacement_hash="$1"; replacement_note="$2"; phy="$3"; freq="$4"; country="$5"; mode="$6"; preflight_key="$7" ;;
+        8)
+            replacement_hash="$1"; replacement_note="$2"; replacement_rf="$3"
+            phy="$4"; freq="$5"; country="$6"; mode="$7"; preflight_key="$8"
+            [ -n "$replacement_hash" ] && [ -n "$replacement_note" ] && [ -n "$replacement_rf" ] ||
+                die 'explicit AP replacement digests required'
+            [ "$replacement_hash" != "$modhash" ] && [ "$replacement_note" != "$mnote" ] ||
+                die 'AP replacement must differ from the original module'
+            ;;
         *) die 'invalid AP configure arguments' ;;
     esac
     case "$mode" in HT20|HE20) ;; *) die 'explicit supported 20 MHz mode required' ;; esac
@@ -1503,7 +1545,7 @@ coldboot_ap_configure() (
         die 'invalid observed AP channel'
     index=$(printf '%s\n' "$preflight" | awk -F= '$1=="wiphy_index"{print $2}')
     parent=$(printf '%s\n' "$preflight" | awk -F= '$1=="physical_parent"{print $2}')
-    if ! { [ -z "$replacement_hash" ] &&
+    if ! { { [ -z "$replacement_hash" ] || coldboot_ap_rf_matches / "$replacement_rf"; } &&
         [ "$parent" = "$(coldboot_platform /sys qcom,ipq5332-wifi)" ] &&
         coldboot_ap_waveform / "$freq" "$country" "$mode"; }; then
         die 'AP selection outside the original integrated RF profile'
@@ -1561,6 +1603,7 @@ coldboot_ap_configure() (
     current_channel=$(iw phy "$phy" info | coldboot_ap_channel /dev/stdin "$phy" "$index" "$freq") ||
         die 'live AP channel no longer admitted'
     if ! { [ "$current_channel" = "$channel_line" ] &&
+        { [ -z "$replacement_rf" ] || coldboot_ap_rf_matches / "$replacement_rf"; } &&
         iw reg get | coldboot_ap_country /dev/stdin "$index" "$country"; }; then
         die 'live AP regulatory selection changed'
     fi
@@ -1642,7 +1685,7 @@ case "${1:-}" in
         coldboot_start "$@"
         ;;
     coldboot-development-start)
-        [ "$#" -eq 13 ] || die 'coldboot-development-start requires original pins and replacement profile/digests'
+        { [ "$#" -eq 13 ] || [ "$#" -eq 14 ]; } || die 'coldboot-development-start requires original pins and replacement profile/digests'
         shift
         coldboot_development_start "$@"
         ;;
@@ -1665,7 +1708,7 @@ case "${1:-}" in
         coldboot_ap_preflight "$@"
         ;;
     coldboot-ap-configure)
-        { [ "$#" -eq 15 ] || [ "$#" -eq 17 ]; } || die 'coldboot-ap-configure requires exact diagnostic identity and AP selection'
+        { [ "$#" -eq 15 ] || [ "$#" -eq 17 ] || [ "$#" -eq 18 ]; } || die 'coldboot-ap-configure requires exact diagnostic identity and AP selection'
         shift
         coldboot_ap_configure "$@"
         ;;

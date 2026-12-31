@@ -63,8 +63,8 @@ endif
 endif
 endif
 
-# Only an explicitly provisioned, non-removable AP package may carry a
-# reviewed per-device profile. Development and recovery builds stay passive.
+# The AP package and its retained-ABI AP replacements require the exact
+# reviewed per-device profile.
 ifeq ($(WIRELESS_REDOX_WAVE7_AP),1)
 ifneq ($(WIRELESS_REDOX_COLD_BOOT),1)
 $(error Wave7 AP requires WIRELESS_REDOX_COLD_BOOT=1)
