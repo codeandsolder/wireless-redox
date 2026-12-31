@@ -224,8 +224,10 @@ RTNL; do not drop a live child from a locked frontend destructor.
 Linux rename callbacks copy the actual current name under RTNL; the frontend
 updates the discovery revision when a published report changes. Native
 netdevs currently qualify initial namespace only and set netns_immutable.
-Direct MAC changes, monitor registration and unqualified hardware offloads
-are not exposed by this Ethernet path. Station, P2P client and IBSS cannot
+Hostapd can confirm the assigned BSSID through SIOCSIFHWADDR. The native
+netdev rejects a different address through either ioctl or RTNL. This
+Ethernet path also excludes monitor registration and unqualified hardware
+offloads. Station, P2P client and IBSS cannot
 join a bridge without a separately qualified four-address operation.
 The old C wireless registration bridge is isolated in the diagnostic
 adapter; production composites use generic netdev glue without legacy

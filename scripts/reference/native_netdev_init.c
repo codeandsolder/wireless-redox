@@ -109,6 +109,21 @@ static struct ifreq named(const char *name)
     return r;
 }
 
+static void check_address_confirmation(const char *name)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    require(fd >= 0, "address socket");
+    struct ifreq req = named(name);
+    require(!ioctl(fd, SIOCGIFHWADDR, &req), "read original address");
+    struct sockaddr original = req.ifr_hwaddr;
+    require(!ioctl(fd, SIOCSIFHWADDR, &req), "hostapd confirms original BSSID");
+    req.ifr_hwaddr.sa_data[5] ^= 3;
+    require(ioctl(fd, SIOCSIFHWADDR, &req) == -1 && errno == EOPNOTSUPP, "refuse changed BSSID");
+    require(!ioctl(fd, SIOCGIFHWADDR, &req) &&
+            !memcmp(original.sa_data, req.ifr_hwaddr.sa_data, 6), "preserve original BSSID");
+    require(!close(fd), "close address socket");
+}
+
 static void check_tx_idle(const char *name)
 {
     char path[128];
@@ -408,6 +423,10 @@ int main(void)
     no_config_event(events);
     check_flags("redox0", false);
     check_tx_idle("redox0");
+    check_address_confirmation("redox0");
+    require(command((char *const[]){"ip","link","set","dev","redox0","address","02:00:00:00:00:01",NULL},
+                    true, NULL, NULL), "confirm original address over RTNL");
+    no_config_event(events);
     require(command((char *const[]){"ip","link","set","dev","redox0","up",NULL}, true, NULL, NULL), "first admin up");
     check_flags("redox0", true);
     check_tx_idle("redox0");
@@ -422,6 +441,7 @@ int main(void)
     require(command((char *const[]){"iw","dev",NULL}, true, "Interface redox-renamed", "Interface redox0"), "renamed dump");
     require(command((char *const[]){"ip","link","set","dev","redox-renamed","address","02:00:00:00:00:02",NULL},
                     false, "Operation not supported", NULL), "unqualified MAC change");
+    contents("/sys/class/net/redox-renamed/address", "02:00:00:00:00:01\n");
     immutable_namespace(index);
 
     require(command((char *const[]){"ip","link","set","dev","redox-renamed","up",NULL}, true, NULL, NULL), "second admin up");

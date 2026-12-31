@@ -32,6 +32,16 @@ static netdev_tx_t native_xmit(struct sk_buff *skb, struct net_device *dev)
     return priv->ops.xmit(priv->owner, dev, skb) ? NETDEV_TX_OK : NETDEV_TX_BUSY;
 }
 
+/* hostapd confirms the configured BSSID with SIOCSIFHWADDR. Linux checks
+ * for this operation before its same-address fast path. Keep the native
+ * inventory and the firmware address immutable on every kernel version. */
+static int native_confirm_address(struct net_device *dev, void *address)
+{
+    const struct sockaddr *sa = address;
+
+    return ether_addr_equal(dev->dev_addr, (const u8 *)sa->sa_data) ? 0 : -EOPNOTSUPP;
+}
+
 static void native_get_stats64(struct net_device *dev,
                                struct rtnl_link_stats64 *stats)
 {
@@ -50,10 +60,8 @@ static const struct net_device_ops native_ops = {
     .ndo_stop = native_stop,
     .ndo_start_xmit = native_xmit,
     .ndo_validate_addr = eth_validate_addr,
+    .ndo_set_mac_address = native_confirm_address,
     .ndo_get_stats64 = native_get_stats64,
-    /* No ndo_set_mac_address: uncoordinated external MAC changes are
-     * rejected by Linux. Native role/address changes require their own
-     * qualified hardware/inventory transaction. */
 };
 
 static int native_event(struct notifier_block *nb, unsigned long kind, void *ptr)
