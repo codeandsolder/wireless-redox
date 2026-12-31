@@ -53,6 +53,11 @@ unsafe extern "C" {
         dev: *mut net_device,
         checksum_verified: bool,
     ) -> c_int;
+    fn wireless_redox_rx_skb_enqueue(
+        skb: *mut sk_buff,
+        dev: *mut net_device,
+        checksum_verified: bool,
+    ) -> c_int;
 }
 
 pub(crate) struct Frame {
@@ -61,6 +66,28 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
+    pub(crate) fn len(&self) -> u32 {
+        self.skb.len()
+    }
+
+    fn protocol(&self) -> Option<u16> {
+        self.skb.header().map(|header| header.protocol)
+    }
+
+    /// Enqueue from process context, rather than calling the NAPI-only
+    /// receive helper from a sleepable endpoint worker.
+    ///
+    /// # Safety
+    /// Retain the actual registered device through enqueue; unregister
+    /// must join the endpoint and Linux backlog before freeing it.
+    pub(crate) unsafe fn enqueue(self, dev: NonNull<net_device>) -> c_int {
+        // SAFETY: the caller holds the original live endpoint; the skb
+        // is CPU-owned and contains the complete Ethernet header.
+        unsafe {
+            wireless_redox_rx_skb_enqueue(self.skb.into_raw(), dev.as_ptr(), self.checksum_verified)
+        }
+    }
+
     /// Transfer the staged Ethernet frame to Linux receive processing.
     ///
     /// # Safety
@@ -80,6 +107,7 @@ impl Frame {
 /// allocation. Publish only to the exact socket in the event; a failed
 /// netlink notification never falls back to the Ethernet path.
 pub(crate) struct ControlFrame {
+    protocol: u16,
     pub event: Event,
     pub output: KVec<u8>,
 }
@@ -104,7 +132,11 @@ impl ControlFrame {
                     .map_err(|_| wireless_cfg80211::nl80211::Error::Payload)
             },
         )?;
-        Ok(Self { event, output })
+        Ok(Self {
+            protocol: rx.header.protocol,
+            event,
+            output,
+        })
     }
 }
 
@@ -114,49 +146,64 @@ pub(crate) enum Delivery {
     Netlink(ControlFrame),
 }
 
-/// Resolve ordinary Ethernet and negotiated station control-port delivery
-/// under the same ordered RX lock as authentication and replay.
-pub(crate) enum Destination<'a> {
-    /// An AP using Ethernet control-port delivery.
-    ApEthernet { vdev: data_vdev::Binding },
-    /// The original shared station association and matching physical VDEV.
-    Station {
-        scope: &'a control_port::Receive<'a>,
-        vdev: data_vdev::Binding,
-        /// Actual Generic Netlink alignment requirement of the target kernel.
-        align64: bool,
-    },
+impl Delivery {
+    pub(crate) fn allowed(&self, port: wireless_mac80211::rx_data::Port) -> bool {
+        let protocol = match self {
+            Self::Ethernet(frame) => frame.protocol(),
+            Self::Netlink(frame) => Some(frame.protocol),
+        };
+        protocol.is_some_and(|protocol| port.check(protocol).is_ok())
+    }
+}
+
+/// Original authenticated peer and endpoint. AP and STA use the same
+/// negotiated transport scope; no Ethernet fallback bypasses AP policy.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct DestinationIdentity {
+    vdev: data_vdev::Binding,
+    scope: control_port::ReceiveIdentity,
+}
+
+pub(crate) struct Destination<'a> {
+    pub(crate) scope: &'a control_port::Receive<'a>,
+    pub(crate) vdev: data_vdev::Binding,
+    pub(crate) align64: bool,
 }
 
 impl Destination<'_> {
-    fn check(&self, peer: Resolved, policy: Policy) -> core::result::Result<(), DeliveryError> {
-        match self {
-            Self::ApEthernet { vdev }
-                if policy.role == Role::AccessPoint
-                    && vdev.role() == wireless_cfg80211::inventory::capability::Role::Ap
-                    && vdev.target() == peer.spec.vif
-                    && vdev.address() == policy.local =>
-            {
-                Ok(())
-            }
-            Self::Station { scope, vdev, .. } => {
-                let identity = scope.identity();
-                if policy.role != Role::Station
-                    || vdev.role() != wireless_cfg80211::inventory::capability::Role::Station
-                    || identity.link != vdev.link()
-                    || identity.local != vdev.address()
-                    || identity.remote != peer.spec.address
-                    || identity.peer_lifetime != peer.station.generation()
-                    || peer.spec.vif != vdev.target()
-                    || policy.local != identity.local
-                    || (policy.port, policy.cleartext) != scope.policy()
-                {
-                    return Err(dispatch::Error::STALE.into());
-                }
-                Ok(())
-            }
-            Self::ApEthernet { .. } => Err(dispatch::Error::UNSUPPORTED.into()),
+    fn identity(&self) -> DestinationIdentity {
+        DestinationIdentity {
+            vdev: self.vdev,
+            scope: self.scope.identity(),
         }
+    }
+
+    fn check(&self, peer: Resolved, policy: Policy) -> core::result::Result<(), DeliveryError> {
+        let identity = self.scope.identity();
+        let (role, vdev_role) = if self.scope.is_ap() {
+            (
+                Role::AccessPoint,
+                wireless_cfg80211::inventory::capability::Role::Ap,
+            )
+        } else {
+            (
+                Role::Station,
+                wireless_cfg80211::inventory::capability::Role::Station,
+            )
+        };
+        if policy.role != role
+            || self.vdev.role() != vdev_role
+            || identity.link != self.vdev.link()
+            || identity.local != self.vdev.address()
+            || identity.remote != peer.spec.address
+            || identity.peer_lifetime != peer.station.generation()
+            || peer.spec.vif != self.vdev.target()
+            || policy.local != identity.local
+            || (policy.port, policy.cleartext) != self.scope.policy()
+        {
+            return Err(dispatch::Error::STALE.into());
+        }
+        Ok(())
     }
 
     fn select(
@@ -164,10 +211,7 @@ impl Destination<'_> {
         frame: Ethernet<'_>,
         protected: bool,
     ) -> core::result::Result<control_port::Delivery, DeliveryError> {
-        match self {
-            Self::ApEthernet { .. } => Ok(control_port::Delivery::Ethernet(frame.header)),
-            Self::Station { scope, .. } => Ok(scope.deliver(frame.header, protected)?),
-        }
+        Ok(self.scope.deliver(frame.header, protected)?)
     }
 
     fn netlink(
@@ -175,10 +219,7 @@ impl Destination<'_> {
         rx: ControlRx,
         payload: Span<'_>,
     ) -> core::result::Result<ControlFrame, DeliveryError> {
-        match self {
-            Self::Station { align64, .. } => ControlFrame::encode(rx, payload, *align64),
-            Self::ApEthernet { .. } => Err(EINVAL.into()),
-        }
+        ControlFrame::encode(rx, payload, self.align64)
     }
 }
 
@@ -285,7 +326,19 @@ pub(crate) fn prepare<S: Storage<RxPacket>>(
 }
 
 /// Deferred native RX packet storage, independent of the destination ring.
-struct CpuSlots(KVec<Option<CpuBuffer<RxPacket>>>);
+pub(crate) struct CpuSlots(KVec<Option<CpuBuffer<RxPacket>>>);
+
+impl CpuSlots {
+    /// Transfer the NAPI scratch chain exactly once. The same allocation
+    /// stays with the MPDU through the worker, collector and delivery.
+    pub(crate) fn detach(packet: Packet<'_, RxPacket>) -> Result<Chain<RxPacket, Self>> {
+        let mut storage = KVec::with_capacity(packet.len(), GFP_ATOMIC)?;
+        for _ in 0..packet.len() {
+            storage.push(None, GFP_ATOMIC)?;
+        }
+        packet.detach(Self(storage)).map_err(|_| EINVAL)
+    }
+}
 
 impl AsRef<[Option<CpuBuffer<RxPacket>>]> for CpuSlots {
     fn as_ref(&self) -> &[Option<CpuBuffer<RxPacket>>] {
@@ -336,6 +389,39 @@ impl From<rx_admission::Error> for DeliveryError {
 }
 
 impl Queued {
+    /// Resolve a chain that has already been detached from its RX ring.
+    pub(crate) fn lookup_any<S: Storage<RxPacket>>(
+        packet: &Chain<RxPacket, S>,
+        metadata: Metadata,
+        version: MetadataVersion,
+        registry: &Registry<'_>,
+    ) -> core::result::Result<rx_admission::Lookup, DeliveryError> {
+        let route = Route::from_packet(packet, version)?;
+        Ok(rx_admission::lookup(registry, route, metadata)?)
+    }
+
+    /// Capture an independently owned RX chain after resolving its exact
+    /// station and arrival-time key evidence in process context.
+    #[inline(never)]
+    pub(crate) fn capture_owned<K>(
+        packet: Chain<RxPacket, CpuSlots>,
+        metadata: Metadata,
+        version: MetadataVersion,
+        registry: &super::peer_group::Group,
+        tables: &KeyTables<'_, K>,
+    ) -> core::result::Result<Self, DeliveryError> {
+        let route = Route::from_packet(&packet, version)?;
+        let binding = registry.with_peers(|peers| {
+            let peers = peers.ok_or(ENODEV)?;
+            rx_admission::capture(peers, route, metadata, tables).map_err(DeliveryError::from)
+        })?;
+        Ok(Self {
+            packet,
+            metadata,
+            binding,
+        })
+    }
+
     /// Resolve station and key inventory before capturing any replay
     /// evidence. The caller serializes lookup/capture with peer changes.
     pub(crate) fn lookup(
@@ -359,11 +445,7 @@ impl Queued {
     ) -> core::result::Result<Self, DeliveryError> {
         let route = Route::from_packet(&packet, version)?;
         let binding = rx_admission::capture(registry, route, metadata, tables)?;
-        let mut storage = KVec::with_capacity(packet.len(), GFP_ATOMIC).map_err(|_| ENOMEM)?;
-        for _ in 0..packet.len() {
-            storage.push(None, GFP_ATOMIC).map_err(|_| ENOMEM)?;
-        }
-        let packet = packet.detach(CpuSlots(storage)).map_err(|_| EINVAL)?;
+        let packet = CpuSlots::detach(packet)?;
         Ok(Self {
             packet,
             metadata,
@@ -383,6 +465,7 @@ impl Queued {
         self.packet.length()
     }
 
+    #[inline(never)]
     pub(crate) fn part<'data: 'scratch, 'scratch>(
         &'data self,
         slices: &'scratch mut [&'data [u8]],
@@ -637,8 +720,59 @@ pub(crate) const WINDOWS: usize = 1 + (0x3fffusize - (WINDOW_PAYLOAD - 3)).div_c
 
 pub(crate) struct Batch {
     pub binding: Binding,
+    destination: DestinationIdentity,
+    policy: Policy,
     pub admitted: Admitted,
     pub frames: KVec<Delivery>,
+}
+
+impl Batch {
+    pub(crate) fn activation(&self) -> wireless_cfg80211::inventory::Activation {
+        self.destination.vdev.activation()
+    }
+
+    /// Revalidate the actual live peer, original destination and key epoch
+    /// after deferred authentication and before Linux or netlink delivery.
+    /// Do not commit replay twice. A port transition may still permit
+    /// control frames; the caller checks each frame against the returned
+    /// current port. A change to framing or association policy is stale.
+    pub(crate) fn revalidate<K>(
+        &self,
+        registry: &Registry<'_>,
+        tables: &KeyTables<'_, K>,
+        current: Policy,
+        destination: &Destination<'_>,
+    ) -> core::result::Result<wireless_mac80211::rx_data::Port, DeliveryError> {
+        self.binding.check_current(registry, tables)?;
+        destination.check(self.binding.peer(), current)?;
+        if self.destination != destination.identity()
+            || self.policy
+                != (Policy {
+                    port: wireless_mac80211::rx_data::Port {
+                        authorized: self.policy.port.authorized,
+                        ..current.port
+                    },
+                    ..current
+                })
+        {
+            return Err(dispatch::Error::STALE.into());
+        }
+        let protected = match &self.admitted {
+            Admitted::Open => false,
+            Admitted::Protected(proof) => {
+                tables
+                    .get(proof.identity().scope)
+                    .map_err(rx_admission::Error::from)?
+                    .check_proof(proof)
+                    .map_err(rx_admission::Error::from)?;
+                true
+            }
+        };
+        current
+            .cleartext
+            .admit(protected, current.port)
+            .map_err(|_| dispatch::Error::PERMISSION.into())
+    }
 }
 
 /// Admit exactly one complete MPDU after any required software reorder.
@@ -646,9 +780,12 @@ pub(crate) struct Batch {
 /// incarnations, and commit replay exactly once for hardware-split MSDUs.
 /// No skb escapes until all native packet owners have been released.
 /// Mesh and reinjected fragment traffic use their own admission routes.
+/// The Michael verifier runs under the peer IRQ lock and cannot sleep,
+/// allocate or call back into the radio. All payload staging follows it.
+#[inline(never)]
 pub(crate) fn prepare_mpdu<K: AsRef<[u8]>>(
     complete: Complete,
-    registry: &Registry<'_>,
+    registry: &super::peer_group::Group,
     tables: &mut KeyTables<'_, K>,
     policy: Policy,
     michael: &mut impl MichaelVerifier<K>,
@@ -669,6 +806,8 @@ pub(crate) fn prepare_mpdu<K: AsRef<[u8]>>(
     drop(complete);
     Ok(Batch {
         binding,
+        destination: destination.identity(),
+        policy,
         admitted,
         frames,
     })
@@ -678,16 +817,21 @@ pub(crate) fn prepare_mpdu<K: AsRef<[u8]>>(
 // out of the frame holding the original scatter-view storage.
 #[inline(never)]
 fn admit_views<'a, K: AsRef<[u8]>>(
-    registry: &Registry<'_>,
+    registry: &super::peer_group::Group,
     parts: &[Part<'a>],
     tables: &mut KeyTables<'_, K>,
     policy: Policy,
     michael: &mut impl MichaelVerifier<K>,
     output: &mut [Option<wireless_ath12k::rx_decap::Received<'a>>],
 ) -> core::result::Result<Admitted, DeliveryError> {
-    Ok(rx_admission::admit(
-        registry, parts, tables, policy, michael, output,
-    )?)
+    // Only revalidation and the single replay commit need the shared
+    // IRQ-safe peer lock. Scratch, skb and netlink allocation stay outside.
+    registry.with_peers(|peers| {
+        let peers = peers.ok_or(ENODEV)?;
+        Ok(rx_admission::admit(
+            peers, parts, tables, policy, michael, output,
+        )?)
+    })
 }
 
 // The queued owner remains in the caller until all borrowed staging has
@@ -695,7 +839,7 @@ fn admit_views<'a, K: AsRef<[u8]>>(
 #[inline(never)]
 fn admit_packets<K: AsRef<[u8]>>(
     packets: &[Queued],
-    registry: &Registry<'_>,
+    registry: &super::peer_group::Group,
     tables: &mut KeyTables<'_, K>,
     policy: Policy,
     michael: &mut impl MichaelVerifier<K>,
@@ -728,7 +872,7 @@ fn admit_packets<K: AsRef<[u8]>>(
 #[inline(never)]
 fn admit_single<K: AsRef<[u8]>>(
     packet: &Queued,
-    registry: &Registry<'_>,
+    registry: &super::peer_group::Group,
     tables: &mut KeyTables<'_, K>,
     policy: Policy,
     michael: &mut impl MichaelVerifier<K>,
@@ -756,7 +900,7 @@ fn admit_single<K: AsRef<[u8]>>(
 #[inline(never)]
 fn admit_multiple<K: AsRef<[u8]>>(
     packets: &[Queued],
-    registry: &Registry<'_>,
+    registry: &super::peer_group::Group,
     tables: &mut KeyTables<'_, K>,
     policy: Policy,
     michael: &mut impl MichaelVerifier<K>,

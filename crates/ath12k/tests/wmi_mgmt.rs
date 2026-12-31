@@ -11,7 +11,7 @@ use wireless_mac80211::{
     bip::{self, Binding, Crypto, Input},
     pmf::{self, Peer},
     rx_fragments::PacketNumber,
-    rx_security::{BipAlgorithm, BipKeys, Install, Outcome, Scope, Traffic},
+    rx_security::{Algorithm, BipAlgorithm, BipKeys, Install, Keys, Outcome, Scope, Traffic},
 };
 
 const LOCAL: [u8; 6] = [2, 11, 12, 13, 14, 15];
@@ -463,4 +463,402 @@ fn discovery_uses_live_radio_and_band_qualified_channel_not_peer_registry() -> T
         Some(Error::WrongChannel)
     );
     Ok(())
+}
+
+#[test]
+fn ap_unassociated_management_preserves_initial_frames_and_rejects_foreign_or_robust_traffic()
+-> TestResult {
+    use wireless_ath12k::wmi_mgmt::ApRoute;
+    use wireless_ieee80211::channel::{Band, Channel};
+    let radio = Radio {
+        boot: BOOT,
+        firmware_pdev: 7,
+    };
+    let route = ApRoute {
+        target: VifTarget {
+            radio,
+            vdev: 3,
+            incarnation: NonZeroU64::MIN,
+        },
+        channel: Channel {
+            band: Band::Ghz5,
+            number: 36,
+        },
+        bssid: LOCAL,
+    };
+    let mut frame = [0; 30];
+    frame[0] = 0xb0;
+    frame[4..10].copy_from_slice(&LOCAL);
+    frame[10..16].copy_from_slice(&ADDRESS);
+    frame[16..22].copy_from_slice(&LOCAL);
+    let bytes = message(&frame, frame.len(), 0)?;
+    let rx = check(Received::parse(&bytes))?;
+    let admitted = check(route.unassociated(radio, rx.metadata(), rx.bytes()))?;
+    assert_eq!(admitted.frame, frame);
+    assert_eq!(admitted.target, route.target);
+    let mut foreign = rx.metadata();
+    foreign.frequency = 5200;
+    assert_eq!(
+        route.unassociated(radio, foreign, &frame).err(),
+        Some(Error::WrongChannel)
+    );
+    assert_eq!(
+        route
+            .unassociated(
+                Radio {
+                    firmware_pdev: 8,
+                    ..radio
+                },
+                rx.metadata(),
+                &frame
+            )
+            .err(),
+        Some(Error::WrongRadio)
+    );
+    frame[4..10].fill(0);
+    assert_eq!(
+        route.unassociated(radio, rx.metadata(), &frame).err(),
+        Some(Error::WrongReceiver)
+    );
+    frame[4..10].copy_from_slice(&LOCAL);
+    frame[1] = 0x40;
+    assert!(route.unassociated(radio, rx.metadata(), &frame).is_err());
+    frame[1] = 0;
+    frame[0] = 0xd0;
+    frame[24] = 8; // SA Query requires an associated peer.
+    assert!(route.unassociated(radio, rx.metadata(), &frame).is_err());
+    frame[0] = 0x40; // broadcast probe request
+    frame[4..10].fill(255);
+    frame[16..22].fill(255);
+    assert!(
+        route
+            .unassociated(radio, rx.metadata(), &frame[..24])
+            .is_ok()
+    );
+    Ok(())
+}
+
+fn with_management_registry(test: impl FnOnce(&mut Registry<'_>) -> TestResult) -> TestResult {
+    let mut generations = Generations::default();
+    let mut stations = [StationSlot::default()];
+    let mut links = [LinkSlot::default()];
+    let mut by_link = [None; 64];
+    let mut by_mld = [None; MLD_COUNT];
+    let mut boots = [None; wireless_ath12k::platform_lifecycle::MAX_DEVICES];
+    boots[0] = Some(BOOT);
+    let mut registry = check(Registry::new(
+        &mut generations,
+        boots,
+        64,
+        &mut stations,
+        &mut links,
+        &mut by_link,
+        &mut by_mld,
+    ))?;
+    test(&mut registry)
+}
+
+#[test]
+fn ap_associated_management_requires_acknowledged_peer_and_exact_channel() -> TestResult {
+    with_management_registry(check_associated_ap_management)
+}
+
+fn check_associated_ap_management(registry: &mut Registry<'_>) -> TestResult {
+    use wireless_ath12k::{
+        peer::WireEvent,
+        wmi_assoc::{Association, MAX_BYTES},
+        wmi_mgmt::ApRoute,
+        wmi_peer::{Address, Event},
+    };
+    use wireless_ieee80211::channel::{Band, Channel};
+    let (_, link) = registered_management_link(registry)?;
+    let target = check(registry.target(link.link))?.vif;
+    let route = ApRoute {
+        target,
+        channel: Channel {
+            band: Band::Ghz5,
+            number: 36,
+        },
+        bssid: LOCAL,
+    };
+    let mut frame = [0; 30];
+    frame[0] = 0xb0;
+    frame[4..10].copy_from_slice(&LOCAL);
+    frame[10..16].copy_from_slice(&ADDRESS);
+    frame[16..22].copy_from_slice(&LOCAL);
+    let wire = message(&frame, frame.len(), 0)?;
+    let received = check(Received::parse(&wire))?;
+    let meta = received.metadata();
+    let radio = target.radio;
+    assert_eq!(
+        route
+            .associated(registry, link.link, radio, meta, &frame)
+            .err(),
+        Some(Error::WrongAssociation)
+    );
+    let parameters = Association {
+        nss: 1,
+        new_assoc: true,
+        ..Association::default()
+    };
+    let prepared = check(registry.prepare_associate(link.link, &parameters, &mut [0; MAX_BYTES]))?;
+    check(registry.publication(prepared.ticket()))?.commit();
+    assert!(
+        route
+            .associated(registry, link.link, radio, meta, &frame)
+            .is_err()
+    );
+    check(registry.receive(
+        BOOT,
+        WireEvent::Wmi(Event::Associated(Address {
+            vdev: target.vdev,
+            peer: ADDRESS,
+        })),
+    ))?;
+    let mut crypto = TestCrypto::default();
+    let admitted = check(
+        check(route.associated(registry, link.link, radio, meta, &frame))?.admit_clear(
+            POLICY,
+            None,
+            &mut crypto,
+        ),
+    )?;
+    assert_eq!(admitted.admitted().body, &frame[24..]);
+    assert_eq!(crypto.calls, 0);
+    let mut wrong = meta;
+    wrong.frequency = 5200;
+    assert_eq!(
+        route
+            .associated(registry, link.link, radio, wrong, &frame)
+            .err(),
+        Some(Error::WrongChannel)
+    );
+    let stale = ApRoute {
+        target: VifTarget {
+            incarnation: NonZeroU64::MAX,
+            ..target
+        },
+        ..route
+    };
+    assert!(
+        stale
+            .associated(registry, link.link, radio, meta, &frame)
+            .is_err()
+    );
+    frame[0] = 0xc0; // clear deauthentication from an established PMF peer
+    assert!(
+        check(route.associated(registry, link.link, radio, meta, &frame))?
+            .admit_clear(POLICY, None, &mut crypto)
+            .is_err()
+    );
+    check_block_ack_admission(registry, route, link.link, meta, &parameters)?;
+    check(registry.begin_delete(link.link))?;
+    assert!(
+        route
+            .associated(registry, link.link, radio, meta, &frame)
+            .is_err()
+    );
+    Ok(())
+}
+
+fn check_block_ack_admission(
+    registry: &mut Registry<'_>,
+    route: wireless_ath12k::wmi_mgmt::ApRoute,
+    link: wireless_ath12k::peer::LinkId,
+    meta: wireless_ath12k::wmi_mgmt::Metadata,
+    parameters: &wireless_ath12k::wmi_assoc::Association<'_>,
+) -> TestResult {
+    use wireless_ath12k::{
+        peer::WireEvent,
+        wmi_assoc::{Association, MAX_BYTES},
+        wmi_peer::{Address, Event},
+    };
+    // A BA request may only reach the native queue owner through admitted
+    // unicast management on the live association revision.
+    let mut ba = [0; 33];
+    ba[4..10].copy_from_slice(&LOCAL);
+    ba[10..16].copy_from_slice(&ADDRESS);
+    ba[16..22].copy_from_slice(&LOCAL);
+    ba[0] = 0xd0;
+    ba[24..].copy_from_slice(&[3, 0, 7, 0x0e, 0x10, 0, 0, 0x50, 0]);
+    let radio = route.target.radio;
+    let target = route.target;
+    let mut crypto = TestCrypto::default();
+    let scope = Scope::Pairwise {
+        peer: check(registry.live_link(link))?.station.generation(),
+    };
+    let keys = Keys::<[u8; 16]>::new(scope, false);
+    let open = Peer::Known {
+        associated: true,
+        pmf: false,
+        pairwise_required: false,
+        beacon_required: false,
+        encrypted_association: false,
+    };
+    assert!(
+        check(route.associated(registry, link, radio, meta, &ba))?
+            .admit_clear(POLICY, None, &mut crypto)
+            .is_err()
+    );
+    let admitted = check(
+        check(route.associated(registry, link, radio, meta, &ba))?.admit_clear(
+            open,
+            None,
+            &mut crypto,
+        ),
+    )?;
+    let action = check(check(admitted.block_ack())?.resolve(registry, link, &keys))?;
+    let wireless_ieee80211::block_ack::Action::AddRequest(request) = action else {
+        return Err("not ADDBA".into());
+    };
+    assert_eq!(request.dialog_token, 7);
+    assert_eq!(request.parameters.tid().get(), 3);
+    assert_eq!(request.start.sequence().get(), 5);
+    let stale = check(
+        check(
+            check(route.associated(registry, link, radio, meta, &ba))?.admit_clear(
+                open,
+                None,
+                &mut crypto,
+            ),
+        )?
+        .block_ack(),
+    )?;
+    // An acknowledged reassociation can retain exactly the same peer map.
+    let before = check(registry.live_link(link))?;
+    let reassoc = Association {
+        new_assoc: false,
+        ..*parameters
+    };
+    let prepared = check(registry.prepare_associate(link, &reassoc, &mut [0; MAX_BYTES]))?;
+    check(registry.publication(prepared.ticket()))?.commit();
+    check(registry.receive(
+        BOOT,
+        WireEvent::Wmi(Event::Associated(Address {
+            vdev: target.vdev,
+            peer: ADDRESS,
+        })),
+    ))?;
+    assert_eq!(check(registry.live_link(link))?, before);
+    assert_eq!(
+        stale.resolve(registry, link, &keys).err(),
+        Some(Error::WrongAssociation)
+    );
+    ba[4..10].fill(0xff);
+    let admitted = check(
+        check(route.associated(registry, link, radio, meta, &ba))?.admit_clear(
+            open,
+            None,
+            &mut crypto,
+        ),
+    )?;
+    assert_eq!(admitted.block_ack().err(), Some(Error::InvalidFrame));
+    Ok(())
+}
+
+impl pmf::Decrypt<[u8; 16]> for TestCrypto {
+    type Error = ();
+
+    fn authenticate<'a>(
+        &mut self,
+        input: pmf::EncryptedInput<'a>,
+        key: &[u8; 16],
+        _: &'a mut [u8],
+    ) -> Result<&'a [u8], ()> {
+        self.calls += 1;
+        if input.algorithm != Algorithm::Ccmp128
+            || *key != [0x42; 16]
+            || input.link_addresses != [LOCAL, ADDRESS, LOCAL]
+        {
+            return Err(());
+        }
+        let body = input.frame.body();
+        // This deterministic test backend accepts only this test tag.
+        if body.get(body.len().saturating_sub(8)..) != Some(&[0x5a; 8]) {
+            return Err(());
+        }
+        body.get(8..body.len().saturating_sub(8)).ok_or(())
+    }
+}
+
+#[test]
+fn protected_block_ack_admission_cannot_survive_key_epoch_replacement() -> TestResult {
+    with_management_registry(|registry| {
+        use wireless_ath12k::{
+            peer::WireEvent,
+            wmi_assoc::{Association, MAX_BYTES},
+            wmi_mgmt::ApRoute,
+            wmi_peer::{Address, Event},
+        };
+        use wireless_ieee80211::channel::{Band, Channel};
+        let (_, link) = registered_management_link(registry)?;
+        let target = check(registry.target(link.link))?.vif;
+        let association = Association {
+            nss: 1,
+            new_assoc: true,
+            ..Association::default()
+        };
+        let request =
+            check(registry.prepare_associate(link.link, &association, &mut [0; MAX_BYTES]))?;
+        check(registry.publication(request.ticket()))?.commit();
+        check(registry.receive(
+            BOOT,
+            WireEvent::Wmi(Event::Associated(Address {
+                vdev: target.vdev,
+                peer: ADDRESS,
+            })),
+        ))?;
+        let route = ApRoute {
+            target,
+            channel: Channel {
+                band: Band::Ghz5,
+                number: 36,
+            },
+            bssid: LOCAL,
+        };
+        let scope = Scope::Pairwise {
+            peer: check(registry.live_link(link.link))?.station.generation(),
+        };
+        let mut keys = Keys::new(scope, false);
+        let mut proposal = Some([0x42; 16]);
+        let Install::Program(operation) =
+            check(keys.stage(0, Algorithm::Ccmp128, None, &mut proposal, &mut None))?
+        else {
+            return Err("install".into());
+        };
+        check(keys.finish_install(operation, Outcome::Accepted))?;
+        let mut frame = [0; 49];
+        frame[0] = 0xd0;
+        frame[1] = 0x40;
+        frame[4..10].copy_from_slice(&LOCAL);
+        frame[10..16].copy_from_slice(&ADDRESS);
+        frame[16..22].copy_from_slice(&LOCAL);
+        frame[24..32].copy_from_slice(&[1, 0, 0, 0x20, 0, 0, 0, 0]);
+        frame[32..41].copy_from_slice(&[3, 0, 7, 0x0e, 0x10, 0, 0, 0x50, 0]);
+        frame[41..].fill(0x5a);
+        let wire = message(&frame, frame.len(), 0)?;
+        let meta = check(Received::parse(&wire))?.metadata();
+        let mut crypto = TestCrypto::default();
+        let mut scratch = [0; 9];
+        let routed = check(route.associated(registry, link.link, target.radio, meta, &frame))?;
+        let admitted = check(routed.admit_encrypted(POLICY, &mut keys, &mut crypto, &mut scratch))?;
+        let action = check(admitted.block_ack())?;
+        // Replacement uses a different original programming epoch even when
+        // both the station and firmware peer mapping remain unchanged.
+        let remove = check(keys.begin_remove(operation.identity()))?;
+        check(keys.finish_remove(remove, Outcome::Accepted))?;
+        let mut proposal = Some([0x43; 16]);
+        let Install::Program(replacement) =
+            check(keys.stage(0, Algorithm::Ccmp128, None, &mut proposal, &mut None))?
+        else {
+            return Err("replace".into());
+        };
+        check(keys.finish_install(replacement, Outcome::Accepted))?;
+        assert!(matches!(
+            action.resolve(registry, link.link, &keys),
+            Err(Error::Protection(_))
+        ));
+        assert_eq!(crypto.calls, 1);
+        Ok(())
+    })
 }

@@ -64,6 +64,48 @@ where
         }
     }
 
+    // Materializing a native Cleanup receipt and joining the previous
+    // station each need nontrivial scratch. Keep those moves in separate
+    // frames, and retain the original receipt in the service across retries.
+    #[inline(never)]
+    fn prepare_host(&mut self) -> DResult<()> {
+        let next = self.core.terminal(self.id, |frontend, _| {
+            let device = (self.project)(frontend)?;
+            device
+                .interfaces
+                .next_host_cleanup()?
+                .map(|id| device.interfaces.take_host_cleanup(id))
+                .transpose()
+        })??;
+        self.host = next;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn prepare_retirement(
+        &mut self,
+        id: wireless_cfg80211::inventory::InterfaceId,
+        retired: &DeviceRetirement<'_, P>,
+    ) -> DResult<()> {
+        // Release original cache holds before removing the station
+        // or its inventory. Return secure buffers outside Core.
+        let released = self.core.terminal(self.id, |frontend, registry| {
+            let device = (self.project)(frontend)?;
+            if device.interfaces.has_published_station(id)? {
+                device.release_connection_after_device(registry, id, retired)
+            } else {
+                Ok(None)
+            }
+        })??;
+        drop(released);
+        self.physical = Some(self.core.terminal(self.id, |frontend, _| {
+            let device = (self.project)(frontend)?;
+            let scan_drained = device.scan_drained(id);
+            device.interfaces.take_device_retirement(id, scan_drained)
+        })??);
+        Ok(())
+    }
+
     /// Process all currently closing host owners. An actual pending command
     /// or native close failure returns BUSY for retry, never a fake join.
     /// This does not wait on a physical completion or remove a live WCID.
@@ -74,15 +116,7 @@ where
         }
         loop {
             if self.host.is_none() {
-                let next = self.core.terminal(self.id, |frontend, _| {
-                    let device = (self.project)(frontend)?;
-                    device
-                        .interfaces
-                        .next_host_cleanup()?
-                        .map(|id| device.interfaces.take_host_cleanup(id))
-                        .transpose()
-                })??;
-                self.host = next;
+                self.prepare_host()?;
             }
             let Some(work) = self.host.as_mut() else {
                 return Ok(());
@@ -155,22 +189,7 @@ where
                     Ok(device.interfaces.cleanup_candidates().next())
                 })??;
                 let Some(id) = next else { return Ok(()) };
-                // Release original cache holds before removing the station
-                // or its inventory. Return secure buffers outside Core.
-                let released = self.core.terminal(self.id, |frontend, registry| {
-                    let device = (self.project)(frontend)?;
-                    if device.interfaces.has_published_station(id)? {
-                        device.release_connection_after_device(registry, id, retired)
-                    } else {
-                        Ok(None)
-                    }
-                })??;
-                drop(released);
-                self.physical = Some(self.core.terminal(self.id, |frontend, _| {
-                    let device = (self.project)(frontend)?;
-                    let scan_drained = device.scan_drained(id);
-                    device.interfaces.take_device_retirement(id, scan_drained)
-                })??);
+                self.prepare_retirement(id, retired)?;
             }
             let Some(work) = self.physical.as_mut() else {
                 return Ok(());

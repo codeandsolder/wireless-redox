@@ -4,7 +4,9 @@
 pub mod connection;
 pub mod control_port;
 pub mod interface;
+pub mod management;
 pub mod production;
+pub mod regulatory;
 pub mod scan;
 pub mod station;
 

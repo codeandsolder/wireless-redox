@@ -6,6 +6,7 @@
 //! The caller independently qualifies actual allocation placement, channel
 //! permission, peer capabilities, coding and transmit format.
 mod allocation;
+pub mod capability;
 mod duration;
 mod fec;
 pub use allocation::{Allocation, Bandwidth, Ru, valid_puncturing};

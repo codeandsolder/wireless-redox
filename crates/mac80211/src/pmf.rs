@@ -321,6 +321,21 @@ pub struct Admitted<'a> {
     pub proof: Option<Proof>,
 }
 
+impl Admitted<'_> {
+    /// Copy the original MAC header and admitted body for management delivery.
+    /// Host MLME uses the unchanged Protected bit to recognize authenticated
+    /// unicast robust management frames after removal of the IV and tag.
+    #[must_use = "publish only the complete admitted frame"]
+    pub fn copy_frame<'a>(&self, output: &'a mut [u8]) -> Option<&'a [u8]> {
+        let length = self.wire_header.len().checked_add(self.body.len())?;
+        let frame = output.get_mut(..length)?;
+        let (header, body) = frame.split_at_mut_checked(self.wire_header.len())?;
+        header.copy_from_slice(self.wire_header);
+        body.copy_from_slice(self.body);
+        Some(frame)
+    }
+}
+
 /// Exact protected management frame and replay metadata supplied to a
 /// synchronous trusted AEAD provider. For MLO, the provider must use the
 /// actual link addresses for AAD and nonce computation.

@@ -442,3 +442,30 @@ fn acknowledged_start_profile_is_not_a_prepared_or_published_intent() -> Result<
     assert_eq!(lane.phase(), Phase::Faulted);
     Ok(())
 }
+
+#[test]
+fn off_air_reset_requires_the_exact_idle_published_create() -> Result<(), Error> {
+    let mut lane = Lane::new(TARGET);
+    let mut buffer = [0; 248];
+    let create = Command::Create(Create {
+        mld: None,
+        ..CREATE
+    });
+    let pending = lane.prepare(create, &mut buffer)?;
+    assert!(!lane.snapshot().recovery_test_ready(TARGET));
+    lane.cancel(pending.ticket)?;
+    assert!(!lane.snapshot().recovery_test_ready(TARGET));
+    let pending = lane.prepare(create, &mut buffer)?;
+    lane.publish(pending.ticket)?;
+    assert!(lane.snapshot().recovery_test_ready(TARGET));
+    assert!(
+        !lane
+            .snapshot()
+            .recovery_test_ready(VifTarget { vdev: 8, ..TARGET })
+    );
+    let start = lane.prepare(Command::Start(START), &mut buffer)?;
+    assert!(!lane.snapshot().recovery_test_ready(TARGET));
+    lane.cancel(start.ticket)?;
+    assert!(lane.snapshot().recovery_test_ready(TARGET));
+    Ok(())
+}

@@ -1,0 +1,1265 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Original Wave7 AP host-MLME subscriptions and management WMI ownership.
+
+use core::{convert::Infallible, num::NonZeroU64};
+use kernel::{
+    prelude::*,
+    sync::{Arc, Mutex},
+    workqueue::{DelayedWork, WorkItem},
+};
+use wireless_ath12k::{
+    htc_ingress::{Delivery, Event},
+    mgmt_tx::{self, Identity, Status},
+    transport::{BootIdentity, Radio},
+    wmi_mgmt::Metadata,
+};
+use wireless_cfg80211::{
+    dispatch::{
+        self, Socket, Target,
+        management::{Registration, Subtype, Types},
+        operations::FrameTx,
+        replies,
+    },
+    inventory::{InterfaceId, Registry, WiphyId, capability::Role},
+    runtime::{
+        management::{BeaconReceivers, Registrations, Slot},
+        production::Response,
+    },
+};
+use wireless_ieee80211::{
+    fifo::Fifo,
+    frame::{Frame, FrameType},
+    management::Header,
+    scatter::Span,
+};
+
+use super::{DResult, Device, Global, Published};
+use crate::{
+    genl::{self, Net},
+    hif_start::{self, Runtime},
+    htc,
+    production_core::Core,
+    streaming::CpuPacket,
+    wave7_protocol::Protocol,
+    wireless_core::Arena,
+    wlfw_group::Group,
+};
+
+/// Legacy AP host-MLME subtypes implemented by AP RX and WMI TX.
+pub(super) const AP_TYPES: Types = Types {
+    tx: (1 << 1) | (1 << 3) | (1 << 5) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14),
+    rx: (1 << 0) | (1 << 2) | (1 << 4) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13),
+};
+
+const SUBSCRIPTIONS_PER_AP: usize = 32;
+const BEACON_SUBSCRIPTIONS: usize = 8;
+const MAX_MATCH: usize = 256;
+const MAX_FRAME: usize = 4096;
+const RX_QUEUE: usize = 64;
+const STATUS_DELAY_MS: u64 = 5_000;
+
+/// The serial doubles as cookie for acknowledged TX.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Ticket {
+    serial: NonZeroU64,
+    target: Target,
+    cookie: Option<NonZeroU64>,
+}
+
+struct Flight {
+    ticket: Ticket,
+    issuer: Socket,
+    issuer_closed: bool,
+    /// Set before the CE doorbell, allowing an immediate WMI completion.
+    original: Option<Identity>,
+    deadline_ms: Option<u64>,
+    net: Net,
+    terminal: bool,
+    uncertain: Option<KBox<wmi::Tx>>,
+}
+
+pub(super) struct State {
+    subscriptions: Arena<Slot<Arena<u8>>>,
+    beacons: [Option<Socket>; BEACON_SUBSCRIPTIONS],
+    flights: Arena<Option<Flight>>,
+    next: Option<NonZeroU64>,
+}
+
+impl State {
+    pub(super) fn allocate(interfaces: usize) -> Result<KBox<Self>> {
+        let count = interfaces
+            .checked_mul(SUBSCRIPTIONS_PER_AP)
+            .ok_or(EOVERFLOW)?;
+        Ok(KBox::new(
+            Self {
+                subscriptions: Arena::allocate(count, || Slot::EMPTY)?,
+                beacons: [None; BEACON_SUBSCRIPTIONS],
+                flights: Arena::allocate(mgmt_tx::MAX_PENDING, || None)?,
+                next: Some(NonZeroU64::MIN),
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    fn subscriptions(&mut self) -> Registrations<'_, Arena<u8>> {
+        Registrations::new(&mut self.subscriptions)
+    }
+
+    pub(super) fn subscribe_beacons(&mut self, socket: Socket) -> DResult<()> {
+        BeaconReceivers::new(&mut self.beacons).register(socket)
+    }
+
+    pub(super) fn subscribe(
+        &mut self,
+        target: Target,
+        socket: Socket,
+        registration: Registration<&[u8]>,
+    ) -> DResult<()> {
+        if target.interface.spec.role != Role::Ap || registration.prefix.len() > MAX_MATCH {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        let prefix = Arena::copy_from(registration.prefix).map_err(platform)?;
+        self.subscriptions().register_frame(
+            target.id(),
+            socket,
+            Registration {
+                subtype: registration.subtype,
+                prefix,
+            },
+        )
+    }
+
+    pub(super) fn subscribe_unexpected(&mut self, target: Target, socket: Socket) -> DResult<()> {
+        if target.interface.spec.role != Role::Ap {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        self.subscriptions()
+            .register_unexpected(target.id(), socket)
+    }
+
+    pub(super) fn close_socket(&mut self, socket: Socket) {
+        self.subscriptions().close_socket(socket);
+        BeaconReceivers::new(&mut self.beacons).close_socket(socket);
+        for flight in self
+            .flights
+            .iter_mut()
+            .flatten()
+            .filter(|flight| flight.issuer == socket)
+        {
+            flight.issuer_closed = true;
+        }
+    }
+
+    pub(super) fn close_interface(&mut self, id: InterfaceId) {
+        self.subscriptions().close_interface(id);
+    }
+
+    pub(super) fn close_all(&mut self) {
+        self.subscriptions.fill_with(|| Slot::EMPTY);
+        self.beacons.fill(None);
+        for flight in self.flights.iter_mut().flatten() {
+            flight.issuer_closed = true;
+        }
+    }
+
+    pub(super) fn drained(&self) -> bool {
+        self.flights.iter().all(Option::is_none)
+    }
+
+    pub(super) fn flight_pending(&self, id: InterfaceId) -> bool {
+        self.flights
+            .iter()
+            .flatten()
+            .any(|entry| entry.ticket.target.id() == id)
+    }
+
+    fn reserve(
+        &mut self,
+        net: Net,
+        target: Target,
+        issuer: Socket,
+        no_ack: bool,
+    ) -> DResult<Ticket> {
+        let slot = self
+            .flights
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(dispatch::Error::NO_SPACE)?;
+        let serial = self.next.ok_or(dispatch::Error::NO_SPACE)?;
+        self.next = serial.checked_add(1);
+        let ticket = Ticket {
+            serial,
+            target,
+            cookie: (!no_ack).then_some(serial),
+        };
+        *slot = Some(Flight {
+            ticket,
+            issuer,
+            issuer_closed: false,
+            original: None,
+            deadline_ms: None,
+            net,
+            terminal: false,
+            uncertain: None,
+        });
+        Ok(ticket)
+    }
+
+    fn send_allowed(&self, ticket: Ticket) -> bool {
+        self.flights
+            .iter()
+            .flatten()
+            .any(|flight| flight.ticket == ticket && !flight.issuer_closed)
+    }
+
+    fn record_identity(&mut self, ticket: Ticket, original: Identity) -> DResult<()> {
+        let flight = self
+            .flights
+            .iter_mut()
+            .flatten()
+            .find(|flight| flight.ticket == ticket)
+            .ok_or(dispatch::Error::STALE)?;
+        if flight.original.is_some() {
+            return Err(dispatch::Error::PROTOCOL);
+        }
+        flight.original = Some(original);
+        flight.deadline_ms = Some(crate::monitor_control::now_ms().saturating_add(STATUS_DELAY_MS));
+        Ok(())
+    }
+
+    fn cancel(&mut self, ticket: Ticket) -> DResult<()> {
+        self.take(|flight| flight.ticket == ticket && flight.uncertain.is_none())
+            .map(drop)
+    }
+
+    fn begin_completion(&mut self, retired: &htc::management::Retired) -> DResult<(Ticket, Net)> {
+        let flight = self
+            .flights
+            .iter_mut()
+            .flatten()
+            .find(|flight| {
+                !flight.terminal
+                    && flight.original == Some(retired.identity)
+                    && flight.ticket.cookie == retired.original.cookie
+            })
+            .ok_or(dispatch::Error::STALE)?;
+        flight.deadline_ms = None;
+        flight.terminal = true;
+        if flight
+            .uncertain
+            .as_mut()
+            .is_some_and(|tx| tx.complete(retired))
+        {
+            flight.uncertain = None;
+        }
+        let ticket = if flight.uncertain.is_some() {
+            Ticket {
+                cookie: None,
+                ..flight.ticket
+            }
+        } else {
+            flight.ticket
+        };
+        Ok((ticket, flight.net.clone()))
+    }
+
+    fn finish_completion(&mut self, ticket: Ticket) -> DResult<()> {
+        let flight = self
+            .flights
+            .iter_mut()
+            .find(|slot| {
+                slot.as_ref().is_some_and(|flight| {
+                    flight.ticket.serial == ticket.serial
+                        && flight.ticket.target == ticket.target
+                        && flight.terminal
+                })
+            })
+            .ok_or(dispatch::Error::STALE)?;
+        if flight
+            .as_ref()
+            .is_some_and(|flight| flight.uncertain.is_none())
+        {
+            *flight = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn retire_fenced(&mut self) -> Result {
+        // The terminal worker has already joined lower receipts. Only an
+        // uncertain upper command mapping can remain through this fence.
+        for flight in self.flights.iter_mut() {
+            if flight
+                .as_ref()
+                .is_some_and(|owner| owner.uncertain.is_some())
+            {
+                *flight = None;
+            }
+        }
+        if !self.drained() {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    fn retain_uncertain(
+        &mut self,
+        ticket: Ticket,
+        tx: KBox<wmi::Tx>,
+    ) -> core::result::Result<(), KBox<wmi::Tx>> {
+        let Some(flight) = self
+            .flights
+            .iter_mut()
+            .flatten()
+            .find(|flight| flight.ticket == ticket)
+        else {
+            return Err(tx);
+        };
+        flight.original = tx.pending_identity().or(flight.original);
+        flight.uncertain = Some(tx);
+        Ok(())
+    }
+
+    fn take(&mut self, matches: impl Fn(&Flight) -> bool) -> DResult<Flight> {
+        self.flights
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(&matches))
+            .and_then(Option::take)
+            .ok_or(dispatch::Error::STALE)
+    }
+
+    fn next_deadline(&mut self, now: u64) -> (Option<Identity>, Option<u64>) {
+        let next = self
+            .flights
+            .iter_mut()
+            .flatten()
+            .filter_map(|flight| {
+                Some((
+                    flight.deadline_ms?,
+                    flight.original?,
+                    &mut flight.deadline_ms,
+                ))
+            })
+            .min_by_key(|(deadline, _, _)| *deadline);
+        match next {
+            Some((deadline, original, pending)) if deadline <= now => {
+                *pending = None;
+                (Some(original), None)
+            }
+            Some((deadline, _, _)) => (None, Some(deadline - now)),
+            None => (None, None),
+        }
+    }
+}
+
+fn platform(error: Error) -> dispatch::Error {
+    dispatch::Error::platform(error.to_errno())
+}
+
+enum Reception {
+    Management(Delivery<CpuPacket>),
+    Unexpected {
+        interface: InterfaceId,
+        source: [u8; 6],
+        kind: replies::UnexpectedKind,
+    },
+}
+
+struct Queues {
+    rx: Fifo<Reception, Arena<Option<Reception>>>,
+    retired: Fifo<htc::management::Retired, Arena<Option<htc::management::Retired>>>,
+    orphan: Option<KBox<wmi::Tx>>,
+    sealed: bool,
+}
+
+enum Job {
+    Receive(Reception),
+    Retired(htc::management::Retired),
+    Discard(Reception),
+}
+
+#[pin_data]
+pub(in super::super) struct Route {
+    core: Core<Published, Device, Global>,
+    id: WiphyId,
+    boot: BootIdentity,
+    publisher: genl::Publisher,
+    hif: hif_start::Owner<Protocol>,
+    group: Group,
+    #[pin]
+    queues: Mutex<Queues>,
+    #[pin]
+    work: DelayedWork<Self>,
+}
+
+kernel::impl_has_delayed_work! {
+    impl HasDelayedWork<Route> for Route { self.work }
+}
+
+impl Route {
+    pub(in super::super) fn allocate(
+        core: Core<Published, Device, Global>,
+        id: WiphyId,
+        publisher: genl::Publisher,
+        hif: hif_start::Owner<Protocol>,
+        group: Group,
+    ) -> Result<Arc<Self>> {
+        let boot = hif.boot();
+        let queues = Queues {
+            rx: Fifo::new(Arena::allocate(RX_QUEUE, || None)?).map_err(|_| EINVAL)?,
+            retired: Fifo::new(Arena::allocate(mgmt_tx::MAX_PENDING, || None)?)
+                .map_err(|_| EINVAL)?,
+            orphan: None,
+            sealed: false,
+        };
+        Arc::pin_init(
+            pin_init!(Self {
+                core, id, boot, publisher, hif, group,
+                queues <- kernel::new_mutex!(queues, "wave7-management-queues"),
+                work <- DelayedWork::new(kernel::c_str!("wave7-management"),
+                    kernel::static_lock_class!(), kernel::c_str!("wave7-management-delay"),
+                    kernel::static_lock_class!()),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// The original receive owner crosses the firmware callback without
+    /// acquiring the HIF mutex or invoking netlink in the IRQ-facing path.
+    pub(in super::super) fn receive(this: &Arc<Self>, delivery: Delivery<CpuPacket>) {
+        Self::enqueue_rx(this, Reception::Management(delivery));
+    }
+
+    /// Queue the exact AP and transmitter selected by the receive owner.
+    /// Call from its process-context handoff after physical classification.
+    pub(in super::super) fn unexpected(
+        this: &Arc<Self>,
+        interface: InterfaceId,
+        source: [u8; 6],
+        kind: replies::UnexpectedKind,
+    ) {
+        Self::enqueue_rx(
+            this,
+            Reception::Unexpected {
+                interface,
+                source,
+                kind,
+            },
+        );
+    }
+
+    fn enqueue_rx(this: &Arc<Self>, frame: Reception) {
+        let mut queues = this.queues.lock();
+        if !queues.sealed && queues.rx.push(frame).is_ok() {
+            crate::irq_lock::reschedule(this.clone(), 0);
+        }
+    }
+
+    /// Terminal capacity equals the bounded original flight table.
+    pub(in super::super) fn retire(this: &Arc<Self>, retired: htc::management::Retired) -> Result {
+        let mut queues = this.queues.lock();
+        if queues.sealed {
+            return Err(ENODEV);
+        }
+        queues.retired.push(retired).map_err(|_| ENOSPC)?;
+        crate::irq_lock::reschedule(this.clone(), 0);
+        Ok(())
+    }
+
+    pub(in super::super) fn seal_join(this: &Arc<Self>) -> Result {
+        {
+            this.queues.lock().sealed = true;
+            crate::irq_lock::reschedule(this.clone(), 0);
+        }
+        crate::irq_lock::flush(&this.work);
+        let orphan = {
+            let mut queues = this.queues.lock();
+            if !queues.rx.is_empty() || !queues.retired.is_empty() {
+                return Err(EBUSY);
+            }
+            queues.orphan.take()
+        };
+        // Member calls this only after the exact physical DMA fence.
+        drop(orphan);
+        Ok(())
+    }
+
+    fn next_job(&self) -> Option<Job> {
+        let mut queues = self.queues.lock();
+        if let Some(retired) = queues.retired.pop() {
+            return Some(Job::Retired(retired));
+        }
+        if queues.sealed {
+            return queues.rx.pop().map(Job::Discard);
+        }
+        queues.rx.pop().map(Job::Receive)
+    }
+
+    fn with_admission<T>(
+        &self,
+        operation: impl FnOnce(Runtime<'_, Protocol>) -> DResult<T>,
+    ) -> DResult<Option<T>> {
+        // Request rejection is local. The paired gate treats an error in its
+        // outer result as loss of the original group's physical ownership.
+        self.group
+            .runtime(self.boot, || {
+                Ok::<_, Infallible>(
+                    self.hif
+                        .with_runtime(|runtime| Ok(operation(runtime)))
+                        .map_err(platform)
+                        .and_then(core::convert::identity),
+                )
+            })
+            .map_err(platform)?
+            .unwrap_or_else(|never| match never {})
+            .transpose()
+    }
+
+    fn process_rx(&self, delivery: &Delivery<CpuPacket>) -> DResult<()> {
+        let Event::ManagementRx {
+            radio,
+            metadata,
+            frame,
+            ..
+        } = delivery.event()
+        else {
+            return Err(dispatch::Error::PROTOCOL);
+        };
+        let frame = frame
+            .bytes(delivery.owner().as_ref())
+            .ok_or(dispatch::Error::PROTOCOL)?;
+        if frame.len() > MAX_FRAME {
+            return Ok(());
+        }
+        if Frame::parse(frame).is_ok_and(|parsed| {
+            let control = parsed.control();
+            control.frame_type() == FrameType::Management && control.subtype() == 8
+        }) {
+            return self.process_beacon(radio, metadata, frame);
+        }
+        let mut payload = Arena::allocate(frame.len() + 128, || 0).map_err(platform)?;
+        let result = self.with_admission(|runtime| {
+            self.core.live(self.id, |device, registry| {
+                device.management_rx(&runtime, registry, radio, metadata, frame, &mut payload)
+            })?
+        })?;
+        if let Some(Some((net, event))) = result {
+            self.publisher.notify(Some(&net), event, &payload)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn process_beacon(&self, radio: Radio, metadata: Metadata, frame: &[u8]) -> DResult<()> {
+        let mut receivers = [None; BEACON_SUBSCRIPTIONS];
+        let result = self.with_admission(|runtime| {
+            self.core.live(self.id, |device, registry| {
+                device.beacon_destinations(&runtime, registry, radio, metadata, &mut receivers)
+            })?
+        })?;
+        let Some(Some((net, frequency))) = result else {
+            return Ok(());
+        };
+        let mut payload = Arena::allocate(frame.len() + 128, || 0).map_err(platform)?;
+        let length = replies::BeaconRx {
+            wiphy: self.id,
+            frequency_khz: Some(frequency),
+            signal_dbm: (-127..=-1)
+                .contains(&metadata.rssi)
+                .then_some(metadata.rssi),
+            frame,
+        }
+        .encode(genl::standalone_encoding(&mut payload))?;
+        for socket in receivers.into_iter().flatten() {
+            let event = replies::Event {
+                length,
+                destination: replies::Destination::Unicast(socket),
+            };
+            // A socket may close after the snapshot. The publisher checks its
+            // original Linux incarnation before sending. Other listeners still
+            // receive their own notification even if this one has closed.
+            let _ = self.publisher.notify(Some(&net), event, &payload);
+        }
+        Ok(())
+    }
+
+    fn process_unexpected(
+        &self,
+        interface: InterfaceId,
+        source: [u8; 6],
+        kind: replies::UnexpectedKind,
+    ) -> DResult<()> {
+        let mut payload = [0; 128];
+        let event = self.core.live(self.id, |device, registry| -> DResult<_> {
+            if !device.command_open() || interface.wiphy() != self.id || !device.has_bss(interface)
+            {
+                return Ok(None);
+            }
+            registry.running(interface)?;
+            let net = device.interfaces()?.host(interface)?.net;
+            let Some(socket) = device
+                .management_mut()?
+                .subscriptions()
+                .unexpected_destination(interface, net.id())
+            else {
+                return Ok(None);
+            };
+            let interface = registry.terminal_interface(net.id(), interface)?;
+            let event = replies::UnexpectedFrame {
+                interface,
+                socket,
+                source,
+                kind,
+                link: None,
+            }
+            .event(genl::standalone_encoding(&mut payload))?;
+            Ok(Some((net, event)))
+        })??;
+        if let Some((net, event)) = event {
+            self.publisher.notify(Some(&net), event, &payload)?;
+        }
+        Ok(())
+    }
+
+    fn process_terminal(&self, retired: &htc::management::Retired) -> DResult<()> {
+        let (ticket, net, interface) = self.core.terminal(self.id, |device, registry| {
+            let (ticket, net) = match device.management_mut()?.begin_completion(retired) {
+                Ok(owner) => owner,
+                Err(_) => {
+                    device.member.fail();
+                    return Err(dispatch::Error::PROTOCOL);
+                }
+            };
+            let interface = registry.terminal_interface(net.id(), ticket.target.id());
+            Ok((ticket, net, interface))
+        })??;
+        let result =
+            self.publish_status(retired, &net, ticket.cookie, interface.map_err(Into::into));
+        self.core.terminal(self.id, |device, _| {
+            device.management_mut()?.finish_completion(ticket)?;
+            device.close_requested_bsses()
+        })??;
+        Device::wake_host(&self.core, self.id);
+        result
+    }
+
+    fn publish_status(
+        &self,
+        retired: &htc::management::Retired,
+        net: &Net,
+        cookie: Option<NonZeroU64>,
+        interface: DResult<wireless_cfg80211::inventory::InterfaceView>,
+    ) -> DResult<()> {
+        let (Some(cookie), Some(frame)) = (cookie, retired.original.status_frame()) else {
+            return Ok(());
+        };
+        if retired.status == Status::Reset {
+            // A fenced boot owns the retirement without waking a restarted MLME.
+            return Ok(());
+        }
+        let mut payload = Arena::allocate(frame.len() + 128, || 0).map_err(platform)?;
+        let event = replies::ManagementStatus {
+            interface: interface?,
+            namespace: net.id(),
+            cookie,
+            frame: Span::linear(frame),
+            acked: matches!(retired.status, Status::Acked { .. }),
+        }
+        .event(genl::standalone_encoding(&mut payload))?;
+        self.publisher.notify(Some(net), event, &payload)
+    }
+
+    fn timeout(&self) -> Option<u64> {
+        if self.queues.lock().sealed {
+            return None;
+        }
+        let (expired, next) = self
+            .core
+            .live(self.id, |device, _| {
+                device
+                    .management_mut()
+                    .map(|state| state.next_deadline(crate::monitor_control::now_ms()))
+            })
+            .ok()?
+            .ok()?;
+        if let Some(identity) = expired {
+            // Transport checks the exact allocation again. A completion
+            // that raced this pass already removed that lower owner.
+            let _ = self.hif.with_runtime(|runtime| {
+                let _ = runtime.controller.management_timeout(identity);
+                Ok(())
+            });
+            return Some(0);
+        }
+        next
+    }
+}
+
+impl WorkItem for Route {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        while let Some(job) = this.next_job() {
+            let result = match job {
+                Job::Receive(Reception::Management(delivery)) => this.process_rx(&delivery),
+                Job::Receive(Reception::Unexpected {
+                    interface,
+                    source,
+                    kind,
+                }) => this.process_unexpected(interface, source, kind),
+                Job::Retired(retired) => this.process_terminal(&retired),
+                Job::Discard(delivery) => {
+                    drop(delivery);
+                    Ok(())
+                }
+            };
+            if let Err(error) = result
+                && !matches!(
+                    error,
+                    dispatch::Error::STALE | dispatch::Error::NO_DEVICE | dispatch::Error::DOWN
+                )
+            {
+                pr_debug!("Wave7 management event delivery: {:?}\n", error);
+            }
+        }
+        if let Some(delay) = this.timeout() {
+            let queues = this.queues.lock();
+            if !queues.sealed && queues.rx.is_empty() && queues.retired.is_empty() {
+                crate::irq_lock::reschedule(
+                    this.clone(),
+                    kernel::time::msecs_to_jiffies(u32::try_from(delay).unwrap_or(u32::MAX)),
+                );
+            }
+        }
+    }
+}
+
+impl Device {
+    pub(super) fn management_mut(&mut self) -> DResult<&mut State> {
+        self.management
+            .as_deref_mut()
+            .ok_or(dispatch::Error::NO_DEVICE)
+    }
+
+    fn beacon_destinations(
+        &mut self,
+        runtime: &Runtime<'_, Protocol>,
+        registry: &Registry<'_, Published>,
+        radio: Radio,
+        metadata: Metadata,
+        receivers: &mut [Option<Socket>; BEACON_SUBSCRIPTIONS],
+    ) -> DResult<Option<(Net, u32)>> {
+        if !self.command_open()
+            || radio.boot != self.member.boot()
+            || metadata.pdev != radio.firmware_pdev
+            || !metadata.status.clean()
+            || !runtime
+                .controller
+                .radio_ready()
+                .is_ok_and(|ready| ready.is_some_and(|ready| ready.radio() == radio))
+        {
+            return Ok(None);
+        }
+        let id = self.id.ok_or(dispatch::Error::NO_DEVICE)?;
+        let net = self.interfaces()?.net().clone();
+        registry.profile(net.id(), id)?;
+        let frequency = self
+            .profile
+            .bands()
+            .flat_map(|band| band.channels())
+            .find_map(|channel| {
+                let frequency = channel.frequency_khz()?;
+                let observed = if metadata.frequency == 0 {
+                    metadata.channel == u32::from(channel.number)
+                } else {
+                    metadata.frequency.checked_mul(1000) == Some(frequency)
+                };
+                observed.then_some(frequency)
+            });
+        let Some(frequency) = frequency else {
+            return Ok(None);
+        };
+        let state = self.management_mut()?;
+        let owner = BeaconReceivers::new(&mut state.beacons);
+        for (slot, socket) in receivers.iter_mut().zip(owner.sockets(net.id())) {
+            *slot = Some(socket);
+        }
+        Ok(receivers[0].is_some().then_some((net, frequency)))
+    }
+
+    fn management_rx(
+        &mut self,
+        runtime: &Runtime<'_, Protocol>,
+        registry: &mut Registry<'_, Published>,
+        radio: Radio,
+        metadata: Metadata,
+        bytes: &[u8],
+        output: &mut [u8],
+    ) -> DResult<Option<(Net, replies::Event)>> {
+        if !self.command_open() || radio.boot != self.member.boot() {
+            return Ok(None);
+        }
+        let frame = Frame::parse(bytes).map_err(|_| dispatch::Error::INVALID)?;
+        let header = Header::parse(frame).map_err(|_| dispatch::Error::INVALID)?;
+        let mutating = self.peer_mutation_interface();
+        let state = self
+            .management
+            .as_deref_mut()
+            .ok_or(dispatch::Error::NO_DEVICE)?;
+        let data = self.data.as_deref_mut().ok_or(dispatch::Error::NO_DEVICE)?;
+        let (bsses, peers, rf) = data.management_parts()?;
+        let (_, mut rf) = rf.owner().map_err(platform)?;
+        let firmware = &*self.firmware;
+        for bss in bsses.iter().flatten().filter(|bss| {
+            !bss.closed() && bss.target().radio == radio && mutating != Some(bss.id())
+        }) {
+            let Some(host) = bss.host() else { continue };
+            if registry.running(bss.id()).is_err() {
+                continue;
+            }
+            let Ok(ap) = bss.ap() else { continue };
+            let mut authority = crate::ap_control::Authority {
+                registry,
+                rf: &mut rf,
+                firmware,
+            };
+            let Ok(grant) = ap.data_grant(runtime, &mut authority) else {
+                continue;
+            };
+            let Some(frequency_khz) = grant.request.channel.primary().frequency_khz() else {
+                continue;
+            };
+            let peer = peers.iter_mut().flatten().find(|peer| {
+                peer.control.target() == bss.target()
+                    && peer.control.address() == header.addresses.transmitter
+            });
+            let mut plain = None;
+            let Ok(Some(bytes)) = receive_frame(
+                ap,
+                runtime,
+                &mut authority,
+                peer,
+                radio,
+                metadata,
+                bytes,
+                &mut plain,
+            ) else {
+                continue;
+            };
+            let parsed = Frame::parse(bytes).map_err(|_| dispatch::Error::PROTOCOL)?;
+            let Some(socket) =
+                state
+                    .subscriptions()
+                    .frame_destination(bss.id(), host.net.id(), parsed)
+            else {
+                continue;
+            };
+            let interface = registry.terminal_interface(host.net.id(), bss.id())?;
+            let event = replies::ManagementRx {
+                interface,
+                socket,
+                frequency_khz,
+                signal_dbm: (-127..=-1)
+                    .contains(&metadata.rssi)
+                    .then_some(metadata.rssi),
+                flags: 0,
+                link: None,
+                frame: bytes,
+            }
+            .event(genl::standalone_encoding(output))?;
+            return Ok(Some((host.net.clone(), event)));
+        }
+        Ok(None)
+    }
+}
+
+fn receive_frame<'a>(
+    ap: &crate::wave7_control::Ap,
+    runtime: &Runtime<'_, Protocol>,
+    authority: &mut crate::ap_control::Authority<
+        '_,
+        '_,
+        '_,
+        Published,
+        crate::regulatory_control::NativePolicy,
+    >,
+    peer: Option<&mut KBox<super::ap::Remote>>,
+    radio: Radio,
+    metadata: Metadata,
+    bytes: &'a [u8],
+    plain: &'a mut Option<Arena<u8>>,
+) -> DResult<Option<&'a [u8]>> {
+    let Some(peer) = peer.map(|peer| &mut **peer) else {
+        return Ok(ap
+            .unassociated(runtime, authority, radio, metadata, bytes)
+            .ok()
+            .map(|admitted| admitted.frame));
+    };
+    if let Ok(admitted) = peer
+        .control
+        .initial_receive(ap, runtime, authority, radio, metadata, bytes)
+    {
+        return Ok(Some(admitted.frame));
+    }
+    let Some(data) = peer.data.as_deref_mut() else {
+        return Ok(None);
+    };
+    // Probe and initial authentication frames borrow the original RX
+    // packet. Allocate plaintext storage only for an associated peer,
+    // before authentication can advance its replay window.
+    let plain = plain.insert(Arena::allocate(bytes.len(), || 0).map_err(platform)?);
+    let keys = data.keys_mut()?;
+    let request_size = (0..4)
+        .filter_map(|index| {
+            let epoch = keys.epoch(index)?;
+            keys.material(epoch.identity())
+                .ok()
+                .map(crate::crypto::Key::request_size)
+        })
+        .max()
+        .unwrap_or_default();
+    let workspace = crate::crypto::Workspace::new(request_size, 8).map_err(platform)?;
+    let mut crypto = wireless_mac80211::crypto::Engine::new(workspace);
+    let mut scratch = Arena::allocate(bytes.len(), || 0).map_err(platform)?;
+    let Ok(result) = peer.control.admit_management(
+        ap,
+        runtime,
+        authority,
+        radio,
+        metadata,
+        bytes,
+        keys,
+        &mut crypto,
+        &mut scratch,
+    ) else {
+        return Ok(None);
+    };
+    result
+        .admitted()
+        .copy_frame(plain)
+        .map(Some)
+        .ok_or(dispatch::Error::PROTOCOL)
+}
+
+use crate::wave7_control::management as wmi;
+
+struct Packet {
+    frame: Arena<u8>,
+    frequency_khz: Option<u32>,
+    duration_ms: Option<u32>,
+    no_ack: bool,
+}
+
+impl Packet {
+    fn new(frame: FrameTx<'_>) -> DResult<Self> {
+        if frame.link.is_some()
+            || frame.offchannel
+            || frame.duration_ms.is_some_and(|duration| duration != 0)
+        {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        let parsed = Frame::parse(frame.frame).map_err(|_| dispatch::Error::INVALID)?;
+        if frame.frame.len() > MAX_FRAME
+            || !Subtype::from_frame(parsed).is_some_and(|value| value.in_mask(AP_TYPES.tx))
+        {
+            return Err(dispatch::Error::INVALID);
+        }
+        Ok(Self {
+            frame: Arena::copy_from(frame.frame).map_err(platform)?,
+            frequency_khz: frame.frequency_khz,
+            duration_ms: frame.duration_ms,
+            no_ack: frame.no_ack,
+        })
+    }
+
+    fn request(&self) -> FrameTx<'_> {
+        FrameTx {
+            frame: &self.frame,
+            frequency_khz: self.frequency_khz,
+            duration_ms: self.duration_ms,
+            no_ack: self.no_ack,
+            offchannel: false,
+            link: None,
+        }
+    }
+
+    fn receiver(&self) -> DResult<[u8; 6]> {
+        Frame::parse(&self.frame)
+            .ok()
+            .and_then(Frame::addresses)
+            .map(|addresses| addresses.receiver)
+            .ok_or(dispatch::Error::INVALID)
+    }
+}
+
+pub(crate) struct FrameWork {
+    route: Arc<Route>,
+    ticket: Ticket,
+    packet: Packet,
+}
+
+impl FrameWork {
+    pub(super) fn execute(self) -> DResult<Response> {
+        let response = self
+            .route
+            .with_admission(|runtime| self.run(&runtime))
+            .and_then(|result| result.ok_or(dispatch::Error::BUSY));
+        if response.is_err() {
+            let _ = self.route.core.terminal(self.route.id, |device, _| {
+                device.management_mut()?.cancel(self.ticket)?;
+                device.close_requested_bsses()
+            });
+            Device::wake_host(&self.route.core, self.route.id);
+        }
+        crate::irq_lock::reschedule(self.route.clone(), 0);
+        response
+    }
+
+    #[inline(never)]
+    fn run(&self, runtime: &Runtime<'_, Protocol>) -> DResult<Response> {
+        if self.route.queues.lock().orphan.is_some() {
+            return Err(dispatch::Error::DOWN);
+        }
+        let receiver = self.packet.receiver()?;
+        // Allocate before admission and any irreversible key epoch/PN use.
+        // Cancellation and terminal error handoffs move a single pointer.
+        let storage = KBox::new_uninit(GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+        let mut tx = self.route.core.live(self.route.id, |device, registry| {
+            device.management_tx(
+                runtime,
+                registry,
+                self.ticket,
+                self.packet.request(),
+                receiver,
+                storage,
+            )
+        })??;
+        match self.submit(runtime, &mut tx, receiver) {
+            Ok(()) => Ok(self
+                .ticket
+                .cookie
+                .map_or(Response::Ack, Response::FrameCookie)),
+            Err(error) => {
+                if let Err(failure) = tx.cancel(runtime) {
+                    // The original lower reservation and its command
+                    // mappings remain retained until the hardware fence.
+                    pr_err!(
+                        "Wave7 cannot cancel management preparation: {:?}\n",
+                        failure
+                    );
+                    let result =
+                        self.route
+                            .core
+                            .terminal_owned(self.route.id, tx, |device, _, tx| {
+                                device.member.fail();
+                                match device.management_mut() {
+                                    Ok(state) => state.retain_uncertain(self.ticket, tx),
+                                    Err(_) => Err(tx),
+                                }
+                            });
+                    if let Err(tx) = result.unwrap_or_else(|(_, tx)| Err(tx)) {
+                        // This handoff is serialized by the paired runtime
+                        // gate. A retained orphan blocks the next entrant.
+                        pr_err!("Wave7 lost the original management flight before fencing\n");
+                        self.route.queues.lock().orphan = Some(tx);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn submit(
+        &self,
+        runtime: &Runtime<'_, Protocol>,
+        tx: &mut wmi::Tx,
+        receiver: [u8; 6],
+    ) -> DResult<()> {
+        if tx.prepare_packet(runtime).map_err(control_error)? != wmi::Progress::Again {
+            return Err(dispatch::Error::BUSY);
+        }
+        let identity = tx.pending_identity().ok_or(dispatch::Error::PROTOCOL)?;
+        self.route.core.live(self.route.id, |device, registry| {
+            device.management_recheck(runtime, registry, self.ticket, tx, receiver)?;
+            device
+                .management_mut()?
+                .record_identity(self.ticket, identity)
+        })??;
+        // The paired runtime gate and HIF remain held across this final
+        // physical handoff. No Core lock reaches the HIF send.
+        match tx.publish_prepared(runtime).map_err(control_error)? {
+            wmi::Progress::Response {
+                identity: accepted, ..
+            } if accepted == identity => Ok(()),
+            wmi::Progress::Wait => Err(dispatch::Error::BUSY),
+            _ => Err(dispatch::Error::PROTOCOL),
+        }
+    }
+}
+
+fn control_error(error: wmi::Error) -> dispatch::Error {
+    use wireless_ath12k::mgmt_tx::ap::Error as Policy;
+    match error {
+        wmi::Error::Kernel(error) => platform(error),
+        wmi::Error::Route(error) => super::data::projection_failure(error).dispatch(),
+        wmi::Error::Policy(Policy::Routing) => dispatch::Error::UNSUPPORTED,
+        wmi::Error::Policy(Policy::Peer | Policy::Protection | Policy::Key(_) | Policy::Bip(_)) => {
+            dispatch::Error::PERMISSION
+        }
+        wmi::Error::Policy(_) => dispatch::Error::INVALID,
+        wmi::Error::Transport(_) => dispatch::Error::PROTOCOL,
+    }
+}
+
+impl Device {
+    pub(super) fn reserve_management(
+        &mut self,
+        target: Target,
+        issuer: Socket,
+        frame: FrameTx<'_>,
+    ) -> DResult<FrameWork> {
+        if target.interface.spec.role != Role::Ap || !self.has_bss(target.id()) {
+            return Err(dispatch::Error::DOWN);
+        }
+        let packet = Packet::new(frame)?;
+        let route = self.member.management().ok_or(dispatch::Error::NO_DEVICE)?;
+        let net = self.interfaces()?.host(target.id())?.net;
+        if issuer.namespace != net.id() {
+            return Err(dispatch::Error::STALE);
+        }
+        let ticket = self
+            .management_mut()?
+            .reserve(net, target, issuer, packet.no_ack)?;
+        Ok(FrameWork {
+            route,
+            ticket,
+            packet,
+        })
+    }
+
+    fn check_management(&self, registry: &Registry<'_, Published>, ticket: Ticket) -> DResult<()> {
+        if !self.command_open() || self.id != Some(ticket.target.id().wiphy()) {
+            return Err(dispatch::Error::DOWN);
+        }
+        if Some(registry.running(ticket.target.id())?) != ticket.target.activation
+            || !self
+                .management
+                .as_deref()
+                .is_some_and(|state| state.send_allowed(ticket))
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn management_tx(
+        &mut self,
+        runtime: &Runtime<'_, Protocol>,
+        registry: &mut Registry<'_, Published>,
+        ticket: Ticket,
+        request: FrameTx<'_>,
+        receiver: [u8; 6],
+        storage: KBox<core::mem::MaybeUninit<wmi::Tx>>,
+    ) -> DResult<KBox<wmi::Tx>> {
+        self.check_management(registry, ticket)?;
+        let data = self.data.as_deref_mut().ok_or(dispatch::Error::DOWN)?;
+        let (bsses, peers, rf) = data.management_parts()?;
+        let bss = bsses
+            .iter_mut()
+            .flatten()
+            .find(|bss| bss.id() == ticket.target.id() && !bss.closed())
+            .ok_or(dispatch::Error::DOWN)?;
+        let target = bss.target();
+        let ap = bss
+            .ap_mut()
+            .map_err(|error| super::data::projection_failure(error).dispatch())?;
+        let peer = peers
+            .iter_mut()
+            .flatten()
+            .find(|peer| peer.control.target() == target && peer.control.address() == receiver);
+        let (_, mut rf) = rf.owner().map_err(platform)?;
+        let mut authority = crate::ap_control::Authority {
+            registry,
+            rf: &mut rf,
+            firmware: &*self.firmware,
+        };
+        let request = ap
+            .management_tx(
+                runtime,
+                &mut authority,
+                request,
+                peer.as_ref().map(|peer| &peer.control),
+                ticket.cookie,
+            )
+            .map_err(control_error)?;
+        use wireless_ath12k::mgmt_tx::ap::Protection;
+        let tx = match request.protection() {
+            Protection::Clear => request.clear(),
+            Protection::Integrity(_) => request.integrity_packet(ap),
+            Protection::Firmware(_) => {
+                let owner = peer
+                    .and_then(|peer| peer.data.as_deref_mut())
+                    .ok_or(dispatch::Error::DOWN)?;
+                let epoch = owner
+                    .peer()?
+                    .selected_key()
+                    .ok_or(dispatch::Error::PERMISSION)?;
+                request.firmware(owner.keys_mut()?, epoch)
+            }
+        }
+        .map_err(control_error)?;
+        Ok(storage.write(tx))
+    }
+
+    #[inline(never)]
+    fn management_recheck(
+        &mut self,
+        runtime: &Runtime<'_, Protocol>,
+        registry: &mut Registry<'_, Published>,
+        ticket: Ticket,
+        tx: &wmi::Tx,
+        receiver: [u8; 6],
+    ) -> DResult<()> {
+        self.check_management(registry, ticket)?;
+        let data = self.data.as_deref_mut().ok_or(dispatch::Error::DOWN)?;
+        let (bsses, peers, rf) = data.management_parts()?;
+        let bss = bsses
+            .iter()
+            .flatten()
+            .find(|bss| bss.id() == ticket.target.id() && !bss.closed())
+            .ok_or(dispatch::Error::DOWN)?;
+        let target = bss.target();
+        let ap = bss
+            .ap()
+            .map_err(|error| super::data::projection_failure(error).dispatch())?;
+        let peer = peers
+            .iter()
+            .flatten()
+            .find(|peer| peer.control.target() == target && peer.control.address() == receiver);
+        let key = if tx.needs_firmware_key() {
+            let owner = peer
+                .and_then(|peer| peer.data.as_deref())
+                .ok_or(dispatch::Error::DOWN)?;
+            wmi::KeyCheck::Firmware(&**owner.peer()?.keys())
+        } else if tx.needs_integrity_key() {
+            wmi::KeyCheck::Integrity
+        } else {
+            wmi::KeyCheck::Clear
+        };
+        let (_, mut rf) = rf.owner().map_err(platform)?;
+        let mut authority = crate::ap_control::Authority {
+            registry,
+            rf: &mut rf,
+            firmware: &*self.firmware,
+        };
+        tx.recheck(
+            ap,
+            runtime,
+            &mut authority,
+            peer.map(|peer| &peer.control),
+            key,
+        )
+        .map_err(control_error)
+    }
+}

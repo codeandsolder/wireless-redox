@@ -837,3 +837,62 @@ fn partner_ingress_before_source_doorbell_cannot_satisfy_timer() -> Result<(), S
     check(slot.observe_routed(ticket, &authority, late, None))?;
     Ok(())
 }
+
+#[test]
+fn radar_does_not_revive_reserved_broadcast_mapping() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_owner::{Error, IoError},
+        regulatory::Error as RegError,
+    };
+    let (mut transport, endpoint, target) = runtime(true)?;
+    let (mut authority, mut slot, prepared, bytes) = transaction(&transport, target)?;
+    let payload = &bytes[..prepared.bytes];
+    let available = transport.available(endpoint);
+    let before = authority.advertisement();
+    check(transport.arm_broadcast_ttlm(&mut slot, prepared.ticket, target))?;
+    let (head, tail) = beacon_bytes()?;
+    let views = [beacon_view(target, &head, &tail)?];
+    let proof = check(slot.qualify_beacons(prepared.ticket, &views))?;
+    let reservation =
+        check(transport.prepare_broadcast_ttlm(&mut slot, prepared.ticket, payload, &proof))?;
+    let mut pending = Some(map(&slot, reservation, payload)?);
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut ring = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let heads = head_count(&backend);
+    let receipt = regulatory_fixture::radar(&mut transport, endpoint)?;
+    for (resolved, expected) in [(false, RegError::NotProgrammed), (true, RegError::Stale)] {
+        if resolved {
+            check(transport.complete_radar(receipt))?;
+        }
+        assert_eq!(
+            ring.submit_broadcast_ttlm(
+                HTC_PIPE,
+                &mut transport,
+                &mut pending,
+                &mut slot,
+                &mut authority,
+                broadcast_ttlm::PublicationEvidence {
+                    beacons: &proof,
+                    partners: &[]
+                }
+            ),
+            Err(IoError::Owner(Error::Transport(
+                transport::Error::RegulatoryState(expected)
+            )))
+        );
+        assert!(pending.is_some());
+        assert_eq!(head_count(&backend), heads);
+        assert_eq!(authority.advertisement(), before);
+    }
+    let buffer = check(BroadcastSend::cancel(&mut pending, |reservation| {
+        transport.cancel_broadcast_ttlm(&mut slot, reservation)
+    }))?;
+    assert_eq!(buffer.into_owner(), 19);
+    assert_eq!(transport.available(endpoint), available);
+    Ok(())
+}

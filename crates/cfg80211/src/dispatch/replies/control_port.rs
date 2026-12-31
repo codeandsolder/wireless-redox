@@ -2,7 +2,7 @@
 //! Native control-port RX and TX status ABI. Linux nl80211.c:
 //! `__nl80211_rx_control_port` and `nl80211_frame_tx_status`.
 
-use super::{Destination, Encoding, Error, Event, Multicast, Result, Socket, identity, message};
+use super::{Destination, Encoding, Error, Event, Result, Socket, identity, message};
 use crate::{
     inventory::{InterfaceView, Namespace},
     nl80211::{Error as WireError, uapi as u},
@@ -81,24 +81,14 @@ impl ControlStatus<'_> {
     /// # Errors
     /// Insufficient output.
     pub fn event(&self, output: Encoding<'_>) -> Result<Event> {
-        let align = output.align64;
-        let length = message(output, u::NL80211_CMD_CONTROL_PORT_FRAME_TX_STATUS, |a| {
-            identity(a, self.interface, align)?;
-            a.push_span(u::NL80211_ATTR_FRAME, self.frame)?;
-            a.u64(
-                u::NL80211_ATTR_COOKIE,
-                self.cookie.get(),
-                u::NL80211_ATTR_PAD,
-                align,
-            )?;
-            if self.acked {
-                a.flag(u::NL80211_ATTR_ACK)?;
-            }
-            Ok(())
-        })?;
-        Ok(Event {
-            length,
-            destination: Destination::Multicast(self.namespace, Multicast::Mlme),
-        })
+        super::management::frame_status(
+            u::NL80211_CMD_CONTROL_PORT_FRAME_TX_STATUS,
+            self.interface,
+            self.namespace,
+            self.cookie,
+            self.frame,
+            self.acked,
+            output,
+        )
     }
 }

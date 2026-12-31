@@ -11,6 +11,7 @@ mod attributes;
 pub mod bss;
 pub mod dfs;
 pub mod keys;
+pub mod management;
 pub mod operations;
 pub mod owners;
 pub mod replies;
@@ -69,6 +70,8 @@ impl Error {
     pub const DOWN: Self = Self::new(-100);
     /// Requested object does not exist.
     pub const NO_ENTRY: Self = Self::new(-2);
+    /// Live private operation must be freshly prepared.
+    pub const AGAIN: Self = Self::new(-11);
     /// Resource/operation busy.
     pub const BUSY: Self = Self::new(-16);
     /// Operation already completed or running.
@@ -309,9 +312,22 @@ pub trait Policy {
     fn supports(&self, wiphy: Option<WiphyId>, command: u8) -> bool;
     /// Limits obtained from the exact published profile.
     fn limits(&self, wiphy: WiphyId) -> Limits<'_>;
+    /// Whether this wiphy owns its regulatory domain, even before a domain
+    /// is available for a scoped `GET_REG`.
+    fn self_managed_regulatory(&self, _: WiphyId) -> bool {
+        false
+    }
     /// Optional actual available TX/RX antenna masks. Unknown hardware
     /// capability is not advertised as a fabricated mask.
     fn antenna_masks(&self, _: WiphyId) -> Option<replies::AntennaMasks> {
+        None
+    }
+    /// Management frame types implemented for this interface role.
+    fn management_types(
+        &self,
+        _: WiphyId,
+        _: inventory::capability::Role,
+    ) -> Option<management::Types> {
         None
     }
     /// Actual qualified metadata for the exact physical member.

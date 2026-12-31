@@ -171,12 +171,22 @@ fn actual_boot_and_pipe_routing_preserves_pending_control_and_credits() -> Resul
             firmware_pdev: 42
         }
     );
-    let event = Inbound::Radar {
-        observation: Observation {
-            radio,
-            radar: RADAR,
-        },
-        poll_tx_pipe: 3,
+    let receipt = |event| match event {
+        Inbound::Radar {
+            observation,
+            receipt,
+            poll_tx_pipe: 3,
+        } => {
+            assert_eq!(
+                observation,
+                Observation {
+                    radio,
+                    radar: RADAR
+                }
+            );
+            Ok(receipt)
+        }
+        _ => Err("expected original radar observation".to_owned()),
     };
     let frame = with_credit(endpoint, &REPORT, 2)?;
     let available = transport.available(endpoint);
@@ -191,33 +201,62 @@ fn actual_boot_and_pipe_routing_preserves_pending_control_and_credits() -> Resul
     assert_eq!(transport.available(endpoint), available);
     let pending = check(transport.prepare_htt_version(MetadataVersion::V2))?;
     assert_eq!(transport.control_phase(), ControlPhase::Prepared);
-    assert_eq!(check(transport.receive(BOOT, 2, &frame, None))?, event);
+    let first = receipt(check(transport.receive(BOOT, 2, &frame, None))?)?;
+    assert!(transport.radar_pending());
     assert_eq!(transport.available(endpoint), available + 2);
     assert_eq!(transport.control_phase(), ControlPhase::Prepared);
     check(transport.published(pending.into_reservation(), None))?;
     assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
     let frame = wmi_fixture::htc_event(endpoint, &REPORT)?;
-    assert_eq!(check(transport.receive(BOOT, 2, &frame, None))?, event);
+    let second = receipt(check(transport.receive(BOOT, 2, &frame, None))?)?;
+    assert!(first.serial() < second.serial());
+    assert_eq!(
+        transport.complete_radar(second),
+        Err(transport::Error::Radar(wmi_dfs::Error::Receipt))
+    );
+    check(transport.complete_radar(first))?;
+    assert!(transport.radar_pending());
+    assert_eq!(
+        transport.complete_radar(first),
+        Err(transport::Error::Radar(wmi_dfs::Error::Receipt))
+    );
     assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
     check(transport.receive(BOOT, 5, &[0, 0, 3, 0], None))?;
     assert_eq!(transport.control_phase(), ControlPhase::Running);
-    assert_eq!(check(transport.receive(BOOT, 2, &frame, None))?, event);
+    let third = receipt(check(transport.receive(BOOT, 2, &frame, None))?)?;
+    check(transport.complete_radar(second))?;
+    assert!(transport.radar_pending());
     let (mut other, endpoint) = acknowledged(OLD_BOOT)?;
     let frame = wmi_fixture::htc_event(endpoint, &REPORT)?;
     let other_radio = Radio {
         boot: OLD_BOOT,
         firmware_pdev: 42,
     };
+    let Inbound::Radar {
+        observation,
+        receipt: other_receipt,
+        poll_tx_pipe: 3,
+    } = check(other.receive(OLD_BOOT, 2, &frame, None))?
+    else {
+        return Err("other radar".into());
+    };
     assert_eq!(
-        check(other.receive(OLD_BOOT, 2, &frame, None))?,
-        Inbound::Radar {
-            observation: Observation {
-                radio: other_radio,
-                radar: RADAR
-            },
-            poll_tx_pipe: 3
+        observation,
+        Observation {
+            radio: other_radio,
+            radar: RADAR
         }
     );
+    assert_eq!(
+        transport.complete_radar(other_receipt),
+        Err(transport::Error::Radar(wmi_dfs::Error::Receipt))
+    );
+    assert!(transport.radar_pending());
+    check(transport.complete_radar(third))?;
+    assert!(!transport.radar_pending());
+    assert!(other.radar_pending());
+    check(other.complete_radar(other_receipt))?;
+    assert!(!other.radar_pending());
     Ok(())
 }
 

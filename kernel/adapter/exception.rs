@@ -50,6 +50,42 @@ impl LinkReturnRing {
         })
     }
 
+    /// Disable the original source ring without altering packet ownership.
+    pub(super) fn disable_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mapping: &ce::Mapping,
+    ) -> Result<u64> {
+        if permit.setup().boot() != self.boot {
+            return Err(EINVAL);
+        }
+        self.ring
+            .as_mut()
+            .ok_or(EINVAL)?
+            .disable_for_recovery(permit, mapping)
+            .map_err(super::datapath::recovery_access_error)
+    }
+
+    /// Rebuild the original ring after both members' descriptor owners
+    /// have reconciled and every original UMAC ring has settled.
+    pub(super) fn restore_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> Result {
+        if permit.setup().boot() != self.boot {
+            return Err(EINVAL);
+        }
+        let progress = self
+            .ring
+            .as_mut()
+            .ok_or(EINVAL)?
+            .restore_for_recovery(permit, group_ready_ns, mapping)
+            .map_err(super::datapath::recovery_access_error)?;
+        super::datapath::recovery_restored(progress)
+    }
+
     pub(super) fn publish(
         &mut self,
         idle: &mut ce::IdleBanks,
@@ -202,6 +238,35 @@ impl Handler {
         self.growth = None;
         // Pending ReturnRequest values contain numeric identities only.
         // They are dropped with this retired Handler, never re-published.
+    }
+
+    /// Join the original partial traversal and return queue before
+    /// rebuilding the retained coherent banks. Preserve the reusable
+    /// traversal scratch and dispose only already-transferred RX pages.
+    ///
+    /// # Safety
+    /// Both members' producers are excluded, old packet references are
+    /// reconciled, and reclaim joins the exact original bank claim
+    /// without publication.
+    pub(crate) unsafe fn reconcile_for_recovery(
+        &mut self,
+        mut reclaim: impl FnMut(&rx_link::Claim) -> Result<rx_link::Reclaimed>,
+    ) -> Result {
+        fn recovery_error(error: rx_link::RecoveryError<Error>) -> Error {
+            match error {
+                rx_link::RecoveryError::Storage | rx_link::RecoveryError::Identity => EINVAL,
+                rx_link::RecoveryError::Claim(error) => error,
+            }
+        }
+        self.returns
+            .reconcile_for_recovery(&mut reclaim)
+            .map_err(recovery_error)?;
+        Chain::reconcile_for_recovery(&mut self.chain, &mut self.spare, reclaim)
+            .map_err(recovery_error)?;
+        self.packets.as_mut_slice().fill_with(|| None);
+        self.phase = Phase::Reading;
+        self.growth = None;
+        Ok(())
     }
 
     fn fail<T>(&mut self) -> Result<T> {

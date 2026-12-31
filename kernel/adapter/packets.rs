@@ -249,6 +249,136 @@ impl Rx {
         Ok(self.refill.as_ref().ok_or(EINVAL)?.geometry().capacity())
     }
 
+    fn recovery_deadline(permit: &wireless_ath12k::htt::umac_recovery::StagePermit) -> Result {
+        use kernel::time::{ClockSource, Monotonic};
+        let now = u64::try_from(Monotonic::ktime_get()).map_err(|_| EOVERFLOW)?;
+        if now >= permit.deadline_ns() {
+            Err(ETIMEDOUT)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Retain the original common RXDMA pages and cookies. Recycle only
+    /// surplus and reinjected owners, outside the original cookie lock.
+    ///
+    /// # Safety
+    /// Both original firmware/external producers must be excluded and
+    /// both upper packet/reference inventories joined for this permit.
+    #[inline(never)]
+    pub(crate) unsafe fn reconcile_refill(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result {
+        if self.boot != permit.setup().boot()
+            || self.retired
+            || self.scratch.iter().any(Option::is_some)
+        {
+            return Err(EINVAL);
+        }
+        let capacity = self.capacity()?;
+        loop {
+            Self::recovery_deadline(permit)?;
+            let scratch = self.scratch.as_mut_slice();
+            let result = self
+                .claims
+                .with(|slots| slots.reconcile_refill(permit, capacity, 256, scratch));
+            for owner in scratch {
+                // Both original producer domains and old packet references
+                // have been reconciled. Never run mapping cleanup locked.
+                drop(owner.take());
+            }
+            if result?.map_err(|_| EIO)? {
+                return Self::recovery_deadline(permit);
+            }
+        }
+    }
+
+    fn verify_recovery_refill(&mut self, posted: u32) -> Result {
+        let ring = self.refill.as_mut().ok_or(EINVAL)?;
+        if ring.refresh().map_err(|_| EIO)? != 0
+            || ring.outstanding() != posted
+            || ring.consumed() != 0
+            || ring.staged() != 0
+        {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
+    /// Republish original retained RX owners, then bring the same ring to
+    /// the vendor minimum fill level using the ordinary allocator.
+    ///
+    /// # Safety
+    /// Both original physical ring namespaces have been restored, all
+    /// old references reconciled and every producer remains excluded.
+    #[inline(never)]
+    pub(crate) unsafe fn repopulate_refill(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result<u32> {
+        if self.boot != permit.setup().boot() || self.retired {
+            return Err(EINVAL);
+        }
+        let capacity = self.capacity()?;
+        let mut posted = loop {
+            Self::recovery_deadline(permit)?;
+            let ring = self.refill.as_mut().ok_or(EINVAL)?;
+            match self
+                .claims
+                .with(|slots| {
+                    slots.repost_refill(permit, ring, 256, |io, slot, wire| io.write(slot, 0, wire))
+                })?
+                .map_err(|_| EIO)?
+            {
+                rx_owner::Repost::More => {}
+                rx_owner::Repost::Complete(count) => break count,
+            }
+        };
+        self.verify_recovery_refill(posted)?;
+        let minimum = ((capacity + 1) / 3).saturating_sub(1);
+        while posted < minimum {
+            Self::recovery_deadline(permit)?;
+            let result = self.refill((minimum - posted).min(BATCH as u32))?;
+            posted = posted.checked_add(result.posted).ok_or(EOVERFLOW)?;
+            if let Some(error) = result.blocked {
+                return Err(error);
+            }
+            if result.posted == 0 {
+                return Err(EIO);
+            }
+            self.verify_recovery_refill(posted)?;
+        }
+        Self::recovery_deadline(permit)?;
+        Ok(posted)
+    }
+
+    /// Reconstruct the retained common RXDMA ring, preserving all packet
+    /// and page-pool owners for the paired repopulation stage.
+    ///
+    /// # Safety
+    /// Original firmware/external producers must be excluded and all old
+    /// packet ownership reconciled for both members of this permit.
+    #[inline(never)]
+    pub(crate) unsafe fn restore_for_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        group_ready_ns: u64,
+        mapping: &ce::Mapping,
+    ) -> Result {
+        if self.boot != permit.setup().boot()
+            || self.retired
+            || self.scratch.iter().any(Option::is_some)
+        {
+            return Err(EINVAL);
+        }
+        let ring = self.refill.as_mut().ok_or(EINVAL)?;
+        // SAFETY: the caller holds the paired reconciliation barrier.
+        let progress = unsafe { ce::restore_refill(ring, permit, group_ready_ns, mapping) }
+            .map_err(super::datapath::recovery_access_error)?;
+        super::datapath::recovery_restored(progress)
+    }
+
     /// Report every successful publication even when a later allocation,
     /// pointer refresh or descriptor write fails in the same service pass.
     #[inline(never)]
@@ -556,12 +686,41 @@ impl<T> Tx<T> {
         Ok(retired)
     }
 
-    pub(crate) fn drain(&mut self, proof: &Quiesced, mut retire: impl FnMut(T)) -> Result {
+    /// Bounded transfer from the original four native TCL cookie pools.
+    /// The caller owns the paired hardware exclusion and joined admission.
+    pub(super) fn reconcile_recovery(
+        &mut self,
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+        mut retire: impl FnMut(T) -> core::result::Result<(), T>,
+    ) -> Result<bool> {
+        if permit.setup().boot() != self.boot() {
+            return Err(EINVAL);
+        }
+        for pool in &mut self.pools {
+            if !pool
+                .reconcile_tx(permit, 256, &mut retire)
+                .map_err(|_| EIO)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn drain(
+        &mut self,
+        proof: &Quiesced,
+        mut retire: impl FnMut(T) -> core::result::Result<(), T>,
+    ) -> Result {
         if !proof.contains(self.boot()) {
             return Err(EINVAL);
         }
         for pool in &mut self.pools {
-            pool.drain_all(proof, &mut retire).map_err(|_| EINVAL)?;
+            pool.drain_all(proof, &mut retire)
+                .map_err(|reason| match reason {
+                    cookie_pool::Error::RetirementRejected => EIO,
+                    _ => EINVAL,
+                })?;
         }
         Ok(())
     }

@@ -66,12 +66,21 @@ impl BarIo for Backend {
 #[test]
 fn direct_and_static_windows_respect_complete_word_boundaries() -> Result<(), Error> {
     let direct = Direct {
-        device_bytes: 0x1000,
+        device_bytes: mmio::UMAC_BASE + 0x1000,
         ce_bytes: 0x8_0000,
     };
-    assert_eq!(direct.resolve(device(0xffc))?, device(0xffc));
-    assert_eq!(direct.resolve(device(0x1000)), Err(Error::Extent));
-    assert_eq!(direct.resolve(device(1)), Err(Error::Address));
+    let last = device(mmio::UMAC_BASE + 0xffc);
+    assert_eq!(direct.resolve(last)?, last);
+    assert_eq!(
+        direct.resolve(device(mmio::UMAC_BASE + 0x1000)),
+        Err(Error::Extent)
+    );
+    assert_eq!(
+        direct.resolve(device(mmio::UMAC_BASE + 1)),
+        Err(Error::Address)
+    );
+    assert_eq!(direct.resolve_cmem(0xffc), Ok(()));
+    assert_eq!(direct.resolve_cmem(direct.device_bytes), Err(Error::Extent));
     for (base, window) in [(mmio::CE_BASE, 2), (mmio::UMAC_BASE, 3)] {
         for offset in [0, mmio::WINDOW_BYTES - 4] {
             let route = mmio::hybrid_register(device(base + offset))?;
@@ -232,5 +241,41 @@ fn failed_selector_access_invalidates_dynamic_owner() -> Result<(), Error> {
         assert_eq!(bar.write_cmem(0x12_0000, 8), Err(Error::NotConfigured));
         assert_eq!(bar.into_inner().events.len(), fail_at);
     }
+    Ok(())
+}
+
+#[test]
+fn host_routes_exclude_firmware_owned_lmac_even_inside_large_resources() -> Result<(), Error> {
+    let direct = Direct {
+        device_bytes: 0x0200_0000,
+        ce_bytes: mmio::WINDOW_BYTES,
+    };
+    let hybrid = mmio::FixedWindows::verify(mmio::BAR_BYTES, 0x4001_4dc0)?;
+    for offset in [
+        0x0094_27f8,
+        0x0094_2888,
+        mmio::UMAC_BASE - 4,
+        mmio::UMAC_BASE + mmio::WINDOW_BYTES,
+        0,
+    ] {
+        assert_eq!(direct.resolve(device(offset)), Err(Error::Space));
+        assert_eq!(hybrid.resolve(device(offset)), Err(Error::Space));
+    }
+    for offset in [mmio::UMAC_BASE, mmio::UMAC_BASE + mmio::WINDOW_BYTES - 4] {
+        assert_eq!(direct.resolve(device(offset))?, device(offset));
+        assert!(hybrid.resolve(device(offset)).is_ok());
+    }
+    let ce = Register {
+        space: Space::CopyEngine,
+        offset: mmio::WINDOW_BYTES - 4,
+    };
+    assert_eq!(direct.resolve(ce)?, ce);
+    assert_eq!(
+        direct.resolve(Register {
+            offset: mmio::WINDOW_BYTES,
+            ..ce
+        }),
+        Err(Error::Extent)
+    );
     Ok(())
 }

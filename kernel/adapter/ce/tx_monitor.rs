@@ -153,6 +153,7 @@ impl Bindings {
             host: self.pointers.word(self.boot, allocation.host)?,
             _read: None,
             _write: self.pointers.clone(),
+            refill_recovery: None,
         };
         let storage = self.rings.get_mut(index).ok_or(EINVAL)?;
         let words = DescriptorWords::new_region(

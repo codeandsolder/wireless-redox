@@ -168,6 +168,20 @@ pub struct Policy {
     pub active_us: u64,
 }
 
+impl Policy {
+    /// Round-robin service where the physical hardware has no qualified
+    /// per-packet airtime estimate or measurement source.
+    pub const UNMETERED: Self = Self {
+        aql: false,
+        tx_airtime: false,
+        rx_airtime: false,
+        threshold: 0,
+        limits: [Limits { low: 0, high: 0 }; 4],
+        weight: NonZeroU16::MIN.saturating_add(255),
+        active_us: 100_000,
+    };
+}
+
 /// Quantize the expected duration exactly like Linux's 10-bit TX estimate.
 /// The recorded estimate, not the measured airtime, is returned to AQL.
 #[must_use = "charge the quantized estimate, not the raw duration"]

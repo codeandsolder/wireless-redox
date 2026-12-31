@@ -226,3 +226,27 @@ fn consumer_fault_stops_remaining_records() -> Result<(), String> {
     assert_eq!(seen, [Seen::Begin(4), Seen::Tag(4, BUFFER_ADDRESS)]);
     Ok(())
 }
+
+#[test]
+fn wave7_rx_inclusive_end_bounds_the_final_status_value() -> Result<(), String> {
+    // Synthetic framing for the observed PPDU 2, END_OFFSET 95, tag 293.
+    let mut bytes = tlv(100, 72, 0, &[0; 72]);
+    bytes.extend(tlv(STATUS_DONE, 8, 0, &[0; 8]));
+    assert_eq!(bytes.len(), 96);
+    let mut raw = record(2, End::Ppdu, &bytes)?;
+    raw.bytes = 95;
+    assert!(matches!(
+        Fragment::parse(&bytes[..95]),
+        Err(Error::Value(STATUS_DONE))
+    ));
+    let bounded = check(raw.with_inclusive_rx_end())?;
+    assert_eq!(bounded.bytes, 96);
+    assert!(check(Fragment::parse(&bytes[..usize::from(bounded.bytes)]))?.done());
+    raw.bytes = 2047;
+    assert_eq!(check(raw.with_inclusive_rx_end())?.bytes, 2048);
+    raw.bytes = 2048;
+    assert!(raw.with_inclusive_rx_end().is_err());
+    raw.end = End::Flush;
+    assert_eq!(check(raw.with_inclusive_rx_end())?, raw);
+    Ok(())
+}

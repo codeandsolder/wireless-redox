@@ -252,7 +252,7 @@ impl Scratch {
         &mut self.0
     }
 
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let mut storage = KBox::<[u32; INDEX_LEN]>::new_uninit(GFP_KERNEL)?;
         // SAFETY: zero is a valid u32; initialize the entire allocation
         // in place, avoiding a 1468-byte temporary on the kernel stack.
@@ -440,6 +440,13 @@ pub(crate) trait Dump: Send + 'static {
 pub(crate) fn standalone_encoding(output: &mut [u8]) -> Encoding<'_> {
     // SAFETY: this helper returns an immutable compile-time kernel property.
     Encoding::new(output, 0, unsafe { wireless_redox_genl_align64() })
+}
+
+/// Whether the active generic-netlink implementation uses 64-bit NLA
+/// alignment for this kernel build.
+pub(crate) fn align64() -> bool {
+    // SAFETY: this helper returns an immutable compile-time kernel property.
+    unsafe { wireless_redox_genl_align64() }
 }
 
 /// Borrowed output skb and callback. No pointer escapes the call.

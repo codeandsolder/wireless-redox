@@ -79,7 +79,7 @@ fn allocate(count: usize) -> Result<Slots> {
 fn drain(history: History<Slots>) -> Result<History<Slots>> {
     let policy = Policy {
         channels: &INVENTORY,
-        kernel: Source::constraints(&RULES),
+        kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::constraints(&RULES)),
         firmware: Source::constraints(&RULES),
         board: Source::constraints(&RULES),
         ..reboot::policy()
