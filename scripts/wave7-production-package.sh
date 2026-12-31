@@ -577,7 +577,8 @@ MAKE
 # No compiler, existing rootfs cache, or staged target root is used.
 check_image_root_replay() (
     local tree=$1 root=$2 scratch=$3 report=$4
-    local replay scripts epoch
+    local replay scripts epoch username uid_start gid_start report_dir overlay=${5:-$1/files}
+    local -a id_map=() sandbox
     scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
     replay=$(mktemp -d "$scratch/root-replay.XXXXXXXX")
     trap 'rm -rf -- "$replay"' EXIT
@@ -587,18 +588,30 @@ check_image_root_replay() (
     # build umask, not the admission receipt's private umask. The outer
     # mktemp directory remains private.
     umask 022
+    if (( EUID != 0 )); then
+        username=$(id -un) || return 1
+        uid_start=$(getsubids "$username" | awk '$4 >= 65536 && !found++ { print $3 }') ||
+            fail 'signed root replay requires a subordinate UID range'
+        gid_start=$(getsubids -g "$username" | awk '$4 >= 65536 && !found++ { print $3 }') ||
+            fail 'signed root replay requires a subordinate GID range'
+        [[ $uid_start =~ ^[0-9]+$ && $gid_start =~ ^[0-9]+$ ]] ||
+            fail 'signed root replay requires 65536 subordinate UIDs and GIDs'
+        id_map=(unshare --map-root-user "--map-users=1:$uid_start:65536" "--map-groups=1:$gid_start:65536" --)
+    fi
+    sandbox=("${id_map[@]}" bwrap --die-with-parent --unshare-net --ro-bind / /
+        --tmpfs /run --tmpfs /tmp --dev /dev --proc /proc --bind "$replay" "$replay")
     cat > "$replay/replay.mk" <<'MAKE'
 .PHONY: replay-image-root
 replay-image-root:
 	mkdir -p "$(VERIFY_ROOT)/tmp"
 	$(call apk,$(VERIFY_ROOT)) add --no-cache --initdb --no-scripts --arch $(ARCH_PACKAGES) --repositories-file /dev/null --repository file://$(PACKAGE_DIR_ALL)/packages.adb $(APK_INSTALL_ARGS)
 	rm -rf "$(VERIFY_ROOT)/run"
-	$(call prepare_rootfs,$(VERIFY_ROOT),$(TOPDIR)/files)
+	$(call prepare_rootfs,$(VERIFY_ROOT),$(VERIFY_OVERLAY))
 MAKE
     epoch=$(cd "$tree" && scripts/get_source_date_epoch.sh)
     [[ "$epoch" =~ ^[0-9]+$ ]] || fail 'invalid image source epoch'
-    make -C "$tree" OPENWRT_BUILD=1 -f Makefile -f "$replay/replay.mk" \
-        "VERIFY_ROOT=$replay/root" "APK_KEYS=$replay/keys" "SOURCE_DATE_EPOCH=$epoch" \
+    "${sandbox[@]}" -- make -C "$tree" OPENWRT_BUILD=1 -f Makefile -f "$replay/replay.mk" \
+        "VERIFY_ROOT=$replay/root" "VERIFY_OVERLAY=$overlay" "APK_KEYS=$replay/keys" "SOURCE_DATE_EPOCH=$epoch" \
         -j1 V=s replay-image-root > "$scratch/root-replay.log" 2>&1 ||
         fail 'independent signed root installation failed'
     check_selected_packages "$tree/.config" "$tree/tmp/.packageinfo" \
@@ -612,7 +625,10 @@ MAKE
             --repositories-file /dev/null query --installed --fields name --format json '*' > /dev/null ||
             return 1
     fi
-    "$scripts/wave7-package-tool.sh" "$scratch" wave7-root-inventory \
+    test -s "$scratch/wave7-tools/manifest.json" || fail 'missing prepared root inventory verifier'
+    report_dir=$(realpath -e -- "$(dirname -- "$report")") || return 1
+    "${sandbox[@]}" --bind "$report_dir" "$report_dir" -- \
+        "$scripts/wave7-package-tool.sh" "$scratch" wave7-root-inventory \
         "$replay/root" "$root" "$report" || return 1
 )
 
@@ -673,6 +689,23 @@ check_coldboot_ap_source() {
         check_diagnostic_source "$1" "$2" "$3"
     fi
 }
+
+# Reconstruct only the manifest-verified firmware overlay in private scratch.
+# Leave the image's compiler worktree free of the RF binary and vendor files.
+prepare_coldboot_ap_replay_overlay() (
+    local tree=$1 config=$2 firmware=$3 output=$4
+    local stage="$tree/scripts/wave7/stage-firmware.sh"
+    [[ -d $firmware && $firmware != "$tree" && $firmware != "$tree/"* ]] ||
+        fail 'AP replay firmware must be outside the OpenWrt worktree'
+    "$stage" verify-ap-root "$firmware" "$config" || return 1
+    # OpenWrt preserves the overlay's directory modes when it installs it.
+    # The caller's scratch directory stays private.
+    umask 022
+    mkdir "$output" || return 1
+    mkdir -p "$output/lib/firmware" || return 1
+    cp -a -- "$firmware/lib/firmware/ath12k" "$output/lib/firmware/" || return 1
+    "$stage" verify-ap-root "$output" "$config"
+)
 
 # Verify the installed selector and program against the exact committed
 # OpenWrt helper, authenticated driver APK, and independently reviewed RF

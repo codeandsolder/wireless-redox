@@ -131,6 +131,7 @@ against the exact linked image and the published source revision.
 
 ```sh
 scripts/wave7-coldboot-package.sh --ap "$review" "$measurements" \
+    --firmware-root "$verified_firmware_root" \
     "$openwrt" "$kernel" "$root" "$fit" "$dtb" "$ram_config" \
     "$wireless_revision" "$openwrt_verifier_revision" "$evidence"
 ```
@@ -138,6 +139,13 @@ scripts/wave7-coldboot-package.sh --ap "$review" "$measurements" \
 The verifier regenerates the record, compares the SHA-256 against the
 build config, the module, the signed APK selector and the linked RAM
 root, and compares the startup helper with the pinned OpenWrt source.
+`--firmware-root` points to the exact private firmware input used by the
+offline assembler. Keep it outside the OpenWrt worktree. The signed root
+replay copies only the verified `lib/firmware/ath12k` subtree into its
+private scratch and installs the APKs offline. An unprivileged verifier
+needs subordinate UID and GID allocations of at least 65,536 each to
+preserve the signed package ownership. If the original overlay is already
+retained at `files` in the OpenWrt worktree, omit `--firmware-root`.
 It requires the driver commit on the exact published integration ref
 or on `main` when explicitly pinned. A local fixture is ineligible.
 `verified-coldboot-ap-ram` records package and FIT verification only.

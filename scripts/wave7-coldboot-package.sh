@@ -10,14 +10,20 @@ source "$here/wave7-production-package.sh"
 source "$here/wave7-coldboot-ap-receipt.sh"
 fail() { printf 'Wave7 cold-boot package: %s\n' "$*" >&2; exit 1; }
 ap=0
+firmware_root=
 if [[ ${1:-} == --ap ]]; then
-    [[ $# == 12 ]] || fail 'supply --ap PROFILE.json EVIDENCE before the nine image arguments'
+    [[ $# -ge 12 ]] || fail 'supply --ap PROFILE.json EVIDENCE before the nine image arguments'
     ap=1
     review=$(realpath -e "$2")
     measurements=$(realpath -e "$3")
     shift 3
+    if [[ ${1:-} == --firmware-root ]]; then
+        [[ $# == 11 ]] || fail 'supply --firmware-root PRIVATE_OVERLAY before the nine image arguments'
+        firmware_root=$(realpath -e "$2")
+        shift 2
+    fi
 fi
-[[ $# == 9 ]] || fail 'usage: [--ap REVIEW.json MEASUREMENTS] OPENWRT KERNEL ROOT RAM_FIT RAM_DTB BUILT_RAM_CONFIG SOURCE_REV OPENWRT_HOST_VERIFIER_REV EVIDENCE_DIR'
+[[ $# == 9 ]] || fail 'usage: [--ap PROFILE.json EVIDENCE [--firmware-root PRIVATE_OVERLAY]] OPENWRT KERNEL ROOT RAM_FIT RAM_DTB BUILT_RAM_CONFIG SOURCE_REV OPENWRT_HOST_VERIFIER_REV EVIDENCE_DIR'
 tree=$(realpath -e "$1")
 kernel=$(realpath -e "$2")
 root=$(realpath -e "$3")
@@ -116,7 +122,12 @@ check_dynamic_providers "$kernel/.config" "$root" "$release"
     "$base/vmlinux-initramfs.debug" "$dtb" "$config" "$ram_config" "$root" "$kernel" "${fit_args[@]}"
 
 check_image_package_authenticity "$tree" "$root" "$work" "$release" "$abi" "$native_apk" "$dfs_apk" "$regdb_apk"
-check_image_root_replay "$tree" "$root" "$work" "$evidence/root-replay.json"
+replay_overlay="$tree/files"
+if [[ -n $firmware_root ]]; then
+    replay_overlay="$work/verified-firmware-overlay"
+    prepare_coldboot_ap_replay_overlay "$tree" "$config" "$firmware_root" "$replay_overlay"
+fi
+check_image_root_replay "$tree" "$root" "$work" "$evidence/root-replay.json" "$replay_overlay"
 check_image_source_revision "$tree" "$owrt_revision" "$root"
 check_boot_policy_source "$tree" "$owrt_revision" "$root" "$work"
 check_wireless_script_package_sources "$tree" "$tree" "$root" "$package_repo" \
