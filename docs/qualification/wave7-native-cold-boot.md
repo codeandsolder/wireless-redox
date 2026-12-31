@@ -72,8 +72,14 @@ not another package verifier:
 ```sh
 scripts/physical-wireless/wave7-cold-boot.sh prepare \
     "$RAM_FIT" "$VERIFIED_RAM_ROOT" "$LINKED_RAM_ELF" "$FLAT_RAM_KERNEL" \
-    "$KERNEL_CONFIG" "$RELEASE" "$OPENWRT_REV" "$WIRELESS_REV" "$OUT/pins"
+    "$RAM_KERNEL_CONFIG" "$RELEASE" "$OPENWRT_REV" "$WIRELESS_REV" "$OUT/pins"
 ```
+
+For the integrated AP, insert `--ap "$AP_PACKAGE_EVIDENCE"` immediately
+after `prepare`. Use the linked RAM kernel configuration
+(`vmlinux-initramfs.config`) that the FIT verifier compared against
+`extract-ikconfig`. The module-build `.config` can have a different
+initramfs source and compressor even when the ABI matches.
 
 This reuses the #400 note-extraction functions to reproduce the actual
 flat kernel from the linked ELF, verify allocated kernel notes at

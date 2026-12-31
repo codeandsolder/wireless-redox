@@ -86,11 +86,13 @@ printf 'fixture-owrt\n' >"$evidence/openwrt-revision"
 printf 'fixture-driver\n' >"$evidence/wireless-revision"
 printf 'fixture-release\n' >"$evidence/kernel-release"
 printf '%s\n' "$hash" >"$evidence/wave7-rf.sha256"
-inputs=("$work"/{fit,elf,flat,config,ko})
+inputs=("$work"/{fit,elf,flat,flat.config,ko})
 for input in "${inputs[@]}"; do
     if [[ ! -e $input ]]; then printf '%s\n' "$input" >"$input"; fi
 done
-sha256sum "${inputs[@]}" "$root/$file" >"$evidence/inputs.sha256"
+printf 'synthetic DTB\n' >"$work/dtb"
+printf 'CONFIG_INITRAMFS_SOURCE=""\n' >"$work/module.config"
+sha256sum "$work"/{fit,flat,elf,dtb,flat.config,config,module.config,ko} "$root/$file" >"$evidence/inputs.sha256"
 "$here/../wave7-package-tool.sh" "$work" wave7-root-inventory \
     "$root" "$root" "$evidence/root-replay.json" >/dev/null
 wave7_ap_receipt_manifest "$evidence" >"$evidence/ap-package.sha256"
@@ -99,6 +101,12 @@ join_image() {
         "$work/receipt" "$work" "${inputs[@]}"
 }
 join_image
+for config in "$work"/{config,module.config}; do
+    inputs[3]=$config
+    if join_image >"$work/log" 2>&1; then fail 'accepted non-RAM build configuration'; fi
+    grep -Fq 'embedded RAM kernel configuration' "$work/log"
+done
+inputs[3]=$work/flat.config
 for target in "${inputs[@]}" "$root/$helper" "$evidence/status" "$evidence/openwrt-revision" \
     "$evidence/module-closure.json" "$evidence/ap-package.sha256"; do
     printf '\n' >>"$target"
