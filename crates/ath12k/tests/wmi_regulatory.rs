@@ -225,6 +225,47 @@ fn trailing_empty_arrays_preserve_the_first_complete_rule_inventory() -> Result<
 }
 
 #[test]
+fn country_extensions_are_typed_and_cannot_replace_the_rule_array() -> Result<(), Error> {
+    let (fixed, rules) = fixture();
+    let bytes = event(&fixed, &rules);
+    let expected = Event::parse(Message::parse(&bytes)?)?;
+    let priority = (1062 << 16) | 4;
+    let capabilities = (1249 << 16) | 4;
+    let mut extended = bytes.clone();
+    extended.extend(record(Tag::ARRAY_STRUCT, &[priority, 5500]));
+    extended.extend(record(Tag::ARRAY_STRUCT, &[]));
+    assert_eq!(Event::parse(Message::parse(&extended)?)?, expected);
+    extended.extend(record(Tag::ARRAY_STRUCT, &[capabilities, 1]));
+    extended.extend(record(Tag::ARRAY_STRUCT, &[]));
+    let parsed = Event::parse(Message::parse(&extended)?)?;
+    assert_eq!(parsed, expected);
+    assert_eq!(
+        parsed.rules(RuleSet::Ghz2).next().map(|rule| rule.power),
+        Some(10)
+    );
+
+    // The positions are independent. Never pick up misplaced, truncated,
+    // or unsupported constraints as the channel rules.
+    for (slot, content) in [
+        (0, &[capabilities, 1][..]),
+        (0, &[priority]),
+        (0, &[(1062 << 16) | 8, 5500, 1]),
+        (1, &[(1111 << 16) | 4, (18 << 16) | 0x096c]),
+        (2, &[capabilities, 2]),
+        (2, &[capabilities, 0, capabilities, 1]),
+        (3, &[(1250 << 16) | 0x14, 0, 1, 20, 80, 1]),
+    ] {
+        let mut malformed = bytes.clone();
+        for _ in 0..slot {
+            malformed.extend(record(Tag::ARRAY_STRUCT, &[]));
+        }
+        malformed.extend(record(Tag::ARRAY_STRUCT, content));
+        assert!(Event::parse(Message::parse(&malformed)?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn rejected_country_event_can_carry_no_rules() -> Result<(), Error> {
     let mut fixed = [0; 78];
     fixed[0] = 3;
