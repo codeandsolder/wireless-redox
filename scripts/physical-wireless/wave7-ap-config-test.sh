@@ -42,10 +42,10 @@ run() {
     qemu-aarch64 "$root/lib/ld-musl-aarch64.so.1" --library-path "$root/lib:$root/usr/lib" \
         "$root/usr/bin/ucode" -L "$root/usr/lib/ucode" "$here/wave7-ap-config.uc" "$@"
 }
-for spec in '2412 1 HT20 2g' '2472 13 HE20 2g' '5180 36 HT20 5g' \
+for spec in '2412 1 HT20 2g' '2412 1 HE20 2g' '2472 13 HE20 2g' '5180 36 HT20 5g' \
     '4910 182 HT20 5g' '5955 1 HE20 6g' '5935 2 HE20 6g'; do
     read -r freq channel mode band <<<"$spec"
-    dir="/tmp/ap-$freq"
+    dir="/tmp/ap-$freq-$mode"
     run "$dir" phy0 "$freq" "$channel" PL "$mode" <"$fixture/credentials.json"
     [[ -s $dir/wireless ]]
     # Independently parse UCI using the target CLI; never emit the values.
@@ -62,6 +62,12 @@ for spec in '2412 1 HT20 2g' '2472 13 HE20 2g' '5180 36 HT20 5g' \
        $(uci get wireless.diag_bss.ieee80211w) == 2 &&
        $(uci get wireless.diag_bss.ssid) == "$(jq -r .ssid "$fixture/credentials.json")" &&
        $(uci get wireless.diag_bss.key) == "$(jq -r .key "$fixture/credentials.json")" ]]
+    if [[ $mode == HE20 ]]; then
+        [[ $(uci get wireless.diag_radio.he_bss_color_enabled) == 0 ]]
+    elif uci get wireless.diag_radio.he_bss_color_enabled; then
+        echo 'HT20 unexpectedly sets HE BSS coloring' >&2
+        exit 1
+    fi
 done
 reject() {
     local name=$1 freq=$2 channel=$3 mode=$4 value=$5
@@ -107,11 +113,22 @@ boot=12345678-1234-1234-1234-123456789abc
 stock=abcdefab-1234-1234-1234-123456789abc
 fixture_mac=02:12:34:56:78:9a
 fixture_parent=/sys/devices/platform/fixture-ipq
-mkdir -p /sys/kernel "$fixture_parent" /sys/class/ieee80211/phy0 /sys/class/net /etc/config
+mkdir -p /sys/kernel "$fixture_parent/of_node" /sys/bus/platform/devices \
+    /sys/class/ieee80211/phy0 /sys/class/net /etc/config
+ln -s "$fixture_parent" /sys/bus/platform/devices/fixture-ipq
+printf 'qcom,ipq5332-wifi\000' >"$fixture_parent/of_node/compatible"
 ln -s "$fixture_parent" /sys/class/ieee80211/phy0/device
 printf '0\n' >/sys/class/ieee80211/phy0/index
 printf 'kernel fixture\n' >/sys/kernel/notes
 knote=$(digest /sys/kernel/notes)
+rf_root=/tmp/rf-root
+rf_profile=IPQ5332/hw1.0/wave7-rf-v1.bin
+rf_file="$rf_root/lib/firmware/ath12k/$rf_profile"
+mkdir -p "${rf_file%/*}" "$rf_root/etc/wave7" "$rf_root/lib/functions"
+printf 'W7RF\002\002\001\000PL\000\000' >"$rf_file"
+truncate -s 76 "$rf_file"
+printf '%s  %s\n' "$(digest "$rf_file")" "$rf_profile" >"$rf_root/etc/wave7/native-radio-firmware-ap.sha256"
+printf 'helper fixture\n' >"$rf_root/lib/functions/wave7-native-ap.sh"
 cat >/etc/config/network <<'NETWORK'
 config interface 'lan'
     option device 'br-lan'
@@ -131,6 +148,10 @@ coldboot_payload_matches() {
 }
 coldboot_mount_policy() { :; }
 coldboot_ap_policy() { bash "$here/wave7-smoke-remote.sh" coldboot-ap-policy "$fixture/policy"; }
+coldboot_ap_waveform() {
+    [[ $1 == / ]] || return 1
+    bash "$here/wave7-smoke-remote.sh" coldboot-ap-waveform "$rf_root" "${@:2}"
+}
 coldboot_ap_preflight() {
     printf 'ap_preflight_boot=%s\nwiphy_name=phy0\nwiphy_index=0\nphysical_parent=%s\nfrequency_mhz=2412\nwidth_mhz=20\ncountry=PL\nchannel_observation=* 2412 MHz [1] (20.0 dBm)\nCOLD_BOOT_AP_PREFLIGHT_PASS\n' \
         "$boot" "$fixture_parent"

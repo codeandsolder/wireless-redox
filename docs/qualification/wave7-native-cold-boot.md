@@ -389,6 +389,7 @@ rendering; repeats the live boot, artifact, RF selection, country,
 parent, index and management guards immediately before publication.
 It publishes exactly one ordinary `wifi-device` and one `wifi-iface`,
 `wave7-diag-ap0`, mode ap, network lan, SAE+CCMP and required PMF.
+The diagnostic HE20 config disables BSS coloring and spatial reuse.
 The generated wireless config is private and RAM-only, the network
 package is unchanged, and private staging is removed on exit. Before
 publication the one-shot private reservation records the original rendered
