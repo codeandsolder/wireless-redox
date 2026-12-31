@@ -35,10 +35,9 @@ host_revision=$8
 evidence=$(realpath -m "$9")
 repo=$(git -C "$here" rev-parse --show-toplevel)
 [[ "$revision" =~ ^[0-9a-f]{40}$ && "$root" != / ]] || fail 'invalid source/root'
-# An unpublished diagnostic is permitted only from its explicitly pinned,
-# remote integration history, not from an arbitrary local checkpoint.
 check_clean_tree "$tree"
 pin="$tree/package/kernel/wireless-redox/source.mk"
+source_receipt=$(check_coldboot_source "$repo" "$revision" "$pin")
 owrt_revision=$(git -C "$tree" rev-parse HEAD)
 module=wireless_ath12k_coldboot_native
 package=kmod-wireless-redox-ath12k-coldboot
@@ -46,11 +45,8 @@ base=$(dirname "$kernel")
 module_build="$base/wireless-redox-$revision/kernel/production/ath12k"
 fit_args=()
 if (( ap )); then
-    source_receipt=$(check_coldboot_ap_source "$repo" "$revision" "$pin")
     package+=-ap
     fit_args+=("$module_build")
-else
-    source_receipt=$(check_diagnostic_source "$repo" "$revision" "$pin")
 fi
 archive="$tree/dl/wireless-redox-$revision.tar.gz"
 vendor=$(dfs_vendor_archive "$tree")

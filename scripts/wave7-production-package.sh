@@ -666,28 +666,19 @@ check_published_source() {
     check_remote_source "$1" "$2" refs/heads/main
 }
 
-# The diagnostic may use only the integration ref named in the immutable
-# OpenWrt pin, never a local checkpoint or a different remote branch.
-check_diagnostic_source() {
+# Both coldboot profiles use the exact published ref in the OpenWrt pin.
+# Legacy diagnostic images may retain their published integration branch.
+check_coldboot_source() {
     local repo=$1 revision=$2 pin=$3 ref
     local -a refs
     mapfile -t refs < <(sed -n 's/^WIRELESS_REDOX_SOURCE_REF:=//p' "$pin")
     [[ ${#refs[@]} == 1 ]] || fail 'one diagnostic source ref required'
     ref=${refs[0]}
-    [[ "$ref" == refs/heads/integration/wave7-* ]] || fail 'invalid diagnostic integration ref'
+    case "$ref" in
+        refs/heads/main|refs/heads/integration/wave7-*) ;;
+        *) fail 'invalid diagnostic source ref' ;;
+    esac
     check_remote_source "$repo" "$revision" "$ref"
-}
-
-# The AP package can follow the pinned integration branch during bring-up
-# or the published driver once it lands. Do not infer either from HEAD.
-check_coldboot_ap_source() {
-    local -a refs
-    mapfile -t refs < <(sed -n 's/^WIRELESS_REDOX_SOURCE_REF:=//p' "$3")
-    if [[ ${#refs[@]} == 1 && ${refs[0]} == refs/heads/main ]]; then
-        check_published_source "$1" "$2"
-    else
-        check_diagnostic_source "$1" "$2" "$3"
-    fi
 }
 
 # Reconstruct only the manifest-verified firmware overlay in private scratch.

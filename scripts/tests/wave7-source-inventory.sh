@@ -355,8 +355,7 @@ repo=$(git -C "$here" rev-parse --show-toplevel)
 work=$(mktemp -d "$scratch/source-inventory-test.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
-# Real remote history: a reachable candidate is admissible only under the
-# one explicitly pinned integration ref. Other remote/local history is not.
+# Exercise an actual Git remote and the single explicitly pinned ref.
 git init -q -b integration/wave7-source-test "$work/remote"
 commit_test() {
     git -C "$1" -c user.name=fixture -c user.email=fixture@example.invalid \
@@ -374,15 +373,13 @@ git clone -q --no-local "$work/remote" "$work/client"
 pin="$work/diagnostic-source.mk"
 ref=refs/heads/integration/wave7-source-test
 printf 'WIRELESS_REDOX_SOURCE_REF:=%s\n' "$ref" > "$pin"
-test "$(check_diagnostic_source "$work/client" "$base" "$pin")" = "$head"$'\t'"$ref"
-test "$(check_diagnostic_source "$work/client" "$head" "$pin")" = "$head"$'\t'"$ref"
-test "$(check_coldboot_ap_source "$work/client" "$base" "$pin")" = "$head"$'\t'"$ref"
+test "$(check_coldboot_source "$work/client" "$base" "$pin")" = "$head"$'\t'"$ref"
+test "$(check_coldboot_source "$work/client" "$head" "$pin")" = "$head"$'\t'"$ref"
 commit_test "$work/client" local-only
 local_only=$(git -C "$work/client" rev-parse HEAD)
 reject_source() {
-    local check=${3:-check_diagnostic_source}
-    if ("$check" "$work/client" "$1" "$pin") > "$work/rejected-source" 2>&1; then
-        echo "$check accepted unqualified source: $2" >&2
+    if (check_coldboot_source "$work/client" "$1" "$pin") > "$work/rejected-source" 2>&1; then
+        echo "accepted unqualified coldboot source: $2" >&2
         exit 1
     fi
 }
@@ -390,20 +387,21 @@ reject_source "$local_only" local-only
 reject_source "$unrelated" other-remote-branch
 printf 'WIRELESS_REDOX_SOURCE_REF:=%s\n' "$ref" >> "$pin"
 reject_source "$head" duplicate-ref
-reject_source "$head" duplicate-ref check_coldboot_ap_source
 : > "$pin"
 reject_source "$head" absent-ref
 printf 'WIRELESS_REDOX_SOURCE_REF:=refs/heads/integration/wave7-*\n' > "$pin"
 reject_source "$head" wildcard-ref
-reject_source "$head" wildcard-ref check_coldboot_ap_source
+printf 'WIRELESS_REDOX_SOURCE_REF:=refs/heads/unrelated\n' > "$pin"
+git -C "$work/remote" branch unrelated "$head"
+reject_source "$head" unapproved-ref
 printf 'WIRELESS_REDOX_SOURCE_REF:=refs/heads/main\n' > "$pin"
 git -C "$work/remote" branch main "$head"
-reject_source "$head" production-ref
-test "$(check_coldboot_ap_source "$work/client" "$base" "$pin")" = "$head"$'\t'refs/heads/main
-reject_source "$local_only" local-only check_coldboot_ap_source
-reject_source "$unrelated" other-remote-branch check_coldboot_ap_source
+test "$(check_coldboot_source "$work/client" "$base" "$pin")" = "$head"$'\t'refs/heads/main
+test "$(check_coldboot_source "$work/client" "$head" "$pin")" = "$head"$'\t'refs/heads/main
+reject_source "$local_only" local-only
+reject_source "$unrelated" other-remote-branch
 printf 'WIRELESS_REDOX_SOURCE_REF:=%s\n' "$ref" >> "$pin"
-reject_source "$head" mixed-refs check_coldboot_ap_source
+reject_source "$head" mixed-refs
 printf 'WIRELESS_REDOX_SOURCE_REF:=refs/heads/integration/wave7-missing\n' > "$pin"
 reject_source "$head" missing-remote-ref
 
