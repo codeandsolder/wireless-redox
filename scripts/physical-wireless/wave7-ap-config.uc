@@ -61,6 +61,10 @@ let sections = {
 		ieee80211w: '2', ssid: input.ssid, key: input.key,
 	},
 };
+// OpenWrt enables BSS coloring and emits spatial reuse settings together.
+// The diagnostic AP supports HE20 without those firmware controls.
+if (mode == 'HE20')
+	sections.diag_radio.he_bss_color_enabled = '0';
 for (let name, options in sections) {
 	require(ctx.set('wireless', name, options['.type']), 'cannot create UCI section');
 	for (let key, value in options) {

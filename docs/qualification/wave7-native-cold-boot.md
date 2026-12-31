@@ -330,13 +330,15 @@ scripts/physical-wireless/wave7-cold-boot.sh ap-preflight \
 ```
 
 This binds the original sealed running identity, actual loaded module,
-physical wiphy parent, exact AP interface mode, frequency, advertised
-20 MHz availability, self-managed regulatory country, and presence of
-hostapd/netifd services. The raw iw reports are kept; the command makes
-no RF, UCI, network, mount, module, or boot changes. It rejects missing
-or ambiguous channels, disabled/no-IR/radar/no-20MHz observations and
-foreign or global-only country reports. It does not establish a grant
-or replace the driver's board/firmware and regulatory authority.
+physical wiphy parent, AP interface mode, frequency, self-managed
+regulatory country and the presence of hostapd and netifd. It preserves
+the raw iw reports and makes no RF, UCI, network, mount, module or boot
+changes. It rejects missing or ambiguous channels, reported disabled,
+no-IR, radar or no-20-MHz restrictions, and foreign or global-only
+country reports. The pinned `iw phy … info` output can omit per-channel
+NO_20MHZ and NO_HE flags. The driver's firmware and regulatory policy
+must independently admit the requested mode and channel. After startup,
+GET_INTERFACE verifies the actual 20 MHz configuration.
 
 The 13 Dec stock reference is channel 1 / 2412 MHz / 20 MHz, country PL
 and reported channel power limit 20 dBm (actual stock AP 18 dBm).
@@ -389,6 +391,7 @@ rendering; repeats the live boot, artifact, RF selection, country,
 parent, index and management guards immediately before publication.
 It publishes exactly one ordinary `wifi-device` and one `wifi-iface`,
 `wave7-diag-ap0`, mode ap, network lan, SAE+CCMP and required PMF.
+The diagnostic HE20 config disables BSS coloring and spatial reuse.
 The generated wireless config is private and RAM-only, the network
 package is unchanged, and private staging is removed on exit. Before
 publication the one-shot private reservation records the original rendered
@@ -413,8 +416,10 @@ credentials file is managed separately by the operator.
 Offline verification: `wave7-ap-config-test.sh VERIFIED_RAM_ROOT
 OPENWRT_REPOSITORY OUT` uses the actual retained ARM64 UCI/ucode/jsonfilter
 and exact qualified retention-owner hashes in isolated namespaces.
-The transaction fixtures simulate only the hardware and service
-observations. The ordinary cold-boot self-test checks the original
+The test accepts either the original runtime or a verified AP root.
+For the latter it replays the earlier netifd owner from OpenWrt
+`0742d38ae2` as a negative control. The transaction fixtures simulate
+the hardware and service observations. The ordinary cold-boot self-test checks the original
 sealed host transport and receipt chain. The static payload fixture `wave7-coldboot-payload-test.sh VERIFIED_RAM_ROOT
 OUT` compares host and actual ARM64 BusyBox ash/find/sort/xargs/stat/
 readlink/sha256sum output on the exact retained root. Seventeen mutation

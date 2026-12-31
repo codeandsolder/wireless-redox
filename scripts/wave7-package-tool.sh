@@ -12,6 +12,10 @@ bundle="$scratch/wave7-tools"
 if [ ! -e "$bundle" ]; then
     (cd "$scripts/wave7-package-tools"; cargo --destination-artifacts "$bundle" build --locked --offline --bins)
 fi
+if [ "$tool" = --prepare ]; then
+    test "$#" -eq 0 && test -s "$bundle/manifest.json"
+    exit
+fi
 index=$(jq -er --arg name "$tool" '
     .artifacts | to_entries | map(select(.value.name == $name and (.value.kind | index("bin")) and (.value.test | not))) |
     if length == 1 then .[0].key else error("expected one host verifier artifact") end

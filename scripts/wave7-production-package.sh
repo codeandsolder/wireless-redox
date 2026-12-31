@@ -577,8 +577,13 @@ MAKE
 # No compiler, existing rootfs cache, or staged target root is used.
 check_image_root_replay() (
     local tree=$1 root=$2 scratch=$3 report=$4
-    local replay scripts epoch
+    local replay scripts epoch username uid_start gid_start report_dir overlay=${5:-$1/files}
+    local -a id_map=() sandbox
     scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+    # Standalone callers also need the managed host tool built before the
+    # replay sandbox hides the compiler sockets.
+    "$scripts/wave7-package-tool.sh" "$scratch" --prepare ||
+        fail 'failed to prepare root inventory verifier'
     replay=$(mktemp -d "$scratch/root-replay.XXXXXXXX")
     trap 'rm -rf -- "$replay"' EXIT
     mkdir "$replay/root" "$replay/keys"
@@ -587,18 +592,30 @@ check_image_root_replay() (
     # build umask, not the admission receipt's private umask. The outer
     # mktemp directory remains private.
     umask 022
+    if (( EUID != 0 )); then
+        username=$(id -un) || return 1
+        uid_start=$(getsubids "$username" | awk '$4 >= 65536 && !found++ { print $3 }') ||
+            fail 'signed root replay requires a subordinate UID range'
+        gid_start=$(getsubids -g "$username" | awk '$4 >= 65536 && !found++ { print $3 }') ||
+            fail 'signed root replay requires a subordinate GID range'
+        [[ $uid_start =~ ^[0-9]+$ && $gid_start =~ ^[0-9]+$ ]] ||
+            fail 'signed root replay requires 65536 subordinate UIDs and GIDs'
+        id_map=(unshare --map-root-user "--map-users=1:$uid_start:65536" "--map-groups=1:$gid_start:65536" --)
+    fi
+    sandbox=("${id_map[@]}" bwrap --die-with-parent --unshare-net --ro-bind / /
+        --tmpfs /run --tmpfs /tmp --dev /dev --proc /proc --bind "$replay" "$replay")
     cat > "$replay/replay.mk" <<'MAKE'
 .PHONY: replay-image-root
 replay-image-root:
 	mkdir -p "$(VERIFY_ROOT)/tmp"
 	$(call apk,$(VERIFY_ROOT)) add --no-cache --initdb --no-scripts --arch $(ARCH_PACKAGES) --repositories-file /dev/null --repository file://$(PACKAGE_DIR_ALL)/packages.adb $(APK_INSTALL_ARGS)
 	rm -rf "$(VERIFY_ROOT)/run"
-	$(call prepare_rootfs,$(VERIFY_ROOT),$(TOPDIR)/files)
+	$(call prepare_rootfs,$(VERIFY_ROOT),$(VERIFY_OVERLAY))
 MAKE
     epoch=$(cd "$tree" && scripts/get_source_date_epoch.sh)
     [[ "$epoch" =~ ^[0-9]+$ ]] || fail 'invalid image source epoch'
-    make -C "$tree" OPENWRT_BUILD=1 -f Makefile -f "$replay/replay.mk" \
-        "VERIFY_ROOT=$replay/root" "APK_KEYS=$replay/keys" "SOURCE_DATE_EPOCH=$epoch" \
+    "${sandbox[@]}" -- make -C "$tree" OPENWRT_BUILD=1 -f Makefile -f "$replay/replay.mk" \
+        "VERIFY_ROOT=$replay/root" "VERIFY_OVERLAY=$overlay" "APK_KEYS=$replay/keys" "SOURCE_DATE_EPOCH=$epoch" \
         -j1 V=s replay-image-root > "$scratch/root-replay.log" 2>&1 ||
         fail 'independent signed root installation failed'
     check_selected_packages "$tree/.config" "$tree/tmp/.packageinfo" \
@@ -612,7 +629,9 @@ MAKE
             --repositories-file /dev/null query --installed --fields name --format json '*' > /dev/null ||
             return 1
     fi
-    "$scripts/wave7-package-tool.sh" "$scratch" wave7-root-inventory \
+    report_dir=$(realpath -e -- "$(dirname -- "$report")") || return 1
+    "${sandbox[@]}" --bind "$report_dir" "$report_dir" -- \
+        "$scripts/wave7-package-tool.sh" "$scratch" wave7-root-inventory \
         "$replay/root" "$root" "$report" || return 1
 )
 
@@ -650,29 +669,37 @@ check_published_source() {
     check_remote_source "$1" "$2" refs/heads/main
 }
 
-# The diagnostic may use only the integration ref named in the immutable
-# OpenWrt pin, never a local checkpoint or a different remote branch.
-check_diagnostic_source() {
+# Both coldboot profiles use the exact published ref in the OpenWrt pin.
+# Legacy diagnostic images may retain their published integration branch.
+check_coldboot_source() {
     local repo=$1 revision=$2 pin=$3 ref
     local -a refs
     mapfile -t refs < <(sed -n 's/^WIRELESS_REDOX_SOURCE_REF:=//p' "$pin")
     [[ ${#refs[@]} == 1 ]] || fail 'one diagnostic source ref required'
     ref=${refs[0]}
-    [[ "$ref" == refs/heads/integration/wave7-* ]] || fail 'invalid diagnostic integration ref'
+    case "$ref" in
+        refs/heads/main|refs/heads/integration/wave7-*) ;;
+        *) fail 'invalid diagnostic source ref' ;;
+    esac
     check_remote_source "$repo" "$revision" "$ref"
 }
 
-# The AP package can follow the pinned integration branch during bring-up
-# or the published driver once it lands. Do not infer either from HEAD.
-check_coldboot_ap_source() {
-    local -a refs
-    mapfile -t refs < <(sed -n 's/^WIRELESS_REDOX_SOURCE_REF:=//p' "$3")
-    if [[ ${#refs[@]} == 1 && ${refs[0]} == refs/heads/main ]]; then
-        check_published_source "$1" "$2"
-    else
-        check_diagnostic_source "$1" "$2" "$3"
-    fi
-}
+# Reconstruct only the manifest-verified firmware overlay in private scratch.
+# Leave the image's compiler worktree free of the RF binary and vendor files.
+prepare_coldboot_ap_replay_overlay() (
+    local tree=$1 config=$2 firmware=$3 output=$4
+    local stage="$tree/scripts/wave7/stage-firmware.sh"
+    [[ -d $firmware && $firmware != "$tree" && $firmware != "$tree/"* ]] ||
+        fail 'AP replay firmware must be outside the OpenWrt worktree'
+    "$stage" verify-ap-root "$firmware" "$config" || return 1
+    # OpenWrt preserves the overlay's directory modes when it installs it.
+    # The caller's scratch directory stays private.
+    umask 022
+    mkdir "$output" || return 1
+    mkdir -p "$output/lib/firmware" || return 1
+    cp -a -- "$firmware/lib/firmware/ath12k" "$output/lib/firmware/" || return 1
+    "$stage" verify-ap-root "$output" "$config"
+)
 
 # Verify the installed selector and program against the exact committed
 # OpenWrt helper, authenticated driver APK, and independently reviewed RF

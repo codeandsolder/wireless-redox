@@ -192,14 +192,23 @@ type BaReceived = super::wave7_control::ba::Received;
 type BaCompletion = super::wave7_control::ba::Completion;
 type BaPending = super::wave7_control::ba::Pending;
 type BaReply = super::wave7_control::ba::Reply;
+type BaAction = super::wave7_control::ba::QualifiedAction;
 #[used]
-static WAVE_ADMITTED_BA: unsafe fn(
+static WAVE_QUALIFY_BA: fn(
     &mut WavePeer,
     &WaveAp,
     &Live<'_>,
     &mut ApAuthority<'_, '_, '_>,
     wireless_ath12k::wmi_mgmt::BlockAck<'_>,
     &WaveKeys,
+) -> WaveResult<BaAction> = WavePeer::qualify_block_ack;
+#[used]
+static WAVE_ADMITTED_BA: unsafe fn(
+    &mut WavePeer,
+    &WaveAp,
+    &Live<'_>,
+    &mut ApAuthority<'_, '_, '_>,
+    BaAction,
     bool,
 ) -> WaveResult<BaReceived> = WavePeer::receive_block_ack;
 #[used]
@@ -228,11 +237,10 @@ static WAVE_FINISH_BA: fn(
 static WAVE_BA_REPLY: fn(
     BaReply,
     &WavePeer,
-    &WaveAp,
+    &mut WaveAp,
     &Live<'_>,
     &mut ApAuthority<'_, '_, '_>,
     &mut WaveKeys,
-    wireless_ieee80211::sequence::Sequence,
 ) -> core::result::Result<WaveMgmtTx, WaveMgmtError> = BaReply::prepare;
 #[used]
 static WAVE_BA_SAMPLE: fn(

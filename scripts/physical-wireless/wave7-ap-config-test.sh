@@ -13,13 +13,35 @@ out=$(realpath -e "$3")
 printf 'incomplete\n' >"$out/status"
 tmp=$(mktemp -d "$out/fixture.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-policy_rev=9f94355b977cc189b6ff6b962c31969613262b41
-mkdir -p "$tmp/policy/lib/netifd"
-for path in lib/netifd/wireless-device.uc lib/netifd/wireless.uc; do
-    git -C "$owrt" show "$policy_rev:package/network/config/wifi-scripts/files/$path" >"$tmp/policy/$path"
-done
-bash "$here/wave7-smoke-remote.sh" coldboot-ap-policy "$tmp/policy" >"$out/policy.sha256"
-if bash "$here/wave7-smoke-remote.sh" coldboot-ap-policy "$root" >"$out/old-policy.log" 2>&1; then
+# Current main contains the qualified policy. Retain the published source
+# checkpoint for tests using an older OpenWrt checkout. In either case
+# the exact known owner hashes must match before the simulated transaction.
+source_dir=package/network/config/wifi-scripts/files
+copy_policy() {
+    local commit=$1 dest=$2 path
+    mkdir -p "$dest/lib/netifd"
+    for path in lib/netifd/wireless-device.uc lib/netifd/wireless.uc; do
+        git -C "$owrt" show "$commit:$source_dir/$path" >"$dest/$path" || return 1
+        test -s "$dest/$path" || return 1
+    done
+}
+check_policy() { bash "$here/wave7-smoke-remote.sh" coldboot-ap-policy "$1"; }
+policy_rev=$(git -C "$owrt" rev-parse HEAD)
+copy_policy "$policy_rev" "$tmp/policy"
+if ! check_policy "$tmp/policy" >"$out/policy.sha256"; then
+    policy_rev=9f94355b977cc189b6ff6b962c31969613262b41
+    copy_policy "$policy_rev" "$tmp/policy"
+    check_policy "$tmp/policy" >"$out/policy.sha256"
+fi
+printf '%s\n' "$policy_rev" >"$out/policy-revision"
+# A qualified image may already carry the corrected policy. Always
+# exercise a genuine earlier owner in the rejection case.
+previous=$root
+if check_policy "$root" >"$out/installed-policy.log"; then
+    previous=$tmp/previous
+    copy_policy 0742d38ae2bb2d795ed2d9e7d0e1ffe818f5a277 "$previous"
+fi
+if check_policy "$previous" >"$out/old-policy.log" 2>&1; then
     echo 'unqualified original netifd owner admitted' >&2; exit 1
 fi
 printf 'PASS exact qualified lifecycle policy, original refused\n'
@@ -42,10 +64,10 @@ run() {
     qemu-aarch64 "$root/lib/ld-musl-aarch64.so.1" --library-path "$root/lib:$root/usr/lib" \
         "$root/usr/bin/ucode" -L "$root/usr/lib/ucode" "$here/wave7-ap-config.uc" "$@"
 }
-for spec in '2412 1 HT20 2g' '2472 13 HE20 2g' '5180 36 HT20 5g' \
+for spec in '2412 1 HT20 2g' '2412 1 HE20 2g' '2472 13 HE20 2g' '5180 36 HT20 5g' \
     '4910 182 HT20 5g' '5955 1 HE20 6g' '5935 2 HE20 6g'; do
     read -r freq channel mode band <<<"$spec"
-    dir="/tmp/ap-$freq"
+    dir="/tmp/ap-$freq-$mode"
     run "$dir" phy0 "$freq" "$channel" PL "$mode" <"$fixture/credentials.json"
     [[ -s $dir/wireless ]]
     # Independently parse UCI using the target CLI; never emit the values.
@@ -62,6 +84,12 @@ for spec in '2412 1 HT20 2g' '2472 13 HE20 2g' '5180 36 HT20 5g' \
        $(uci get wireless.diag_bss.ieee80211w) == 2 &&
        $(uci get wireless.diag_bss.ssid) == "$(jq -r .ssid "$fixture/credentials.json")" &&
        $(uci get wireless.diag_bss.key) == "$(jq -r .key "$fixture/credentials.json")" ]]
+    if [[ $mode == HE20 ]]; then
+        [[ $(uci get wireless.diag_radio.he_bss_color_enabled) == 0 ]]
+    elif uci get wireless.diag_radio.he_bss_color_enabled; then
+        echo 'HT20 unexpectedly sets HE BSS coloring' >&2
+        exit 1
+    fi
 done
 reject() {
     local name=$1 freq=$2 channel=$3 mode=$4 value=$5
@@ -107,11 +135,22 @@ boot=12345678-1234-1234-1234-123456789abc
 stock=abcdefab-1234-1234-1234-123456789abc
 fixture_mac=02:12:34:56:78:9a
 fixture_parent=/sys/devices/platform/fixture-ipq
-mkdir -p /sys/kernel "$fixture_parent" /sys/class/ieee80211/phy0 /sys/class/net /etc/config
+mkdir -p /sys/kernel "$fixture_parent/of_node" /sys/bus/platform/devices \
+    /sys/class/ieee80211/phy0 /sys/class/net /etc/config
+ln -s "$fixture_parent" /sys/bus/platform/devices/fixture-ipq
+printf 'qcom,ipq5332-wifi\000' >"$fixture_parent/of_node/compatible"
 ln -s "$fixture_parent" /sys/class/ieee80211/phy0/device
 printf '0\n' >/sys/class/ieee80211/phy0/index
 printf 'kernel fixture\n' >/sys/kernel/notes
 knote=$(digest /sys/kernel/notes)
+rf_root=/tmp/rf-root
+rf_profile=IPQ5332/hw1.0/wave7-rf-v1.bin
+rf_file="$rf_root/lib/firmware/ath12k/$rf_profile"
+mkdir -p "${rf_file%/*}" "$rf_root/etc/wave7" "$rf_root/lib/functions"
+printf 'W7RF\002\002\001\000PL\000\000' >"$rf_file"
+truncate -s 76 "$rf_file"
+printf '%s  %s\n' "$(digest "$rf_file")" "$rf_profile" >"$rf_root/etc/wave7/native-radio-firmware-ap.sha256"
+printf 'helper fixture\n' >"$rf_root/lib/functions/wave7-native-ap.sh"
 cat >/etc/config/network <<'NETWORK'
 config interface 'lan'
     option device 'br-lan'
@@ -131,6 +170,10 @@ coldboot_payload_matches() {
 }
 coldboot_mount_policy() { :; }
 coldboot_ap_policy() { bash "$here/wave7-smoke-remote.sh" coldboot-ap-policy "$fixture/policy"; }
+coldboot_ap_waveform() {
+    [[ $1 == / ]] || return 1
+    bash "$here/wave7-smoke-remote.sh" coldboot-ap-waveform "$rf_root" "${@:2}"
+}
 coldboot_ap_preflight() {
     printf 'ap_preflight_boot=%s\nwiphy_name=phy0\nwiphy_index=0\nphysical_parent=%s\nfrequency_mhz=2412\nwidth_mhz=20\ncountry=PL\nchannel_observation=* 2412 MHz [1] (20.0 dBm)\nCOLD_BOOT_AP_PREFLIGHT_PASS\n' \
         "$boot" "$fixture_parent"
@@ -344,6 +387,6 @@ sha256sum "$here/wave7-ap-config.uc" "$here/wave7-ap-config-test.sh" "$here/wave
     "$root/usr/bin/ucode" "$root/sbin/uci" "$root/usr/bin/jsonfilter" \
     "$root/usr/lib/ucode/uci.so" "$root/lib/ld-musl-aarch64.so.1" \
     "$here/native-proof-common.sh" >"$out/inputs.sha256"
-(cd "$out"; sha256sum inputs.sha256 policy.sha256 ./*.log) >"$out/evidence.sha256"
+(cd "$out"; sha256sum inputs.sha256 policy-revision policy.sha256 ./*.log) >"$out/evidence.sha256"
 printf 'ap-config-fixture-verified\n' >"$out/status"
 printf 'WAVE7 AP CONFIGURATION TRANSACTION SELF-TEST PASS (isolated, not RF qualification)\n'
