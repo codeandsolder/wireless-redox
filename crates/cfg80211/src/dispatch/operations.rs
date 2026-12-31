@@ -70,7 +70,7 @@ pub struct InterfaceConfig<'a> {
 
 impl InterfaceConfig<'_> {
     /// Whether this update only confirms the interface's current role.
-    #[must_use]
+    #[must_use = "only a role-only update may be acknowledged without reconfiguration"]
     pub fn role_only(self, role: Role) -> bool {
         self.name.is_none()
             && self.role == role
