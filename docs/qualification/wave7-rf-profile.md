@@ -174,6 +174,39 @@ ceiling in mBm, the stock PDEV request in half-dBm units and the
 configured TX chain count.
 The JSON digest covers the digest of the complete stock observation.
 
+## Wave7 country event on 2026-12-31
+
+The initial AP trial on `bfb8fae1` reached the country request and
+stopped at `Regulatory(Event)`. A supervised development boot captured
+the extended country messages on the original receive path. Both radios
+first reported a US domain. The later integrated-radio response to the
+PL selection had status zero, PHY 0 of 1, country ID 616 and ETSI DFS.
+The AP stayed disabled while the decoder rejected its nested rule tag.
+
+The 520-byte PL event had the following layout. Sizes exclude each
+outer TLV header.
+
+| Position | Tag | Bytes | Contents |
+| --- | ---: | ---: | --- |
+| Fixed | 938 | 312 | Counts and bandwidth limits |
+| Rules | 18 | 180 | Nine elements tagged 608 with 16-byte bodies |
+| Priority | 18 | 8 | One element tagged 1062 with a zero cutoff |
+| FCC limits | 18 | 0 | Empty slot |
+
+The rule array uses the original tag with the extended body. Decode
+the array as a whole, reject a mixed tag set or a 12-byte legacy body,
+and keep all advertised counts and the country, PHY and status checks.
+The 6 GHz rows carried PSD in bit 0. Either that bit or the Linux bit 2
+indication preserves the restriction.
+
+The PL response SHA-256 was
+`e5c93139bb10fe33bede5def2c10f2871e49d88cfe2ddf523d7d7e7ae821f255`.
+The 2.4 GHz row covered 2402–2482 MHz at up to 40 MHz, with power 20,
+antenna gain 0, flags 0 and no PSD field. Local replay of the captured
+response against the signed database and stock reference admitted the
+14 dBm test ceiling for both HT20 and HE20 on channel 1. This describes
+the programmed limits. It does not measure antenna output.
+
 ## Runtime admission
 
 The board record alone cannot enable transmission. The signed regdb,

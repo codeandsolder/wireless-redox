@@ -16,6 +16,9 @@ const CURRENT_COUNTRY: Tag = Tag(607);
 const INIT_COUNTRY: Tag = Tag(647);
 const SCAN_LIST: Tag = Tag(79);
 const CHANNEL: Tag = Tag(80);
+// IPQ5332 and QCN6432 firmware retain the original rule tag for the
+// extended body. The legacy 12-byte body is never valid in this event.
+const RULE_COMPAT: Tag = Tag(608);
 const RULE: Tag = Tag(937);
 const EXT_EVENT: Tag = Tag(938);
 const FIXED_WORDS: usize = 78;
@@ -241,7 +244,11 @@ impl Rule {
             power: value[6],
             antenna_gain: value[7],
             flags: u16::from_le_bytes([value[8], value[9]]),
-            psd_eirp: (value[12] & 4 != 0).then_some(u16::from_le_bytes([value[14], value[15]])),
+            // QSDK sets bit 0, including in the observed Wave7 country
+            // event. The Linux REG_RULE_PSD_INFO definition uses bit 2.
+            // Either indication carries the restriction.
+            psd_eirp: (value[12] & 0b0101 != 0)
+                .then_some(u16::from_le_bytes([value[14], value[15]])),
         };
         (rule.start_mhz < rule.end_mhz && rule.max_bw_mhz != 0).then_some(rule)
     }
@@ -269,13 +276,45 @@ pub struct Event<'a> {
     counts: [u8; 11],
 }
 
-fn unique(message: Message<'_>, tag: Tag) -> Result<Option<&[u8]>, Error> {
-    let mut records = message.tlvs.iter().filter(|record| record.tag == tag);
-    let first = records.next().map(|record| record.value);
-    if records.next().is_some() {
+// QSDK WMITLV_TABLE_WMI_REG_CHAN_LIST_CC_EXT_EVENTID. ARRAY_STRUCT is
+// a repeated container tag. Its position determines the field, even when
+// the firmware supplies a zero-length placeholder. Only the first array
+// carries the rules described by the fixed counts.
+fn fields(message: Message<'_>) -> Result<(&[u8], Tlvs<'_>), Error> {
+    let mut records = message.tlvs.iter();
+    let header = records
+        .next()
+        .filter(|r| r.tag == EXT_EVENT)
+        .ok_or(Error::Event)?;
+    let mut array = || match records.next() {
+        Some(record) if record.tag == Tag::ARRAY_STRUCT => {
+            Tlvs::parse(record.value).map_err(Error::from)
+        }
+        Some(_) => Err(Error::Event),
+        None => Tlvs::parse(&[]).map_err(Error::from),
+    };
+    let rules = array()?;
+    // Channel preference does not change the grant. Reject unmodelled
+    // per-frequency FCC power limits and extra 6 GHz metadata. C2C is
+    // not advertised or applied by this driver.
+    let priority = array()?;
+    let fcc = array()?;
+    let capabilities = array()?;
+    let metadata = array()?;
+    if priority
+        .iter()
+        .any(|r| r.tag != Tag(1062) || r.value.len() != 4)
+        || fcc.iter().next().is_some()
+        || capabilities.iter().count() > 1
+        || capabilities
+            .iter()
+            .any(|r| r.tag != Tag(1249) || !matches!(r.value, [0 | 1, 0, 0, 0]))
+        || metadata.iter().next().is_some()
+        || records.next().is_some()
+    {
         return Err(Error::Event);
     }
-    Ok(first)
+    Ok((header.value, rules))
 }
 
 impl<'a> Event<'a> {
@@ -287,7 +326,7 @@ impl<'a> Event<'a> {
         if message.header.id != MessageId::REG_CHAN_LIST_EXT {
             return Err(Error::WrongMessage);
         }
-        let header = unique(message, EXT_EVENT)?.ok_or(Error::Event)?;
+        let (header, rules) = fields(message)?;
         let (words, tail) = header.as_chunks::<4>();
         if !tail.is_empty() {
             return Err(Error::Event);
@@ -317,13 +356,14 @@ impl<'a> Event<'a> {
         if field(0) == 0 && total == 0 {
             return Err(Error::RuleCount);
         }
-        let rules = Tlvs::parse(unique(message, Tag::ARRAY_STRUCT)?.unwrap_or_default())?;
         if rules.iter().count() != total {
             return Err(Error::RuleCount);
         }
-        if rules
-            .iter()
-            .any(|record| record.tag != RULE || Rule::decode(record.value).is_none())
+        let tag = rules.iter().next().map_or(RULE, |record| record.tag);
+        if !matches!(tag, RULE | RULE_COMPAT)
+            || rules
+                .iter()
+                .any(|record| record.tag != tag || Rule::decode(record.value).is_none())
         {
             return Err(Error::Rule);
         }

@@ -5,6 +5,7 @@ use wireless_ath12k::{
     ce_owner::{self, Buffer, Identity, IoError, OwnerSlot, Rx, RxIo, StatusIo, Tx, TxIo},
     ce_profile::{self, HostPipe},
     ce_wire::{self, Window},
+    dp_lmac::PhyStatus,
     htc::{Endpoint, Ready, Service},
     srng::{self, DestinationIo, RemoteIo, Slot, SourceIo},
     transport::{self, BootIdentity, Transport, TransportSlot},
@@ -2173,6 +2174,7 @@ fn programmed_cookies(
 fn begin_lmac_with_cookie_tables(
     transport: &mut Transport,
     rings: &wireless_ath12k::dp_lmac::Initialized,
+    status: PhyStatus,
 ) -> Result<(), String> {
     use wireless_ath12k::{
         cookie_hw::{self, GroupLayout, Member, Table, Tables},
@@ -2218,7 +2220,7 @@ fn begin_lmac_with_cookie_tables(
         Err(transport::Error::CookieTables(cookie_hw::Error::Layout))
     );
     assert_eq!(transport.lmac_step(), None);
-    check(transport.begin_lmac(rings, &cookies))?;
+    check(transport.begin_lmac_with_status(rings, &cookies, status))?;
     assert_eq!(
         transport.begin_lmac(rings, &cookies),
         Err(transport::Error::LmacAlreadyStarted)
@@ -2228,13 +2230,18 @@ fn begin_lmac_with_cookie_tables(
 
 #[test]
 fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
+    lmac_publication(PhyStatus::Enabled)?;
+    lmac_publication(PhyStatus::Disabled)
+}
+
+fn lmac_publication(status: PhyStatus) -> Result<(), String> {
     use wireless_ath12k::dp_lmac::{Plan, Step};
     let (mut transport, _) = radio_initialized()?;
     let init = *transport.radio_ready().ok_or("radio")?.plan();
     let hardware = wmi_fixture::hardware(init)?;
     let rings =
         check(check(Plan::new(&hardware, lmac_memory()?))?.initialize(&mut DpIo::default()))?;
-    begin_lmac_with_cookie_tables(&mut transport, &rings)?;
+    begin_lmac_with_cookie_tables(&mut transport, &rings, status)?;
     let backend = Backend::default();
     let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
     let mut tx = tx_ring(backend.clone(), &mut slots)?;
@@ -2253,7 +2260,7 @@ fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
         assert_eq!(transport.monitor_mode(), None);
         let frame = check(transport.prepare_lmac())?.ok_or("frame")?;
         let expected = frame.bytes()[8..].to_vec();
-        assert_lmac_payload(step, &expected, &rings)?;
+        assert_lmac_payload(step, &expected, &rings, status)?;
         let length = check(u16::try_from(frame.bytes().len()))?;
         let owner = check(u32::try_from(index))? + 1;
         let mut pending = [Some(ce_owner::HtcSend {
@@ -2267,6 +2274,7 @@ fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
         );
         assert_eq!(transport.lmac_step(), Some(step));
         check(transport.cancel(pending[0].take().ok_or("pending")?.reservation, None))?;
+        assert_eq!(transport.monitor_mode(), None);
         let retry = check(transport.prepare_lmac())?.ok_or("retry")?;
         assert_eq!(&retry.bytes()[8..], expected);
         pending[0] = Some(ce_owner::HtcSend {
@@ -2289,7 +2297,10 @@ fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
     assert_eq!(transport.lmac_step(), Some(Step::Complete));
     assert_eq!(
         transport.monitor_mode(),
-        Some(wireless_ath12k::dp_lmac::MonitorMode::Status)
+        Some(match status {
+            PhyStatus::Enabled => wireless_ath12k::dp_lmac::MonitorMode::Status,
+            PhyStatus::Disabled => wireless_ath12k::dp_lmac::MonitorMode::Disabled,
+        })
     );
     assert!(check(transport.prepare_lmac())?.is_none());
     Ok(())
@@ -2299,6 +2310,7 @@ fn assert_lmac_payload(
     step: wireless_ath12k::dp_lmac::Step,
     expected: &[u8],
     rings: &wireless_ath12k::dp_lmac::Initialized,
+    status: PhyStatus,
 ) -> Result<(), String> {
     use wireless_ath12k::dp_lmac::Step;
     if step == Step::CompactFilter {
@@ -2328,6 +2340,13 @@ fn assert_lmac_payload(
             .collect::<Vec<_>>()
         );
     } else if step == Step::MonitorStatusFilter {
+        if status == PhyStatus::Disabled {
+            let mut disabled = [0; 68];
+            disabled[..4].copy_from_slice(&0x000c_010c_u32.to_le_bytes());
+            disabled[4..8].copy_from_slice(&2048_u32.to_le_bytes());
+            assert_eq!(expected, disabled);
+            return Ok(());
+        }
         assert_eq!(
             expected,
             [
@@ -3363,7 +3382,7 @@ fn vdev_runtime_from(mut transport: Transport) -> Result<(Transport, Endpoint), 
     let hardware = wmi_fixture::hardware(init)?;
     let rings =
         check(check(Plan::new(&hardware, lmac_memory()?))?.initialize(&mut DpIo::default()))?;
-    begin_lmac_with_cookie_tables(&mut transport, &rings)?;
+    begin_lmac_with_cookie_tables(&mut transport, &rings, PhyStatus::Enabled)?;
     assert_eq!(
         transport.allocate_vdev(),
         Err(transport::Error::LmacNotReady)

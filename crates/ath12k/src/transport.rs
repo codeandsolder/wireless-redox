@@ -1978,6 +1978,20 @@ impl Transport {
         rings: &dp_lmac::Initialized,
         cookies: &crate::cookie_hw::Programmed,
     ) -> Result<(), Error> {
+        self.begin_lmac_with_status(rings, cookies, dp_lmac::PhyStatus::Enabled)
+    }
+
+    /// Bind the original ring set with an explicit PHY status subscription.
+    /// The initial filter is committed by the final LMAC publication.
+    ///
+    /// # Errors
+    /// Same boot, radio, cookie and single-bind requirements as [`Self::begin_lmac`].
+    pub fn begin_lmac_with_status(
+        &mut self,
+        rings: &dp_lmac::Initialized,
+        cookies: &crate::cookie_hw::Programmed,
+        phy_status: dp_lmac::PhyStatus,
+    ) -> Result<(), Error> {
         if rings.init().boot() != self.boot {
             return Err(Error::WrongBoot);
         }
@@ -1992,7 +2006,7 @@ impl Transport {
         cookies
             .member(rings.cmem(), rings.init().profile())
             .map_err(Error::CookieTables)?;
-        self.lmac = Some(dp_lmac::Program::new(rings));
+        self.lmac = Some(dp_lmac::Program::new(rings, phy_status));
         Ok(())
     }
 
@@ -5537,7 +5551,7 @@ impl Transport {
                 if let Some(program) = &mut self.lmac {
                     program.step = step.next();
                     if matches!(step, dp_lmac::Step::MonitorStatusFilter) {
-                        program.monitor = Some(dp_lmac::MonitorMode::Status);
+                        program.monitor = Some(program.phy_status.mode());
                     }
                 }
                 Lane::Running

@@ -9,6 +9,8 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 source "$here/wave7-production-package.sh"
 [[ $# == 7 ]] || fail 'usage: PROFILE OPENWRT KERNEL ADMISSION_DIR ORIGINAL_MODULE SOURCE_REV NEW_EVIDENCE_DIR'
 development_profile=$1
+jobs=${WAVE7_DEVELOPMENT_JOBS:-8}
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || fail 'WAVE7_DEVELOPMENT_JOBS must be a positive integer'
 live=${WIRELESS_REDOX_LIVE_UMAC_TEST:-0}
 [[ $live == 0 || ( $live == 1 && $development_profile == coldboot ) ]] ||
     fail 'live UMAC test requires the coldboot profile'
@@ -133,17 +135,19 @@ cmp "$work/source/kernel/probe/patches/0002-genl-native-dispatch.patch" \
 # Use the original OpenWrt KERNEL_MAKE, including its managed compiler,
 # target linker, Rust metadata and architecture selection. MO isolates all
 # regenerable objects from the source checkout and admitted kernel.
+# The package makefile clears MAKEFLAGS. Pass the finite job limit through
+# PKG_JOBS so Kbuild starts its own jobserver.
 cat > "$work/development.mk" <<'MAKE'
 .PHONY: wave7-development-module
 wave7-development-module:
 	test "$(LINUX_DIR)" -ef "$(DEV_KERNEL)"
-	$(KERNEL_MAKE) M="$(DEV_SOURCE)" MO="$(DEV_OUTPUT)" WIRELESS_REDOX_COLD_BOOT=1 WIRELESS_REDOX_WAVE7_AP=$(DEV_AP) WIRELESS_REDOX_WAVE7_RF_SHA256=$(DEV_RF) WIRELESS_REDOX_LIVE_UMAC_RECOVERY=$(DEV_LIVE) WIRELESS_REDOX_LIVE_UMAC_TEST=$(DEV_LIVE) WIRELESS_REDOX_POWERED_DIAGNOSTIC=$(DEV_POWERED) WIRELESS_REDOX_POWERED_IDLE_TRIAL=$(DEV_IDLE) modules
+	+$(KERNEL_MAKE) $(PKG_JOBS) M="$(DEV_SOURCE)" MO="$(DEV_OUTPUT)" WIRELESS_REDOX_COLD_BOOT=1 WIRELESS_REDOX_WAVE7_AP=$(DEV_AP) WIRELESS_REDOX_WAVE7_RF_SHA256=$(DEV_RF) WIRELESS_REDOX_LIVE_UMAC_RECOVERY=$(DEV_LIVE) WIRELESS_REDOX_LIVE_UMAC_TEST=$(DEV_LIVE) WIRELESS_REDOX_POWERED_DIAGNOSTIC=$(DEV_POWERED) WIRELESS_REDOX_POWERED_IDLE_TRIAL=$(DEV_IDLE) modules
 MAKE
 make -C "$tree/package/kernel/wireless-redox" "TOPDIR=$tree" -f Makefile \
     -f "$work/development.mk" "DEV_KERNEL=$kernel" \
     "DEV_AP=$ap" "DEV_RF=$rf" "DEV_LIVE=$live" "DEV_SOURCE=$work/source/kernel/production/ath12k" \
     "DEV_OUTPUT=$work/module" "DEV_POWERED=$powered" "DEV_IDLE=$idle" \
-    -j8 V=s wave7-development-module > "$evidence/build.log" 2>&1
+    "PKG_JOBS=-j$jobs" V=s wave7-development-module > "$evidence/build.log" 2>&1
 # Verify actual Kbuild switch selection; an older source may ignore a
 # newly introduced switch instead of refusing it.
 check_cfg() {

@@ -194,8 +194,138 @@ fn malformed_events_never_expose_partial_rules() -> Result<(), Error> {
         Err(Error::Rule)
     );
     let mut duplicate = bytes;
-    duplicate.extend(record(Tag::ARRAY_STRUCT, &[]));
+    duplicate.extend(record(Tag::ARRAY_STRUCT, &rules));
     assert_eq!(Event::parse(Message::parse(&duplicate)?), Err(Error::Event));
+    Ok(())
+}
+
+#[test]
+fn wave7_rule_tag_requires_extended_bodies_and_preserves_psd() -> Result<(), Error> {
+    // The tags, priority slot and 2.4 GHz limits reflect the integrated
+    // radio's PL response. Use a reduced two-rule inventory.
+    let mut fixed = [0; 78];
+    fixed[2] = u32::from_le_bytes(*b"PL\0\0");
+    fixed[3] = 1;
+    fixed[6] = 2;
+    fixed[9] = 40;
+    fixed[12] = 1;
+    fixed[35] = 2;
+    fixed[36] = 320;
+    fixed[64] = 1;
+    let rules = [
+        0x0260_0010,
+        0x09b2_0962,
+        0x0014_0028,
+        0,
+        0,
+        0x0260_0010,
+        0x1919_1739,
+        0x0017_0140,
+        0x0200,
+        0x000a_0001,
+    ];
+    let mut bytes = event(&fixed, &rules);
+    bytes.extend(record(Tag::ARRAY_STRUCT, &[0x0426_0004, 0]));
+    bytes.extend(record(Tag::ARRAY_STRUCT, &[]));
+    let parsed = Event::parse(Message::parse(&bytes)?)?;
+    assert_eq!(parsed.alpha2(), *b"PL");
+    let first = parsed.rules(RuleSet::Ghz2).next().ok_or(Error::Rule)?;
+    assert_eq!(
+        (first.start_mhz, first.end_mhz, first.max_bw_mhz),
+        (2402, 2482, 40)
+    );
+    assert_eq!(
+        (first.power, first.antenna_gain, first.psd_eirp),
+        (20, 0, None)
+    );
+    let indoor = parsed
+        .rules(RuleSet::Ap(PowerClass::Indoor))
+        .next()
+        .ok_or(Error::Rule)?;
+    assert_eq!(
+        (indoor.start_mhz, indoor.end_mhz, indoor.psd_eirp),
+        (5945, 6425, Some(10))
+    );
+
+    let mut mixed = rules;
+    mixed[5] = 0x03a9_0010;
+    assert_eq!(
+        Event::parse(Message::parse(&event(&fixed, &mixed))?),
+        Err(Error::Rule)
+    );
+    // Short, non-extended rules share tag 608 but have no PSD field.
+    fixed[64] = 0;
+    let short = [0x0260_000c, rules[1], rules[2], rules[3]];
+    assert_eq!(
+        Event::parse(Message::parse(&event(&fixed, &short))?),
+        Err(Error::Rule)
+    );
+    Ok(())
+}
+
+#[test]
+fn trailing_empty_arrays_preserve_the_first_complete_rule_inventory() -> Result<(), Error> {
+    let (fixed, rules) = fixture();
+    let bytes = event(&fixed, &rules);
+    let expected = Event::parse(Message::parse(&bytes)?)?;
+    let mut extended = bytes.clone();
+    for _ in 0..4 {
+        extended.extend(record(Tag::ARRAY_STRUCT, &[]));
+        assert_eq!(Event::parse(Message::parse(&extended)?)?, expected);
+    }
+    extended.extend(record(Tag::ARRAY_STRUCT, &[]));
+    assert_eq!(Event::parse(Message::parse(&extended)?), Err(Error::Event));
+
+    let mut reordered = event(&fixed, &[]);
+    reordered.extend(record(Tag::ARRAY_STRUCT, &rules));
+    assert_eq!(Event::parse(Message::parse(&reordered)?), Err(Error::Event));
+    let mut duplicate_fixed = bytes;
+    duplicate_fixed.extend(record(Tag(938), &fixed));
+    assert_eq!(
+        Event::parse(Message::parse(&duplicate_fixed)?),
+        Err(Error::Event)
+    );
+    Ok(())
+}
+
+#[test]
+fn country_extensions_are_typed_and_cannot_replace_the_rule_array() -> Result<(), Error> {
+    let (fixed, rules) = fixture();
+    let bytes = event(&fixed, &rules);
+    let expected = Event::parse(Message::parse(&bytes)?)?;
+    let priority = (1062 << 16) | 4;
+    let capabilities = (1249 << 16) | 4;
+    let mut extended = bytes.clone();
+    extended.extend(record(Tag::ARRAY_STRUCT, &[priority, 5500]));
+    extended.extend(record(Tag::ARRAY_STRUCT, &[]));
+    assert_eq!(Event::parse(Message::parse(&extended)?)?, expected);
+    extended.extend(record(Tag::ARRAY_STRUCT, &[capabilities, 1]));
+    extended.extend(record(Tag::ARRAY_STRUCT, &[]));
+    let parsed = Event::parse(Message::parse(&extended)?)?;
+    assert_eq!(parsed, expected);
+    assert_eq!(
+        parsed.rules(RuleSet::Ghz2).next().map(|rule| rule.power),
+        Some(10)
+    );
+
+    // The positions are independent. Never pick up misplaced, truncated,
+    // or unsupported constraints as the channel rules.
+    for (slot, content) in [
+        (0, &[capabilities, 1][..]),
+        (0, &[priority]),
+        (0, &[(1062 << 16) | 8, 5500, 1]),
+        (1, &[(1111 << 16) | 4, (18 << 16) | 0x096c]),
+        (2, &[capabilities, 2]),
+        (2, &[capabilities, 0, capabilities, 1]),
+        (3, &[(1250 << 16) | 0x14, 0, 1, 20, 80, 1]),
+    ] {
+        let mut malformed = bytes.clone();
+        for _ in 0..slot {
+            malformed.extend(record(Tag::ARRAY_STRUCT, &[]));
+        }
+        malformed.extend(record(Tag::ARRAY_STRUCT, content));
+        assert!(Event::parse(Message::parse(&malformed)?).is_err());
+    }
     Ok(())
 }
 

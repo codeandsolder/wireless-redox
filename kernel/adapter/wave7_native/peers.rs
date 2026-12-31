@@ -2,7 +2,10 @@
 //! Process-context station mutations. Firmware, shared MAC, and packet
 //! producer ownership stay in the original Core throughout the request.
 
-use super::{Completion, DResult, Device, Member, Protocol, Published, commands, data, keys};
+use super::{
+    Completion, DResult, Device, Member, Protocol, Published, commands, data, keys,
+    management::Stage,
+};
 use crate::{
     ap_control::{Authority, Failure},
     data_peer::Progress as Physical,
@@ -257,6 +260,21 @@ impl Lease<'_> {
     }
 
     fn station(&self, request: Peer<'_>, create: bool) -> DResult<()> {
+        let authorize = request.flag(uapi::NL80211_STA_FLAG_AUTHORIZED) == Some(true);
+        if create {
+            self.observe(Stage::StationAssociationRequested);
+        }
+        if authorize {
+            self.observe(Stage::AuthorizationRequested);
+        }
+        let result = self.update_station(request, create);
+        if authorize && result.is_err() {
+            self.observe(Stage::AuthorizationFailed);
+        }
+        result
+    }
+
+    fn update_station(&self, request: Peer<'_>, create: bool) -> DResult<()> {
         const ASSOC: u32 = 1 << uapi::NL80211_STA_FLAG_ASSOCIATED;
         const AUTH: u32 = 1 << uapi::NL80211_STA_FLAG_AUTHENTICATED;
         if request.link.is_some()
@@ -337,9 +355,15 @@ impl Lease<'_> {
         match progress {
             Progress::Retained => Ok(()),
             Progress::Associate { authorize } => {
-                self.drive(|| self.advance_association(identity))?;
+                let result = self.drive(|| self.advance_association(identity));
+                self.observe(if result.is_ok() {
+                    Stage::StationAssociated
+                } else {
+                    Stage::StationAssociationFailed
+                });
+                result?;
                 if authorize {
-                    self.drive(|| self.authorization(identity).map(Next::Done))?;
+                    self.finish_authorization(identity, true)?;
                 }
                 Ok(())
             }
@@ -347,10 +371,26 @@ impl Lease<'_> {
                 if !open {
                     keys::delete_pairwise(self, identity, address)?;
                 }
-                self.drive(|| self.authorization(identity).map(Next::Done))
+                self.finish_authorization(identity, open)
             }
             Progress::Disassociate => Err(Denied::UNSUPPORTED),
         }
+    }
+
+    fn observe(&self, stage: Stage) {
+        if cfg!(wireless_redox_wave7_ap)
+            && let Some(route) = self.member.management()
+        {
+            route.observe(stage);
+        }
+    }
+
+    fn finish_authorization(&self, identity: Single, open: bool) -> DResult<()> {
+        self.drive(|| self.authorization(identity).map(Next::Done))?;
+        if open {
+            self.observe(Stage::StationAuthorized);
+        }
+        Ok(())
     }
 
     fn advance_association(&self, identity: Single) -> DResult<Next<()>> {

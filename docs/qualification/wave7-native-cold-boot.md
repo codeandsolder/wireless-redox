@@ -1303,6 +1303,8 @@ by the `verified-coldboot-ap-ram` package verifier. The builder checks the
 admitted build ABI and the separately embedded RAM kernel config. It
 selects the same RF digest from the original module and retained profile,
 checks the package seal, and requires a distinct replacement build ID.
+Kbuild uses eight jobs by default. Set `WAVE7_DEVELOPMENT_JOBS=1` for a
+serial baseline or set another positive job count for the build host.
 
 Use the existing `development-pins`, `development-start`, and `observe
 running` commands with AP observation pins from `prepare --ap`. Startup

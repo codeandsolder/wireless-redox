@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Original Wave7 AP host-MLME subscriptions and management WMI ownership.
 
+#[path = "management/observations.rs"]
+mod observations;
+
 use core::{convert::Infallible, num::NonZeroU64};
 use kernel::{
     prelude::*,
@@ -27,13 +30,10 @@ use wireless_cfg80211::{
         production::Response,
     },
 };
-use wireless_ieee80211::{
-    fifo::Fifo,
-    frame::{Frame, FrameType},
-    management::Header,
-    scatter::Span,
-};
+use wireless_ieee80211::{fifo::Fifo, frame::Frame, management::Header, scatter::Span};
 
+use self::observations::Observations;
+pub(in super::super) use self::observations::Stage;
 use super::{DResult, Device, Global, Published};
 use crate::{
     genl::{self, Net},
@@ -439,6 +439,7 @@ pub(in super::super) struct Route {
     publisher: genl::Publisher,
     hif: hif_start::Owner<Protocol>,
     group: Group,
+    observations: Observations,
     #[pin]
     queues: Mutex<Queues>,
     #[pin]
@@ -456,6 +457,7 @@ impl Route {
         publisher: genl::Publisher,
         hif: hif_start::Owner<Protocol>,
         group: Group,
+        observe_ap: bool,
     ) -> Result<Arc<Self>> {
         let boot = hif.boot();
         let queues = Queues {
@@ -468,6 +470,7 @@ impl Route {
         Arc::pin_init(
             pin_init!(Self {
                 core, id, boot, publisher, hif, group,
+                observations: Observations::new(observe_ap),
                 queues <- kernel::new_mutex!(queues, "wave7-management-queues"),
                 work <- DelayedWork::new(kernel::c_str!("wave7-management"),
                     kernel::static_lock_class!(), kernel::c_str!("wave7-management-delay"),
@@ -475,6 +478,14 @@ impl Route {
             }),
             GFP_KERNEL,
         )
+    }
+
+    pub(in super::super) fn observe(&self, stage: Stage) {
+        if self.observations.first(stage) {
+            // Stages concern the configured radio as a whole; concurrent
+            // RX, TX and station callers do not share a peer or frame ID.
+            pr_info!("Wave7 AP MLME stage={:?}\n", stage);
+        }
     }
 
     /// The original receive owner crosses the firmware callback without
@@ -503,8 +514,15 @@ impl Route {
 
     fn enqueue_rx(this: &Arc<Self>, frame: Reception) {
         let mut queues = this.queues.lock();
-        if !queues.sealed && queues.rx.push(frame).is_ok() {
+        if queues.sealed {
+            return;
+        }
+        let management = matches!(frame, Reception::Management(_));
+        if queues.rx.push(frame).is_ok() {
             crate::irq_lock::reschedule(this.clone(), 0);
+        } else if management {
+            drop(queues);
+            this.observe(Stage::ManagementRxQueueFull);
         }
     }
 
@@ -584,22 +602,41 @@ impl Route {
         if frame.len() > MAX_FRAME {
             return Ok(());
         }
-        if Frame::parse(frame).is_ok_and(|parsed| {
-            let control = parsed.control();
-            control.frame_type() == FrameType::Management && control.subtype() == 8
-        }) {
-            return self.process_beacon(radio, metadata, frame);
-        }
-        let mut payload = Arena::allocate(frame.len() + 128, || 0).map_err(platform)?;
-        let result = self.with_admission(|runtime| {
-            self.core.live(self.id, |device, registry| {
-                device.management_rx(&runtime, registry, radio, metadata, frame, &mut payload)
-            })?
-        })?;
-        if let Some(Some((net, event))) = result {
+        let delivered = match Frame::parse(frame).ok().and_then(Subtype::from_frame) {
+            Some(subtype) if subtype.in_mask(1 << 8) => {
+                return self.process_beacon(radio, metadata, frame);
+            }
+            Some(Subtype::AUTHENTICATION) => {
+                self.observe(Stage::AuthenticationReceived);
+                Some(Stage::AuthenticationDelivered)
+            }
+            Some(subtype) if subtype.in_mask((1 << 0) | (1 << 2)) => {
+                self.observe(Stage::AssociationReceived);
+                Some(Stage::AssociationDelivered)
+            }
+            _ => None,
+        };
+        let result = (|| {
+            let mut payload = Arena::allocate(frame.len() + 128, || 0).map_err(platform)?;
+            let result = self.with_admission(|runtime| {
+                self.core.live(self.id, |device, registry| {
+                    device.management_rx(&runtime, registry, radio, metadata, frame, &mut payload)
+                })?
+            })?;
+            let Some(Some((net, event))) = result else {
+                return Ok(false);
+            };
             self.publisher.notify(Some(&net), event, &payload)?;
+            Ok(true)
+        })();
+        if let Some(delivered) = delivered {
+            self.observe(match result {
+                Ok(true) => delivered,
+                Ok(false) => Stage::MlmeRxUnrouted,
+                Err(_) => Stage::MlmeRxFailed,
+            });
         }
-        Ok(())
+        result.map(|_| ())
     }
 
     #[inline(never)]
@@ -716,16 +753,30 @@ impl Route {
             // A fenced boot owns the retirement without waking a restarted MLME.
             return Ok(());
         }
-        let mut payload = Arena::allocate(frame.len() + 128, || 0).map_err(platform)?;
-        let event = replies::ManagementStatus {
-            interface: interface?,
-            namespace: net.id(),
-            cookie,
-            frame: Span::linear(frame),
-            acked: matches!(retired.status, Status::Acked { .. }),
+        let mlme = Frame::parse(frame).is_ok_and(is_mlme_response);
+        if mlme {
+            match retired.status {
+                Status::Acked { .. } => self.observe(Stage::MlmeTxAcked),
+                Status::Failed { .. } => self.observe(Stage::MlmeTxFailed),
+                _ => (),
+            }
         }
-        .event(genl::standalone_encoding(&mut payload))?;
-        self.publisher.notify(Some(net), event, &payload)
+        let result = (|| {
+            let mut payload = Arena::allocate(frame.len() + 128, || 0).map_err(platform)?;
+            let event = replies::ManagementStatus {
+                interface: interface?,
+                namespace: net.id(),
+                cookie,
+                frame: Span::linear(frame),
+                acked: matches!(retired.status, Status::Acked { .. }),
+            }
+            .event(genl::standalone_encoding(&mut payload))?;
+            self.publisher.notify(Some(net), event, &payload)
+        })();
+        if mlme && result.is_err() {
+            self.observe(Stage::MlmeTxStatusDeliveryFailed);
+        }
+        result
     }
 
     fn timeout(&self) -> Option<u64> {
@@ -763,10 +814,12 @@ impl Route {
         if let Some(identity) = expired {
             // Transport checks the exact allocation again. A completion
             // that raced this pass already removed that lower owner.
-            let _ = self.hif.with_runtime(|runtime| {
-                let _ = runtime.controller.management_timeout(identity);
-                Ok(())
+            let timed_out = self.hif.with_runtime(|runtime| {
+                Ok(runtime.controller.management_timeout(identity).is_ok())
             });
+            if matches!(timed_out, Ok(true)) {
+                self.observe(Stage::ManagementTxTimedOut);
+            }
             return Some(0);
         }
         if ba.is_some() {
@@ -1240,11 +1293,17 @@ fn receive_frame<'a>(
 
 use crate::wave7_control::management as wmi;
 
+fn is_mlme_response(frame: Frame<'_>) -> bool {
+    Subtype::from_frame(frame)
+        .is_some_and(|subtype| subtype.in_mask((1 << 1) | (1 << 3) | (1 << 11)))
+}
+
 struct Packet {
     frame: Arena<u8>,
     frequency_khz: Option<u32>,
     duration_ms: Option<u32>,
     no_ack: bool,
+    mlme: bool,
 }
 
 impl Packet {
@@ -1266,6 +1325,7 @@ impl Packet {
             frequency_khz: frame.frequency_khz,
             duration_ms: frame.duration_ms,
             no_ack: frame.no_ack,
+            mlme: is_mlme_response(parsed),
         })
     }
 
@@ -1297,10 +1357,20 @@ pub(crate) struct FrameWork {
 
 impl FrameWork {
     pub(super) fn execute(self) -> DResult<Response> {
+        if self.packet.mlme {
+            self.route.observe(Stage::MlmeTxRequested);
+        }
         let response = self
             .route
             .with_admission(|runtime| self.run(&runtime))
             .and_then(|result| result.ok_or(dispatch::Error::BUSY));
+        if self.packet.mlme {
+            self.route.observe(match response {
+                Ok(_) => Stage::MlmeTxPublished,
+                Err(dispatch::Error::BUSY) => Stage::MlmeTxBusy,
+                Err(_) => Stage::MlmeTxRejected,
+            });
+        }
         if response.is_err() {
             let _ = self.route.core.terminal(self.route.id, |device, _| {
                 device.management_mut()?.cancel(self.ticket)?;
