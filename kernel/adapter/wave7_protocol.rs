@@ -174,6 +174,7 @@ impl Member {
         publisher: genl::Publisher,
         hif: hif_start::Owner<Protocol>,
         group: super::wlfw_group::Group,
+        observe_ap: bool,
     ) -> wireless_cfg80211::dispatch::Result<()> {
         use wireless_cfg80211::dispatch;
         self.sink.bind(
@@ -184,9 +185,15 @@ impl Member {
             Device::credit,
             Device::data_drained,
         )?;
-        let management =
-            management::Route::allocate(core.clone(), id, publisher, hif.clone(), group.clone())
-                .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
+        let management = management::Route::allocate(
+            core.clone(),
+            id,
+            publisher,
+            hif.clone(),
+            group.clone(),
+            observe_ap,
+        )
+        .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
         // RadioOwners::matches requires all four exact original TCL
         // indices. No separate physical queue or ring is allocated.
         let pump = Pump::allocate(
@@ -613,6 +620,20 @@ impl htc::Protocol for Protocol {
     fn rejected(&self, boot: BootIdentity, reason: htc_ingress::Error) {
         if boot != self.0.boot() || reason == htc_ingress::Error::WrongBoot {
             self.0.halt();
+        } else if cfg!(wireless_redox_wave7_ap) {
+            use wireless_ath12k::transport::Error;
+            let stage = match reason {
+                htc_ingress::Error::Transport(Error::ManagementRx(_)) => {
+                    management::Stage::ManagementRxRejected
+                }
+                htc_ingress::Error::Transport(Error::ManagementTx(_)) => {
+                    management::Stage::ManagementTxCompletionRejected
+                }
+                _ => return,
+            };
+            if let Some(route) = self.0.management() {
+                route.observe(stage);
+            }
         }
     }
 

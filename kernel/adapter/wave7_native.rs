@@ -1117,6 +1117,7 @@ impl RuntimeUpper for Upper {
             family.publisher,
             hif.clone(),
             self.group.clone(),
+            self.board.is_some(),
         )?;
         if self.board.is_none() {
             return Ok(());
