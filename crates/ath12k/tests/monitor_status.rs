@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use wireless_ath12k::{
-    monitor::{End, Record},
+    monitor::{self, Completion, End, Record},
     monitor_status::{
         BUFFER_ADDRESS, Cursor, DOT11_OFFSET, DUMMY, Discard, Error, Event, Fragment, PPDU_END,
         STATUS_DONE, VisitError,
@@ -229,24 +229,35 @@ fn consumer_fault_stops_remaining_records() -> Result<(), String> {
 
 #[test]
 fn wave7_rx_inclusive_end_bounds_the_final_status_value() -> Result<(), String> {
-    // Synthetic framing for the observed PPDU 2, END_OFFSET 95, tag 293.
+    // Synthetic framing for the Wave7 boot reports (offset 95, tag 293).
     let mut bytes = tlv(100, 72, 0, &[0; 72]);
     bytes.extend(tlv(STATUS_DONE, 8, 0, &[0; 8]));
     assert_eq!(bytes.len(), 96);
-    let mut raw = record(2, End::Ppdu, &bytes)?;
-    raw.bytes = 95;
     assert!(matches!(
         Fragment::parse(&bytes[..95]),
         Err(Error::Value(STATUS_DONE))
     ));
-    let bounded = check(raw.with_inclusive_rx_end())?;
-    assert_eq!(bounded.bytes, 96);
-    assert!(check(Fragment::parse(&bytes[..usize::from(bounded.bytes)]))?.done());
-    raw.bytes = 2047;
-    assert_eq!(check(raw.with_inclusive_rx_end())?.bytes, 2048);
-    raw.bytes = 2048;
-    assert!(raw.with_inclusive_rx_end().is_err());
-    raw.end = End::Flush;
-    assert_eq!(check(raw.with_inclusive_rx_end())?, raw);
+    // PPDU 0, initiator set, ring 0, first wrap. Feed the original wire
+    // descriptor into the same cursor used by both native boot paths.
+    let mut wire = [0; monitor::BYTES];
+    wire[12..].copy_from_slice(&0x1006_005f_u32.to_le_bytes());
+    let Completion::Buffer(decoded) = check(monitor::destination(wire))? else {
+        return Err("missing monitor record".into());
+    };
+    assert_eq!(usize::from(decoded.bytes), bytes.len());
+    let mut seen = Vec::new();
+    check(Cursor::default().visit(decoded, &bytes, |event| {
+        seen.push(observe(event));
+        Ok::<(), ()>(())
+    }))?;
+    assert_eq!(
+        seen,
+        [
+            Seen::Begin(0),
+            Seen::Tag(0, 100),
+            Seen::Tag(0, STATUS_DONE),
+            Seen::Complete(0)
+        ]
+    );
     Ok(())
 }

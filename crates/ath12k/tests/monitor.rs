@@ -126,7 +126,7 @@ fn descriptor_fields_and_empty_cookie_are_independent() -> Result<(), String> {
         check(monitor::destination(wire(
             0xfffc_0003,
             0x1234_5678,
-            0xba56_0800
+            0xba56_07ff
         )))?,
         Completion::Buffer(Record {
             id: 3,
@@ -144,17 +144,17 @@ fn descriptor_fields_and_empty_cookie_are_independent() -> Result<(), String> {
         (2, End::Ppdu),
         (3, End::Truncated),
     ] {
-        let Completion::Buffer(record) =
-            check(monitor::destination(wire(1, 2, (reason << 16) | 0x0800)))?
-        else {
-            return Err("buffer".into());
-        };
-        assert_eq!(record.end, end);
-        let invalid = monitor::destination(wire(1, 2, (reason << 16) | 0x0801));
-        if end.has_data() {
-            assert_eq!(invalid, Err(Error::Extent(2049)));
-        } else {
-            assert!(invalid.is_ok());
+        for offset in 0..=0x0fff_u16 {
+            let decoded = monitor::destination(wire(1, 2, (reason << 16) | u32::from(offset)));
+            if end.has_data() && offset >= 2048 {
+                assert_eq!(decoded, Err(Error::Extent(offset)));
+                continue;
+            }
+            let Completion::Buffer(record) = check(decoded)? else {
+                return Err("buffer".into());
+            };
+            assert_eq!(record.end, end);
+            assert_eq!(record.bytes, if end.has_data() { offset + 1 } else { 0 });
         }
     }
     Ok(())
@@ -447,7 +447,7 @@ fn malformed_descriptor_retains_exact_wire_and_unreturned_owner() -> Result<(), 
     assert_eq!(report.posted, 3);
 
     let io = Io::default();
-    let mut invalid = wire(1, 0x1234_5678, 0xba56_0801);
+    let mut invalid = wire(1, 0x1234_5678, 0xba56_0800);
     invalid[4..8].copy_from_slice(&0xfeed_beef_u32.to_le_bytes());
     *io.records.borrow_mut() = vec![wire(0, 0, 1 << 16), invalid, wire(2, 2, 2 << 16)];
     io.remote.set(12);
@@ -469,7 +469,7 @@ fn malformed_descriptor_retains_exact_wire_and_unreturned_owner() -> Result<(), 
         Some(PollError::Descriptor {
             slot: 1,
             wire: invalid,
-            reason: Error::Extent(2049),
+            reason: Error::Extent(2048),
         })
     );
     assert_eq!(
