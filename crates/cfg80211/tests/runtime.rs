@@ -161,7 +161,7 @@ fn grant(rf: &mut rf::Owner<'_, rf::Policy<'_>>, bssid: [u8; 6], now: u64) -> Te
             channel,
             operation: rf::Operation::Client(network),
             phy: rf::Phy::Eht,
-            power: Some(rf::PowerEvidence {
+            power: Some(rf::PowerEvidence::Measured {
                 eirp_gain: 600,
                 antenna_gain: 400,
                 spectral_spreading: 1000,

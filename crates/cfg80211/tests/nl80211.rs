@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::{NonZeroU32, NonZeroU64};
-use wireless_cfg80211::nl80211::{Attributes, Error, Interface, MichaelEvent, Multicast};
+use wireless_cfg80211::{
+    dispatch::operations::InterfaceConfig,
+    inventory::capability::Role,
+    nl80211::{
+        Attributes, Error, Interface, MichaelEvent, Multicast,
+        decoder::{Attribute, Features, INDEX_LEN, RequestHeader},
+        uapi,
+    },
+};
 use wireless_mac80211::{
     rx_fragments::PacketNumber,
     rx_security::{Algorithm, Install, Keys, Outcome, Scope, Traffic},
@@ -16,6 +24,113 @@ fn attributes_pad_and_fail_without_mutation() -> Result<(), Error> {
     assert_eq!(&bytes[2..4], &6u16.to_ne_bytes());
     assert_eq!(&bytes[4..8], &[1, 2, 3, 0]);
     assert_eq!(&bytes[8..], &[0xaa; 8]);
+    Ok(())
+}
+
+#[test]
+fn set_interface_role_confirmation_rejects_all_unqualified_changes() {
+    let update = InterfaceConfig {
+        name: None,
+        role: Role::Ap,
+        address: None,
+        four_addr: None,
+        socket_owner: false,
+        radio_mask: None,
+        monitor_flags: None,
+        mesh_id: None,
+    };
+    assert!(update.role_only(Role::Ap));
+    assert!(!update.role_only(Role::Station));
+    assert!(
+        !InterfaceConfig {
+            role: Role::Station,
+            ..update
+        }
+        .role_only(Role::Ap)
+    );
+    assert!(
+        !InterfaceConfig {
+            address: Some([2, 0, 0, 0, 0, 1]),
+            ..update
+        }
+        .role_only(Role::Ap)
+    );
+    assert!(
+        !InterfaceConfig {
+            four_addr: Some(false),
+            ..update
+        }
+        .role_only(Role::Ap)
+    );
+}
+
+#[test]
+fn openwrt_startup_set_interface_frame_is_only_ap_role_confirmation() -> Result<(), String> {
+    // Captured from complete-startup.netlink: nl80211 SET_INTERFACE,
+    // NLM_F_REQUEST|NLM_F_ACK, WDEV=1 and IFTYPE=AP.
+    let payload = [
+        0x06, 0, 0, 0, 0x0c, 0, 0x99, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x08, 0, 0x05, 0, 3, 0, 0, 0,
+    ];
+    let header = RequestHeader::parse(&payload, 0x0005, Features::default())
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(header.command(), uapi::NL80211_CMD_SET_INTERFACE);
+    let mut index = [0; INDEX_LEN];
+    let request = header
+        .validate(&mut index)
+        .map_err(|error| format!("{error:?}"))?;
+    let wdev = request
+        .get(uapi::NL80211_ATTR_WDEV)
+        .and_then(Attribute::u64)
+        .ok_or("missing WDEV")?;
+    let iftype = request
+        .get(uapi::NL80211_ATTR_IFTYPE)
+        .and_then(Attribute::u32)
+        .ok_or("missing IFTYPE")?;
+    assert_eq!(wdev, 1);
+    assert_eq!(iftype, u32::from(Role::Ap as u8));
+    assert!(request.get(uapi::NL80211_ATTR_IFNAME).is_none());
+    assert!(request.get(uapi::NL80211_ATTR_IFINDEX).is_none());
+    assert!(request.get(uapi::NL80211_ATTR_MAC).is_none());
+    assert!(request.get(uapi::NL80211_ATTR_4ADDR).is_none());
+    Ok(())
+}
+
+#[test]
+fn openwrt_startup_new_interface_frame_requests_an_ap_netdev() -> Result<(), String> {
+    // Captured from complete-startup.netlink. 0x0405 is request, ACK,
+    // and NLM_F_CREATE; the request names an AP, MAC, and WIPHY.
+    let payload = [
+        0x07, 0, 0, 0, 0x13, 0, 0x04, 0, b'w', b'a', b'v', b'e', b'7', b'-', b'd', b'i', b'a',
+        b'g', b'-', b'a', b'p', b'0', 0, 0, 0x08, 0, 0x05, 0, 3, 0, 0, 0, 0x0a, 0, 0x06, 0, 0x02,
+        0x12, 0x34, 0x56, 0x78, 0x9a, 0, 0, 0x08, 0, 0x01, 0, 0, 0, 0, 0,
+    ];
+    let header = RequestHeader::parse(&payload, 0x0405, Features::default())
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(header.command(), uapi::NL80211_CMD_NEW_INTERFACE);
+    let mut index = [0; INDEX_LEN];
+    let request = header
+        .validate(&mut index)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(
+        request
+            .get(uapi::NL80211_ATTR_WIPHY)
+            .and_then(Attribute::u32),
+        Some(0)
+    );
+    assert_eq!(
+        request.get(uapi::NL80211_ATTR_IFNAME).map(Attribute::bytes),
+        Some(&b"wave7-diag-ap0\0"[..])
+    );
+    assert_eq!(
+        request
+            .get(uapi::NL80211_ATTR_IFTYPE)
+            .and_then(Attribute::u32),
+        Some(u32::from(Role::Ap as u8))
+    );
+    assert_eq!(
+        request.get(uapi::NL80211_ATTR_MAC).map(Attribute::bytes),
+        Some(&[0x02, 0x12, 0x34, 0x56, 0x78, 0x9a][..])
+    );
     Ok(())
 }
 

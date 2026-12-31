@@ -9,7 +9,7 @@ use kernel::prelude::*;
 use wireless_ath12k::{
     ap_control::{self, Step, TemplateSource, Transaction},
     htc_ingress,
-    transport::{self, RetirementError},
+    transport::{self, ApPowerStep, RetirementError},
     vdev::{Command, Receipt, Ticket},
     wmi_vdev::{Start, StartProfile},
 };
@@ -136,6 +136,8 @@ pub(crate) struct Owner {
     mapped: Option<htc::Pending>,
     unmapped: Option<RetirementError>,
     profile: Option<StartProfile>,
+    power_next: Option<ApPowerStep>,
+    power_profile: Option<StartProfile>,
     deadline: Option<u64>,
 }
 
@@ -176,6 +178,8 @@ impl Owner {
                 mapped: None,
                 unmapped: None,
                 profile: None,
+                power_next: Some(ApPowerStep::TxChains),
+                power_profile: None,
                 deadline: None,
             } ? Failure))
     }
@@ -260,6 +264,60 @@ impl Owner {
             }
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn advance_power<P: htc::Protocol>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        profile: StartProfile,
+    ) -> core::result::Result<Option<Progress>, Failure> {
+        if self
+            .power_profile
+            .is_some_and(|expected| expected != profile)
+        {
+            return Err(Failure::Kernel(EINVAL));
+        }
+        let Some(step) = self.power_next else {
+            return Ok(None);
+        };
+        if !(2400..=2500).contains(&profile.channel.primary_mhz) {
+            return Ok(None);
+        }
+        if let Some(pending) = self.mapped.as_mut() {
+            if !runtime
+                .controller
+                .publish(runtime.hif, pending)
+                .map_err(Failure::Publish)?
+            {
+                return Ok(Some(retry()));
+            }
+            // These are ordered CE publications. SET_PARAM has no reply;
+            // retain the independent VDEV/regulatory profile checks.
+            self.mapped = None;
+            self.power_next = step.next();
+            return Ok(Some(Progress::Again));
+        }
+        match runtime
+            .controller
+            .prepare_ap_power(self.transaction.target(), profile, step)
+        {
+            Ok(pending) => {
+                self.mapped = Some(pending);
+                self.power_profile = Some(profile);
+                Ok(Some(Progress::Again))
+            }
+            Err(htc::PrepareError::Mapping {
+                reason, retirement, ..
+            }) => {
+                self.unmapped = retirement;
+                Err(Failure::Kernel(reason))
+            }
+            Err(htc::PrepareError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::NoCredits { .. },
+            ))) => Ok(Some(retry())),
+            Err(error) => Err(Failure::Prepare(error)),
+        }
     }
 
     #[inline(never)]
@@ -403,6 +461,12 @@ impl Owner {
             _ => {}
         }
         let profile = self.qualify(runtime, authority, link)?;
+        if self.transaction.step() == Step::Start
+            && let Some(progress) =
+                self.advance_power(runtime, profile.ok_or(Failure::Kernel(EINVAL))?)?
+        {
+            return Ok(progress);
+        }
         if self.mapped.is_some() {
             self.publish(runtime, link, profile)
         } else {
@@ -474,14 +538,18 @@ impl Owner {
         self.check_boot(runtime)?;
         self.cancel_unmapped(runtime)?;
         if let Some(pending) = self.mapped.as_mut() {
-            let Some(htc::Ticket::Vdev(ticket)) = pending.ticket() else {
-                return Err(Failure::Kernel(EINVAL));
+            let ticket = match pending.ticket() {
+                Some(htc::Ticket::Vdev(ticket)) => Some(ticket),
+                None if self.power_profile.is_some() && self.power_next.is_some() => None,
+                _ => return Err(Failure::Kernel(EINVAL)),
             };
             runtime
                 .controller
                 .cancel(pending)
                 .map_err(Failure::Publish)?;
-            self.transaction.cancelled(ticket).map_err(Failure::State)?;
+            if let Some(ticket) = ticket {
+                self.transaction.cancelled(ticket).map_err(Failure::State)?;
+            }
             self.mapped = None;
         }
         self.transaction.validate(link).map_err(Failure::State)?;

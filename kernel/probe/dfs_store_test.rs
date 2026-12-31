@@ -212,7 +212,7 @@ fn checkpoint_roundtrip(
                     .map_err(|_| EINVAL)?,
                 operation: RfOperation::Cac(PowerClass::Legacy),
                 phy: Phy::Eht,
-                power: Some(PowerEvidence {
+                power: Some(PowerEvidence::Measured {
                     eirp_gain: 600,
                     antenna_gain: 400,
                     spectral_spreading: 1000,

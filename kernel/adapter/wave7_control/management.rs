@@ -164,6 +164,7 @@ impl Ap {
         request: FrameTx<'a>,
         peer: Option<&ApPeer>,
         cookie: Option<NonZeroU64>,
+        sequence: wireless_ieee80211::sequence::Sequence,
     ) -> Outcome<Qualified<'a>> {
         if request.no_ack && cookie.is_some() {
             return Err(Error::Kernel(EINVAL));
@@ -171,7 +172,13 @@ impl Ap {
         let frame = Frame::parse(request.frame).map_err(|_| Error::Policy(ap::Error::Frame))?;
         let header = Header::parse(frame).map_err(|_| Error::Policy(ap::Error::Frame))?;
         let witness = self.tx_witness(runtime, authority, header.addresses.receiver, peer)?;
-        let plan = Plan::new(witness.route, request, witness.receiver, witness.policy)
+        let plan = Plan::new(
+            witness.route,
+            request,
+            witness.receiver,
+            witness.policy,
+            sequence,
+        )
             .map_err(Error::Policy)?;
         Ok(Qualified {
             witness,
@@ -325,7 +332,10 @@ impl Qualified<'_> {
     pub(crate) fn clear(self) -> Outcome<Tx> {
         let length = self.plan.clear().map_err(Error::Policy)?.len();
         self.packet(length, KeyProof::Clear, |plan, output| {
-            output.copy_from_slice(plan.clear().map_err(Error::Policy)?);
+            let written = plan.write_clear(output).map_err(Error::Policy)?;
+            if written != output.len() {
+                return Err(Error::Kernel(EINVAL));
+            }
             Ok(())
         })
     }

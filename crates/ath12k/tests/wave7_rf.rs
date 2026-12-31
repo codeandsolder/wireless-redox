@@ -7,6 +7,7 @@ use wireless_ath12k::{
     },
     wmi_regulatory::Modulation,
 };
+use wireless_cfg80211::regulatory::{Limits, PowerEvidence};
 use wireless_ieee80211::channel::{Band, Channel};
 
 const KEY: [u8; 16] = [b'W', b'7', 1, 0, 0, 1, 2, 3, 4, 5, 0, 2, 3, 4, 5, 6];
@@ -41,7 +42,7 @@ fn calibrated_scope_does_not_expand() -> Result<(), Error> {
     let Some(Evidence::AllTx(power)) = profile.evidence(channel, Modulation::Ht) else {
         return Err(Error::Power);
     };
-    assert_eq!(power.spectral_spreading, 0);
+    assert_eq!(power.spreading(), 0);
     assert_eq!(profile.rule().limits.conducted(power), Ok(1245));
     assert_eq!(
         profile.evidence(channel, Modulation::Cck),
@@ -118,6 +119,95 @@ fn wire_units_and_power_overflow_cannot_relax_an_envelope() {
         let mut input = sample();
         input[start..start + 4].copy_from_slice(&value.to_le_bytes());
         assert_eq!(Profile::parse(&input, KEY), Err(Error::Power));
+    }
+}
+
+fn stock() -> [u8; RECORD_BYTES] {
+    let mut bytes = sample();
+    bytes[4] = 2;
+    for (out, value) in bytes[28..44]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip([1400_i32, 2000, 40, 2])
+    {
+        out.copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn controller_reference_requires_matching_program() -> Result<(), Error> {
+    let profile = Profile::parse(&stock(), KEY)?;
+    let Some(Evidence::AllTx(power)) = profile.evidence(profile.channel().channel, Modulation::Ht)
+    else {
+        return Err(Error::Power);
+    };
+    assert_eq!(
+        power,
+        PowerEvidence::Calibrated {
+            reference_mbm: 2000,
+            antenna_setting_mbi: 0
+        }
+    );
+    let board = profile.rule().limits;
+    assert!(board.conducted(power).is_err());
+    let live = Limits {
+        antenna_gain_mbi: Some(0),
+        ..board
+    };
+    assert_eq!(live.conducted(power), Ok(1400));
+    assert_eq!(power.spreading(), 0);
+    assert_eq!(power.antenna_setting(live), 0);
+    for incompatible in [
+        Limits {
+            eirp_mbm: Some(1900),
+            ..live
+        },
+        Limits {
+            eirp_mbm: Some(2100),
+            ..live
+        },
+        Limits {
+            antenna_gain_mbi: Some(100),
+            ..live
+        },
+        Limits {
+            psd_mbm_mhz: Some(1000),
+            ..live
+        },
+        Limits {
+            conducted_mbm: Some(2100),
+            ..live
+        },
+        Limits {
+            conducted_mbm: None,
+            ..live
+        },
+    ] {
+        assert!(incompatible.conducted(power).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn controller_reference_is_limited_to_the_stock_channel_and_pdev() {
+    for (offset, value) in [(6, 2), (8, b'D'), (9, b'T')] {
+        let mut bytes = stock();
+        bytes[offset] = value;
+        assert_eq!(Profile::parse(&bytes, KEY), Err(Error::Scope));
+    }
+    for (offset, value) in [
+        (28, 0_i32),
+        (28, 1501),
+        (28, 2100),
+        (32, 1800),
+        (36, 20),
+        (40, 1),
+    ] {
+        let mut bytes = stock();
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        assert_eq!(Profile::parse(&bytes, KEY), Err(Error::Power));
     }
 }
 

@@ -7,8 +7,12 @@
 //! consumes credits, cancellation returns them. DMA completion alone never
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
+mod ap_power;
 mod ppe_route;
+mod tpc;
 mod tx_monitor;
+pub use ap_power::ApPowerStep;
+pub use tpc::TpcSample;
 pub use tx_monitor::{TxMonitorFrame, TxMonitorProgress, TxMonitorPublication, TxMonitorStep};
 
 use crate::{
@@ -140,6 +144,8 @@ pub enum Error {
     RadioAlreadyReady,
     /// The firmware has not acknowledged WMI initialization.
     RadioNotReady,
+    /// The admitted AP profile has no representable 2.4 GHz power or chain settings.
+    ApPower,
     /// Original discovery did not advertise the TSF/QTimer capture service.
     SnapshotUnsupported,
     /// HTT version negotiation has not completed.
@@ -690,6 +696,7 @@ pub(crate) struct Publication {
     command: Option<ValidatedCommand>,
     key: Option<wmi_key::Ticket>,
     echo: Option<wmi_echo::Ticket>,
+    tpc: bool,
     vdevs: vdev::Publications,
     capture_invalidated: bool,
     twt_radio: Option<ControlTicket>,
@@ -714,6 +721,7 @@ enum LinkCommand {
 enum Purpose {
     Service,
     Echo(wmi_echo::Ticket),
+    Tpc,
     Startup(ControlTicket),
     Monitor(ControlTicket),
     TxMonitor(ControlTicket),
@@ -736,6 +744,10 @@ enum Purpose {
         vdev_revision: u64,
     },
     ClockSnapshot(VifTarget),
+    ApPower {
+        target: VifTarget,
+        program: NonZeroU64,
+    },
     UlOfdma(NonZeroU64),
     TwtRadio(ControlTicket),
     TwtDialog(ControlTicket),
@@ -1336,6 +1348,7 @@ pub struct Transport {
     recovery_start: Option<htt::umac_recovery::Start>,
     dfs_offload: Option<ControlTicket>,
     echo: wmi_echo::Lane,
+    tpc: tpc::Sample,
     twt_radio: TwtRadioPhase,
     ppe_route_prepared: Option<ppe_route::Prepared>,
     twt_prepared: Option<TwtPrepared>,
@@ -1415,6 +1428,7 @@ impl TransportSlot {
             recovery_start: None,
             dfs_offload: None,
             echo: wmi_echo::Lane::new(),
+            tpc: tpc::Sample::Unused,
             twt_radio: TwtRadioPhase::Inactive,
             ppe_route_prepared: None,
             twt_prepared: None,
@@ -3199,6 +3213,7 @@ impl Transport {
         let prepared = self.vdevs.prepare(command, &mut scratch[..length])?;
         self.vdev_revision = revision;
         self.ul_ofdma.revoke_published();
+        self.tpc.vdev_changing(command);
         let mut reservation = match self.reserve(endpoint, prepared.bytes) {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -4908,6 +4923,7 @@ impl Transport {
         if publish {
             self.check_twt_publication_drain(reservation.purpose)?;
             self.validate_radar_revision(reservation)?;
+            self.validate_ap_power_publication(reservation)?;
         }
         match reservation.purpose {
             Purpose::PpeRoute(ticket) => self
@@ -4933,6 +4949,9 @@ impl Transport {
                 .check_armed(generation)
                 .map(|()| None)
                 .map_err(Error::UlOfdma),
+            Purpose::Tpc => self
+                .validate_tpc_publication(reservation, publish)
+                .map(|()| None),
             Purpose::Echo(ticket) => {
                 self.echo.validate(ticket).map_err(Error::Echo)?;
                 Ok(None)
@@ -5282,7 +5301,9 @@ impl Transport {
                     || matches!(id.get(), 0x3e001..=0x3e009)
                     || id.get() == wsi_load::COMMAND
                     || sr_control::owns_command(payload)
+                    || ap_power::owns_command(id, payload)
                     || wmi_echo::owns(id)
+                    || id == wmi::MessageId::REQUEST_HALPHY_CTRL_PATH_STATS
                     || matches!(id.get(), 0x49001 | 0x49002 | 0x47002)
                     // Peer parameter selectors must be individually typed;
                     // the target's nominal force-mode command is a stub.
@@ -5427,6 +5448,7 @@ impl Transport {
                 Lane::Running,
                 Purpose::Service
                 | Purpose::Echo(_)
+                | Purpose::Tpc
                 | Purpose::Key(_)
                 | Purpose::Link(_)
                 | Purpose::Management(_)
@@ -5440,6 +5462,7 @@ impl Transport {
                 | Purpose::TwtDialog(_)
                 | Purpose::SpatialReuse { .. }
                 | Purpose::ClockSnapshot(_)
+                | Purpose::ApPower { .. }
                 | Purpose::Smps(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -5566,6 +5589,7 @@ impl Transport {
                 _,
                 Purpose::Service
                 | Purpose::Echo(_)
+                | Purpose::Tpc
                 | Purpose::Key(_)
                 | Purpose::Link(_)
                 | Purpose::Management(_)
@@ -5581,6 +5605,7 @@ impl Transport {
                 | Purpose::SpatialReuse { .. }
                 | Purpose::WsiLoad(_)
                 | Purpose::ClockSnapshot(_)
+                | Purpose::ApPower { .. }
                 | Purpose::Smps(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -5662,6 +5687,9 @@ impl Transport {
         if let Purpose::Echo(ticket) = reservation.purpose {
             self.echo
                 .retire(ticket, retirement == Retirement::Published);
+        }
+        if reservation.purpose == Purpose::Tpc {
+            self.tpc.retire(retirement == Retirement::Published);
         }
         if let Purpose::Link(command) = reservation.purpose {
             self.cancel_link_prevalidated(command);
@@ -5826,6 +5854,12 @@ impl Transport {
             }
             publication.echo = Some(ticket);
         }
+        if reservation.purpose == Purpose::Tpc {
+            if publication.tpc {
+                return Err(Error::InvalidReservation);
+            }
+            publication.tpc = true;
+        }
         self.record_twt_publication(reservation, publication)?;
         if let Purpose::TwtRadio(ticket) = reservation.purpose {
             if publication.twt_radio.is_some() {
@@ -5899,6 +5933,9 @@ impl Transport {
         }
         if let Some(ticket) = publication.echo {
             self.echo.retire(ticket, true);
+        }
+        if publication.tpc {
+            self.tpc.retire(true);
         }
         if let Some(ticket) = publication.key {
             self.retire_key(ticket, Retirement::Published);
@@ -6332,6 +6369,10 @@ impl Transport {
                     }
                     id if wmi_echo::owns(id) => {
                         return self.accept_echo(endpoint, binding, frame);
+                    }
+                    wmi::MessageId::HALPHY_CTRL_PATH_STATS => {
+                        self.accept_tpc(frame)?;
+                        return Ok(service);
                     }
                     wmi::MessageId::CAL_VERSION_REPORT => {
                         return self.accept_calibration_version(endpoint, binding, frame);

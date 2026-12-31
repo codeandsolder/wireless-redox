@@ -71,7 +71,11 @@ pub(super) fn load(services: &Services) -> Result<Option<Profile>> {
     if !Profile::pins(&crate::wlfw::artifact_digest(bytes.data()), pin) {
         return Err(EACCES);
     }
-    let profile = Profile::parse(bytes.data(), services.integrated_key()).map_err(|_| EINVAL)?;
+    let profile = Profile::parse(bytes.data(), services.integrated_key()).map_err(|error| {
+        pr_err!("Wave7 integrated RF profile rejected: {:?}\n", error);
+        EINVAL
+    })?;
+    pr_info!("Wave7 integrated RF profile pinned, awaiting country selection\n");
     Ok(Some(profile))
 }
 
@@ -239,8 +243,12 @@ impl Device {
         let state = self.regulatory.as_deref_mut().ok_or(Denied::NO_DEVICE)?;
         match state.stage {
             Stage::Idle if state.domain.is_some() => {
-                let input = state.begin(&self.profile).map_err(platform)?;
+                let input = state.begin(&self.profile).map_err(|error| {
+                    pr_err!("Wave7 country and board intersection failed: {:?}\n", error);
+                    platform(error)
+                })?;
                 self.firmware.replace(runtime, input).map_err(platform)?;
+                pr_info!("Wave7 integrated RF country program queued\n");
             }
             Stage::Programming => (),
             _ => return Ok(Next::Idle),
@@ -254,7 +262,9 @@ impl Device {
                     .native_policy(runtime)
                     .map_err(platform)?
                     .ok_or(Denied::STALE)?;
-                state.validate(runtime, &policy)?;
+                state.validate(runtime, &policy).inspect_err(|error| {
+                    pr_err!("Wave7 firmware AP grant rejected: {:?}\n", error);
+                })?;
                 Ok(Next::Install(policy))
             }
         }

@@ -677,6 +677,10 @@ impl Startup {
         self.radio.map(Radio::phy)
     }
 
+    pub(crate) fn max_tx_power(&self) -> Option<u32> {
+        (self.phase() == wmi_startup::Phase::Complete).then_some(self.base?.max_tx_power)
+    }
+
     /// Return the original complete discovery inventory. This is hardware
     /// capability evidence, not a current regulatory authorization.
     #[must_use = "use only the original complete discovery inventory"]

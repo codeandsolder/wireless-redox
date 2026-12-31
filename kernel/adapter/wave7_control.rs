@@ -29,6 +29,7 @@ use wireless_cfg80211::{
     regulatory::{Grant, PolicyProvider},
     runtime::ap::Binding,
 };
+use wireless_ieee80211::sequence::Sequence;
 use wireless_mac80211::{
     ap::{
         BeaconOwner, GroupOwner,
@@ -77,6 +78,7 @@ pub(crate) struct Ap {
     port_policy: Option<PortPolicy>,
     control_port: Option<wireless_cfg80211::runtime::control_port::ap::Binding>,
     pending: Option<Pending>,
+    management_sequence: Sequence,
 }
 
 fn invalid(_: wireless_mac80211::ap::Error) -> Failure {
@@ -158,7 +160,16 @@ impl Ap {
             port_policy: None,
             control_port: None,
             pending: None,
+            management_sequence: Sequence::new(0),
         } ? Failure))
+    }
+
+    /// Reserve the BSS-wide non-QoS management sequence in the same owner
+    /// that survives all frames for this AP incarnation.
+    pub(crate) fn reserve_management_sequence(&mut self) -> Sequence {
+        let sequence = self.management_sequence;
+        self.management_sequence = sequence.advance(1);
+        sequence
     }
 
     pub(crate) const fn target(&self) -> VifTarget {

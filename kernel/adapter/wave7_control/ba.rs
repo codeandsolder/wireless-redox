@@ -11,8 +11,10 @@ use wireless_ath12k::{
     wmi_assoc::Flags,
 };
 use wireless_cfg80211::dispatch::operations::FrameTx;
-use wireless_ieee80211::block_ack::{Action, AddRequest, Delete, Encoding};
-use wireless_ieee80211::sequence::Sequence;
+use wireless_ieee80211::block_ack::{
+    Action, AddRequest, Delete, Encoding, Extension, Parameters,
+};
+use wireless_ieee80211::sequence::SequenceControl;
 use wireless_mac80211::{
     ap::lifecycle::Association,
     rx_ba::{AggregationMode, Capabilities, Reject},
@@ -46,6 +48,37 @@ pub(crate) struct Pending {
     add: bool,
 }
 
+/// Authenticated and association-bound BA action copied out of the WMI
+/// packet before a radio pause or asynchronous REO operation.
+#[derive(Clone, Copy)]
+pub(crate) struct QualifiedAction {
+    witness: Witness,
+    action: ActionOwned,
+}
+
+#[derive(Clone, Copy)]
+enum ActionOwned {
+    Add {
+        encoding: Encoding,
+        dialog_token: u8,
+        parameters: Parameters,
+        timeout_tu: u16,
+        start: SequenceControl,
+        extension: Option<Extension>,
+    },
+    Delete {
+        encoding: Encoding,
+        parameters: wireless_ieee80211::block_ack::DeleteParameters,
+    },
+    Ignored,
+}
+
+impl QualifiedAction {
+    pub(crate) const fn peer(self) -> Single {
+        self.witness.peer
+    }
+}
+
 impl Pending {
     pub(crate) const fn ticket(&self) -> reo::Ticket {
         self.ticket
@@ -54,6 +87,7 @@ impl Pending {
 
 /// An actual acknowledged ADDBA or a definite negotiation decline.
 #[must_use = "send via the original management owner or retire on teardown"]
+#[derive(Clone, Copy)]
 pub(crate) struct Reply {
     guard: ReplyGuard,
     payload: BlockAckReply,
@@ -132,11 +166,10 @@ impl Reply {
     pub(crate) fn prepare<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
         self,
         peer: &ApPeer,
-        ap: &Ap,
+        ap: &mut Ap,
         runtime: &Runtime<'_, P>,
         authority: &mut Authority<'_, '_, '_, I, R>,
         keys: &mut Keys<Key>,
-        sequence: Sequence,
     ) -> core::result::Result<super::management::Tx, super::management::Error> {
         use super::management::Error as TxError;
         let guard = self.guard;
@@ -151,6 +184,7 @@ impl Reply {
         {
             return Err(TxError::Kernel(EINVAL));
         }
+        let sequence = ap.reserve_management_sequence();
         let route = ap
             .receive_route(runtime, authority)
             .map_err(TxError::Route)?;
@@ -159,7 +193,7 @@ impl Reply {
             .payload
             .write_frame(route.bssid, peer.address, sequence, &mut frame)
             .map_err(TxError::Policy)?;
-        let mut tx = Self::prepare_unicast(peer, ap, runtime, authority, keys, frame)?;
+        let mut tx = Self::prepare_unicast(peer, ap, runtime, authority, keys, frame, sequence)?;
         tx.require_block_ack(guard);
         Ok(tx)
     }
@@ -174,6 +208,7 @@ impl Reply {
         authority: &mut Authority<'_, '_, '_, I, R>,
         keys: &mut Keys<Key>,
         frame: &[u8],
+        sequence: wireless_ieee80211::sequence::Sequence,
     ) -> core::result::Result<super::management::Tx, super::management::Error> {
         use super::management::Error as TxError;
         let request = FrameTx {
@@ -184,7 +219,7 @@ impl Reply {
             no_ack: false,
             link: None,
         };
-        let qualified = ap.management_tx(runtime, authority, request, Some(peer), None)?;
+        let qualified = ap.management_tx(runtime, authority, request, Some(peer), None, sequence)?;
         match qualified.protection() {
             Protection::Clear => qualified.clear(),
             Protection::Firmware(_) => {
@@ -225,7 +260,7 @@ impl ApPeer {
     ///
     /// # Safety
     /// The caller holds the affected TID's original RX producer fence.
-    pub(crate) unsafe fn receive_block_ack<
+    pub(crate) fn qualify_block_ack<
         P: htc::Protocol,
         I: ProfileSource,
         R: PolicyProvider,
@@ -236,8 +271,7 @@ impl ApPeer {
         authority: &mut Authority<'_, '_, '_, I, R>,
         admitted: wireless_ath12k::wmi_mgmt::BlockAck<'_>,
         keys: &wireless_mac80211::rx_security::Keys<super::super::crypto::Key>,
-        receive_amsdu: bool,
-    ) -> Outcome<Received> {
+    ) -> Outcome<QualifiedAction> {
         self.check_live_port(ap, runtime, authority)?;
         let (action, revision) = runtime
             .controller
@@ -260,21 +294,89 @@ impl ApPeer {
                 .association(),
             revision,
         };
-        match action {
-            Action::AddRequest(request) => {
+        let action = match action {
+            Action::AddRequest(request) => ActionOwned::Add {
+                encoding: request.encoding,
+                dialog_token: request.dialog_token,
+                parameters: request.parameters,
+                timeout_tu: request.timeout_tu,
+                start: request.start,
+                extension: Extension::parse(request.elements).map_err(|_| Failure::Kernel(EINVAL))?,
+            },
+            Action::Delete(request) if request.parameters.initiator() => ActionOwned::Delete {
+                encoding: request.encoding,
+                parameters: request.parameters,
+            },
+            Action::AddResponse(_) | Action::Delete(_) => ActionOwned::Ignored,
+        };
+        Ok(QualifiedAction { witness, action })
+    }
+
+    /// Apply a previously authenticated action after the caller has paused
+    /// and drained the original RX path.
+    ///
+    /// # Safety
+    /// The caller holds the affected TID's original RX producer fence.
+    pub(crate) unsafe fn receive_block_ack<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &mut self,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        qualified: QualifiedAction,
+        receive_amsdu: bool,
+    ) -> Outcome<Received> {
+        self.check_live_port(ap, runtime, authority)?;
+        if self.identity() != qualified.witness.peer
+            || self.association.as_ref().map(|a| a.station.association())
+                != Some(qualified.witness.association)
+        {
+            return Err(Failure::State(ApError::Stale));
+        }
+        let revision = runtime
+            .controller
+            .peers()
+            .with_peers(|peers| {
+                peers
+                    .ok_or(ENODEV)?
+                    .tx_revision(self.identity().link())
+                    .map_err(|_| EIO)
+            })
+            .map_err(Failure::Kernel)?;
+        if revision != qualified.witness.revision {
+            return Err(Failure::State(ApError::Stale));
+        }
+        match qualified.action {
+            ActionOwned::Add {
+                encoding,
+                dialog_token,
+                parameters,
+                timeout_tu,
+                start,
+                extension,
+            } => {
+                let extension = extension.map(Extension::to_element);
+                let elements = extension.as_ref().map_or(&[][..], |bytes| &bytes[..]);
+                let request = AddRequest {
+                    encoding,
+                    dialog_token,
+                    parameters,
+                    timeout_tu,
+                    start,
+                    elements,
+                };
                 // SAFETY: the frontend retains the original RX fence.
                 match unsafe { self.start_rx_ba(ap, runtime, authority, request, receive_amsdu) } {
                     Ok(PhysicalProgress::Complete(Some(agreement))) => self
-                        .ba_reply(witness, BlockAckReply::Accepted(agreement))
+                        .ba_reply(qualified.witness, BlockAckReply::Accepted(agreement))
                         .map(Received::Reply),
                     Ok(PhysicalProgress::Pending(ticket)) => Ok(Received::Pending(Pending {
                         ticket,
-                        witness,
+                        witness: qualified.witness,
                         add: true,
                     })),
                     Err(Error::Rejected(reason)) => self
                         .ba_reply(
-                            witness,
+                            qualified.witness,
                             BlockAckReply::declined(request, reason, receive_amsdu),
                         )
                         .map(Received::Reply),
@@ -282,19 +384,25 @@ impl ApPeer {
                     Ok(PhysicalProgress::Complete(None)) => Err(Failure::State(ApError::Stale)),
                 }
             }
-            Action::Delete(request) if request.parameters.initiator() => {
+            ActionOwned::Delete { encoding, parameters } => {
+                let request = Delete {
+                    encoding,
+                    parameters,
+                    reason: 0,
+                    remainder: &[],
+                };
                 // SAFETY: the frontend retains the original RX fence.
                 match unsafe { self.stop_rx_ba(ap, runtime, authority, request) }? {
                     PhysicalProgress::Complete(None) => Ok(Received::Complete),
                     PhysicalProgress::Pending(ticket) => Ok(Received::Pending(Pending {
                         ticket,
-                        witness,
+                        witness: qualified.witness,
                         add: false,
                     })),
                     PhysicalProgress::Complete(Some(_)) => Err(Failure::State(ApError::Stale)),
                 }
             }
-            Action::AddResponse(_) | Action::Delete(_) => Ok(Received::Ignored),
+            ActionOwned::Ignored => Ok(Received::Ignored),
         }
     }
 

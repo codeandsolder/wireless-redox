@@ -13,6 +13,8 @@ use crate::wmi::{self, Message, MessageId, Tag, Tlvs};
 pub const PDEV_TX_STATS_MASK: u32 = 1;
 /// HALPHY GET action.
 pub const STATS_GET: u32 = 1;
+/// Complete WMI request length, including the WMI header.
+pub const QUERY_BYTES: usize = 40;
 
 /// Firmware TPC table category selected by the request `subid`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,11 +34,15 @@ pub enum RequestType {
 ///
 /// The request ID is zero, matching the pinned Linux host which zero-allocates
 /// the command and does not set that field. Empty vdev and peer filters follow
-/// the PDEV filter. WMI header ID is 0x16004 (stats group + 3).
+/// the PDEV filter. The body is 36 bytes after the four-byte WMI header.
 #[must_use = "send the command to request firmware TPC telemetry"]
-pub fn query(pdev_id: u32, kind: RequestType) -> [u8; 44] {
-    let mut out = [0; 44];
-    out[0..4].copy_from_slice(&0x0001_6004_u32.to_le_bytes());
+pub fn query(pdev_id: u32, kind: RequestType) -> [u8; QUERY_BYTES] {
+    let mut out = [0; QUERY_BYTES];
+    out[0..4].copy_from_slice(
+        &MessageId::REQUEST_HALPHY_CTRL_PATH_STATS
+            .get()
+            .to_le_bytes(),
+    );
     put_tlv_header(&mut out, 4, Tag::HALPHY_CTRL_PATH_CMD_FIXED_PARAM, 16);
     out[8..12].copy_from_slice(&PDEV_TX_STATS_MASK.to_le_bytes());
     // request_id at 12..16 intentionally remains zero.
@@ -86,6 +92,8 @@ pub enum Error {
     Dimensions,
     /// A bounded destination cannot hold the advertised array.
     Capacity,
+    /// Reported channel does not match the original target.
+    Context,
     /// Required array was absent or did not match the event count.
     Coverage,
     /// Nested TLV stream is malformed.
@@ -209,8 +217,117 @@ impl Assembler {
         if self.finished {
             return Err(Error::Complete);
         }
+        let segment = Segment::parse(bytes, self.pdev_id, self.next_event)?;
+        match segment {
+            Segment::Regulatory { config, power } => {
+                copy_i16(
+                    power,
+                    &mut self.report.reg_power,
+                    &mut self.report.reg_power_len,
+                )?;
+                self.report.config = config;
+            }
+            Segment::Rates1(data) => {
+                copy_i16(data, &mut self.report.rates1, &mut self.report.rates1_len)?;
+            }
+            Segment::Rates2(data) => {
+                copy_i16(data, &mut self.report.rates2, &mut self.report.rates2_len)?;
+            }
+            Segment::Ctl { data, .. } => {
+                copy_i8(data, &mut self.report.ctl, &mut self.report.ctl_len)?;
+                self.finished = true;
+            }
+        }
+        self.next_event += 1;
+        if self.finished {
+            Ok(Some(self.report))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// Single-user config and regulatory values reported for two active TX chains.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Summary {
+    /// Firmware-reported channel, hardware and power configuration.
+    pub config: Config,
+    /// Firmware regulatory ceilings for the first two chain counts, in quarter dBm.
+    pub reg_power_quarter_dbm: [i16; 2],
+    /// Stock debugfs SU CCK 0x100 targets for one and two chains, in quarter dBm.
+    /// Missing entries are printed as NA by stock.
+    pub cck_0x100_quarter_dbm: [Option<i8>; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SummaryAssembler {
+    next_event: u32,
+    summary: Option<Summary>,
+    cck_rate_power: u8,
+}
+
+impl SummaryAssembler {
+    pub(crate) const fn new() -> Self {
+        Self {
+            next_event: 0,
+            summary: None,
+            cck_rate_power: 0,
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        bytes: &[u8],
+        pdev: u32,
+        channel_mhz: u32,
+    ) -> Result<Option<Summary>, Error> {
+        match Segment::parse(bytes, pdev, self.next_event)? {
+            Segment::Regulatory { config, power } => {
+                // Pinned debugfs indexes these entries by chain-count minus one.
+                let &[a, b, c, d] = power.first_chunk::<4>().ok_or(Error::Dimensions)?;
+                if config.channel_mhz != channel_mhz {
+                    return Err(Error::Context);
+                }
+                self.summary = Some(Summary {
+                    config,
+                    reg_power_quarter_dbm: [i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])],
+                    cck_0x100_quarter_dbm: [None; 2],
+                });
+            }
+            Segment::Rates1(data) => {
+                // The first legacy array entry is CCK 0x100. Its low byte is SU power.
+                self.cck_rate_power = *data.first().ok_or(Error::Coverage)?;
+            }
+            Segment::Rates2(_) => {}
+            Segment::Ctl { data, fixed } => {
+                let mut summary = self.summary.ok_or(Error::Coverage)?;
+                if summary.config.tx_chains > 1 {
+                    summary.cck_0x100_quarter_dbm = cck_targets(
+                        fixed,
+                        data,
+                        self.cck_rate_power,
+                        summary.reg_power_quarter_dbm,
+                    )?;
+                }
+                return Ok(Some(summary));
+            }
+        }
+        self.next_event += 1;
+        Ok(None)
+    }
+}
+
+enum Segment<'a> {
+    Regulatory { config: Config, power: &'a [u8] },
+    Rates1(&'a [u8]),
+    Rates2(&'a [u8]),
+    Ctl { data: &'a [u8], fixed: &'a [u8] },
+}
+
+impl<'a> Segment<'a> {
+    fn parse(bytes: &'a [u8], pdev: u32, expected: u32) -> Result<Self, Error> {
         let message = Message::parse(bytes).map_err(Error::Wire)?;
-        if message.header.id != MessageId::new(0x16004).ok_or(Error::WrongMessage)? {
+        if message.header.id != MessageId::HALPHY_CTRL_PATH_STATS {
             return Err(Error::WrongMessage);
         }
         let mut top = message.tlvs.iter();
@@ -218,149 +335,183 @@ impl Assembler {
         if fixed.tag != Tag::HALPHY_CTRL_PATH_EVENT_FIXED_PARAM || fixed.value.len() != 12 {
             return Err(Error::Record);
         }
-        let pdev = u32_at(fixed.value, 0)?;
-        if pdev != self.pdev_id {
+        let received = u32_at(fixed.value, 0)?;
+        if received != pdev {
             return Err(Error::WrongPdev {
-                expected: self.pdev_id,
-                received: pdev,
+                expected: pdev,
+                received,
             });
         }
         let terminal = u32_at(fixed.value, 4)?;
         let event = u32_at(fixed.value, 8)?;
-        if event != self.next_event {
+        if event != expected {
             return Err(Error::Sequence {
-                expected: self.next_event,
+                expected,
                 received: event,
             });
         }
-        if terminal > 1 || terminal != u32::from(event == 3) {
+        if terminal != u32::from(event == 3) {
             return Err(Error::Terminal);
         }
 
-        let records = top.next().ok_or(Error::Coverage)?;
+        // Firmware can emit empty companion array TLVs in any event.
+        let mut fields = top.filter(|record| {
+            !record.value.is_empty()
+                || !matches!(
+                    record.tag,
+                    Tag::ARRAY_STRUCT | Tag::ARRAY_I16 | Tag::ARRAY_BYTE
+                )
+        });
+        let records = fields.next().ok_or(Error::Coverage)?;
         if records.tag != Tag::ARRAY_STRUCT {
             return Err(Error::Coverage);
         }
         let nested = Tlvs::parse(records.value).map_err(Error::Nested)?;
-        let (raw_tag, expected_bytes) = match event {
-            0 => self.parse_first(nested)?,
-            1 => (Tag::ARRAY_I16, Self::parse_rate(nested, 0)?),
-            2 => (Tag::ARRAY_I16, Self::parse_rate(nested, 1)?),
-            3 => (Tag::ARRAY_BYTE, Self::parse_ctl(nested)?),
-            _ => {
-                return Err(Error::Sequence {
-                    expected: self.next_event,
-                    received: event,
-                });
+        let (raw_tag, expected_bytes, config, ctl_fixed) = match event {
+            0 => {
+                let (config, bytes) = parse_first(nested)?;
+                (Tag::ARRAY_I16, bytes, Some(config), &[][..])
             }
+            1 | 2 => (
+                Tag::ARRAY_I16,
+                parse_rate(nested, event - 1)?,
+                None,
+                &[][..],
+            ),
+            3 => {
+                let (fixed, bytes) = parse_ctl(nested)?;
+                (Tag::ARRAY_BYTE, bytes, None, fixed)
+            }
+            _ => return Err(Error::Coverage),
         };
-        let data = top.next().ok_or(Error::Coverage)?;
-        if data.tag != raw_tag || data.value.len() != expected_bytes || top.next().is_some() {
+        let data = fields.next().ok_or(Error::Coverage)?;
+        // Use the metadata's logical length. TLV alignment bytes carry no values.
+        if data.tag != raw_tag
+            || data.value.len() < expected_bytes
+            || (data.value.len() != expected_bytes
+                && data.value.len() != expected_bytes.next_multiple_of(4))
+            || fields.next().is_some()
+        {
             return Err(Error::Coverage);
         }
-        match event {
-            0 => copy_i16(
-                data.value,
-                &mut self.report.reg_power,
-                &mut self.report.reg_power_len,
-            )?,
-            1 => copy_i16(
-                data.value,
-                &mut self.report.rates1,
-                &mut self.report.rates1_len,
-            )?,
-            2 => copy_i16(
-                data.value,
-                &mut self.report.rates2,
-                &mut self.report.rates2_len,
-            )?,
-            3 => copy_i8(data.value, &mut self.report.ctl, &mut self.report.ctl_len)?,
-            _ => return Err(Error::Coverage),
-        }
-        self.next_event += 1;
-        if terminal == 1 {
-            self.finished = true;
-            Ok(Some(self.report))
-        } else {
-            Ok(None)
-        }
+        let data = &data.value[..expected_bytes];
+        Ok(match config {
+            Some(config) => Self::Regulatory {
+                config,
+                power: data,
+            },
+            None if event == 1 => Self::Rates1(data),
+            None if event == 2 => Self::Rates2(data),
+            None => Self::Ctl {
+                data,
+                fixed: ctl_fixed,
+            },
+        })
     }
+}
 
-    fn parse_first(&mut self, records: Tlvs<'_>) -> Result<(Tag, usize), Error> {
-        let mut config = None;
-        let mut reg = None;
-        for item in records.iter() {
-            match item.tag {
-                Tag::TPC_STATS_CONFIG_EVENT => {
-                    if config.is_some() || item.value.len() != 48 {
-                        return Err(Error::Record);
-                    }
-                    config = Some(parse_config(item.value)?);
+fn parse_first(records: Tlvs<'_>) -> Result<(Config, usize), Error> {
+    let mut config = None;
+    let mut reg = None;
+    for item in records.iter() {
+        match item.tag {
+            Tag::TPC_STATS_CONFIG_EVENT => {
+                if config.is_some() || item.value.len() != 48 {
+                    return Err(Error::Record);
                 }
-                Tag::TPC_STATS_REG_PWR_ALLOWED => {
-                    if reg.is_some() || item.value.len() != 24 {
-                        return Err(Error::Record);
-                    }
-                    let len =
-                        usize::try_from(u32_at(item.value, 4)?).map_err(|_| Error::Dimensions)?;
-                    let count = dimensions(item.value, 8, 4)?;
-                    if len != count.checked_mul(2).ok_or(Error::Dimensions)? {
-                        return Err(Error::Dimensions);
-                    }
-                    reg = Some(count);
+                config = Some(parse_config(item.value)?);
+            }
+            Tag::TPC_STATS_REG_PWR_ALLOWED => {
+                if reg.is_some() || item.value.len() != 24 {
+                    return Err(Error::Record);
                 }
-                tag => return Err(Error::UnknownField(tag)),
+                if u32_at(item.value, 0)? != 0 {
+                    return Err(Error::Dimensions);
+                }
+                let bytes =
+                    usize::try_from(u32_at(item.value, 4)?).map_err(|_| Error::Dimensions)?;
+                let count = dimensions(item.value, 8, 4)?;
+                if bytes != count.checked_mul(2).ok_or(Error::Dimensions)? {
+                    return Err(Error::Dimensions);
+                }
+                reg = Some(bytes);
             }
+            tag => return Err(Error::UnknownField(tag)),
         }
-        self.report.config = config.ok_or(Error::Coverage)?;
-        let count = reg.ok_or(Error::Coverage)?;
-        if count > MAX_REG_VALUES {
-            return Err(Error::Capacity);
-        }
-        Ok((
-            Tag::ARRAY_I16,
-            count.checked_mul(2).ok_or(Error::Dimensions)?,
-        ))
     }
+    Ok((config.ok_or(Error::Coverage)?, reg.ok_or(Error::Coverage)?))
+}
 
-    fn parse_rate(records: Tlvs<'_>, expected: u32) -> Result<usize, Error> {
-        let mut found = None;
-        for item in records.iter() {
-            if item.tag != Tag::TPC_STATS_RATES_ARRAY {
-                return Err(Error::UnknownField(item.tag));
-            }
-            if found.is_some() || item.value.len() != 8 {
-                return Err(Error::Record);
-            }
-            let kind = u32_at(item.value, 0)?;
-            let bytes = usize::try_from(u32_at(item.value, 4)?).map_err(|_| Error::Dimensions)?;
-            if kind != expected || bytes == 0 || bytes % 2 != 0 || bytes / 2 > MAX_RATE_WORDS {
-                return Err(Error::Dimensions);
-            }
-            found = Some(bytes);
+fn parse_rate(records: Tlvs<'_>, expected: u32) -> Result<usize, Error> {
+    let mut found = None;
+    for item in records.iter() {
+        if item.tag != Tag::TPC_STATS_RATES_ARRAY {
+            return Err(Error::UnknownField(item.tag));
         }
-        found.ok_or(Error::Coverage)
+        if found.is_some() || item.value.len() != 8 {
+            return Err(Error::Record);
+        }
+        let kind = u32_at(item.value, 0)?;
+        let bytes = usize::try_from(u32_at(item.value, 4)?).map_err(|_| Error::Dimensions)?;
+        if kind != expected || bytes == 0 || bytes % 2 != 0 {
+            return Err(Error::Dimensions);
+        }
+        found = Some(bytes);
     }
+    found.ok_or(Error::Coverage)
+}
 
-    fn parse_ctl(records: Tlvs<'_>) -> Result<usize, Error> {
-        let mut found = None;
-        for item in records.iter() {
-            if item.tag != Tag::TPC_STATS_CTL_PWR_TABLE_EVENT {
-                return Err(Error::UnknownField(item.tag));
-            }
-            if found.is_some() || item.value.len() != 32 {
-                return Err(Error::Record);
-            }
-            let kind = u32_at(item.value, 0)?;
-            let bytes = usize::try_from(u32_at(item.value, 4)?).map_err(|_| Error::Dimensions)?;
-            let dims = dimensions(item.value, 16, 4)?;
-            if kind != 0 || bytes != dims || bytes > MAX_CTL_VALUES {
-                return Err(Error::Dimensions);
-            }
-            found = Some(bytes);
+fn parse_ctl(records: Tlvs<'_>) -> Result<(&[u8], usize), Error> {
+    let mut found = None;
+    for item in records.iter() {
+        if item.tag != Tag::TPC_STATS_CTL_PWR_TABLE_EVENT {
+            return Err(Error::UnknownField(item.tag));
         }
-        found.ok_or(Error::Coverage)
+        if found.is_some() || item.value.len() != 32 {
+            return Err(Error::Record);
+        }
+        let kind = u32_at(item.value, 0)?;
+        let bytes = usize::try_from(u32_at(item.value, 4)?).map_err(|_| Error::Dimensions)?;
+        let dims = dimensions(item.value, 16, 4)?;
+        if kind != 0 || bytes != dims {
+            return Err(Error::Dimensions);
+        }
+        found = Some((item.value, bytes));
     }
+    found.ok_or(Error::Coverage)
+}
+
+fn cck_targets(
+    fixed: &[u8],
+    data: &[u8],
+    rate: u8,
+    regulatory: [i16; 2],
+) -> Result<[Option<i8>; 2], Error> {
+    // Pinned ath12k indexes CTL by chain count, beamforming state, mode and
+    // spatial stream. For SU CCK 0x100, beamforming and stream are both zero.
+    const CCK_2GHZ: usize = 10;
+    const MODULATION_LIMIT: i16 = 126;
+    let streams = usize::try_from(u32_at(fixed, 16)?).map_err(|_| Error::Dimensions)?;
+    let modes = usize::try_from(u32_at(fixed, 20)?).map_err(|_| Error::Dimensions)?;
+    let beamforming = usize::try_from(u32_at(fixed, 24)?).map_err(|_| Error::Dimensions)?;
+    if modes <= CCK_2GHZ {
+        return Ok([None; 2]);
+    }
+    // parse_ctl validated these dimensions' nonzero, bounded total product.
+    let stride = beamforming * modes * streams;
+    let first = CCK_2GHZ * streams;
+    Ok(core::array::from_fn(|chain| {
+        let ctl = i8::from_ne_bytes([*data.get(first + chain * stride)?]);
+        let regulatory = regulatory[chain];
+        if ctl == i8::MIN || regulatory < 0 {
+            return None;
+        }
+        let target = i16::from(rate)
+            .min(i16::from(ctl))
+            .min(regulatory)
+            .min(MODULATION_LIMIT);
+        i8::try_from(target).ok()
+    }))
 }
 
 fn parse_config(bytes: &[u8]) -> Result<Config, Error> {
@@ -439,4 +590,32 @@ fn put_tlv_header(out: &mut [u8], offset: usize, tag: Tag, len: u16) {
     out[offset + 1] = bytes[1];
     out[offset + 2] = bytes[2];
     out[offset + 3] = bytes[3];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, cck_targets};
+
+    #[test]
+    fn cck_targets_require_original_chain_limits() -> Result<(), Error> {
+        let mut fixed = [0; 32];
+        fixed[16] = 1;
+        fixed[20] = 11;
+        fixed[24] = 1;
+        fixed[28] = 2;
+        let mut ctl = [127; 22];
+        ctl[21] = 128;
+        assert_eq!(
+            cck_targets(&fixed, &ctl, 150, [150, 100])?,
+            [Some(126), None]
+        );
+        assert_eq!(cck_targets(&fixed, &ctl, 150, [-1, 100])?, [None; 2]);
+        assert_eq!(
+            cck_targets(&fixed, &ctl[..11], 150, [90, 100])?,
+            [Some(90), None]
+        );
+        fixed[20] = 10;
+        assert_eq!(cck_targets(&fixed, &ctl[..20], 150, [90, 100])?, [None; 2]);
+        Ok(())
+    }
 }

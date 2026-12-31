@@ -66,6 +66,8 @@ mod link_query;
 
 #[path = "htc/ap_removal.rs"]
 mod ap_removal;
+#[path = "htc/tpc.rs"]
+mod tpc;
 #[path = "htc/tx_monitor.rs"]
 mod tx_monitor;
 pub(crate) use ap_removal::ProbeRoute;
@@ -239,6 +241,10 @@ struct Shared<P: Protocol> {
     #[pin]
     delivery_work: DelayedWork<Self>,
     #[pin]
+    tpc_work: DelayedWork<Self, 1>,
+    #[pin]
+    tpc_retained: Lock<Option<tpc::Retained>, IrqSave>,
+    #[pin]
     wake: Lock<Option<Arc<dyn super::wlfw_group::Kick>>, IrqSave>,
     #[pin]
     monitor_wake: Lock<MonitorWake, IrqSave>,
@@ -248,6 +254,7 @@ struct Shared<P: Protocol> {
 
 kernel::impl_has_delayed_work! {
     impl{P: Protocol} HasDelayedWork<Shared<P>> for Shared<P> { self.delivery_work }
+    impl{P: Protocol} HasDelayedWork<Shared<P>, 1> for Shared<P> { self.tpc_work }
 }
 
 impl<P: Protocol> WorkItem for Shared<P> {
@@ -255,6 +262,14 @@ impl<P: Protocol> WorkItem for Shared<P> {
 
     fn run(this: Arc<Self>) {
         Controller { shared: this }.drain_delivery();
+    }
+}
+
+impl<P: Protocol> WorkItem<1> for Shared<P> {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        Controller { shared: this }.finish_ap_tpc();
     }
 }
 
@@ -302,6 +317,47 @@ impl<P: Protocol> Controller<P> {
         let ingress = Ingress::new(boot, storage).map_err(|_| EINVAL)?;
         let management = management::State::new()?;
         let delivery = deferred::allocate()?;
+        let suspend_changed = kernel::new_condvar!("ath12k-htc-suspend-changed");
+        let wake = Lock::new(
+            None,
+            kernel::c_str!("ath12k-htc-start-wake"),
+            kernel::static_lock_class!(),
+        );
+        let monitor_wake = Lock::new(
+            MonitorWake {
+                serial: 0,
+                worker: None,
+            },
+            kernel::c_str!("ath12k-htc-monitor-wake"),
+            kernel::static_lock_class!(),
+        );
+        let recovery_wake = Lock::new(
+            None,
+            kernel::c_str!("ath12k-htc-recovery-wake"),
+            kernel::static_lock_class!(),
+        );
+        let management = Lock::new(
+            management,
+            kernel::c_str!("wireless-redox-mgmt-tx"),
+            kernel::static_lock_class!(),
+        );
+        let delivery = Lock::new(
+            delivery,
+            kernel::c_str!("wireless-redox-htc-delivery"),
+            kernel::static_lock_class!(),
+        );
+        let delivery_work = kernel::new_delayed_work!("ath12k-htc-delivery");
+        let tpc_work = kernel::new_delayed_work!("ath12k-ap-tpc");
+        let tpc_retained = Lock::new(
+            None,
+            kernel::c_str!("ath12k-ap-tpc-retained"),
+            kernel::static_lock_class!(),
+        );
+        let ingress = Lock::new(
+            ingress,
+            kernel::c_str!("wireless-redox-htc-ingress"),
+            kernel::static_lock_class!(),
+        );
         let shared = Arc::pin_init(
             pin_init!(Shared {
                 boot,
@@ -311,20 +367,16 @@ impl<P: Protocol> Controller<P> {
                 group_admission,
                 closed: AtomicBool::new(false),
                 boot_evidence_serial: AtomicU64::new(0),
-                suspend_changed <- kernel::new_condvar!("ath12k-htc-suspend-changed"),
-                wake <- Lock::new(None, kernel::c_str!("ath12k-htc-start-wake"), kernel::static_lock_class!()),
-                monitor_wake <- Lock::new(MonitorWake { serial: 0, worker: None },
-                    kernel::c_str!("ath12k-htc-monitor-wake"), kernel::static_lock_class!()),
-                recovery_wake <- Lock::new(None,
-                    kernel::c_str!("ath12k-htc-recovery-wake"), kernel::static_lock_class!()),
-                management <- Lock::new(management, kernel::c_str!("wireless-redox-mgmt-tx"), kernel::static_lock_class!()),
-                delivery <- Lock::new(delivery, kernel::c_str!("wireless-redox-htc-delivery"), kernel::static_lock_class!()),
-                delivery_work <- kernel::new_delayed_work!("ath12k-htc-delivery"),
-                ingress <- Lock::new(
-                    ingress,
-                    kernel::c_str!("wireless-redox-htc-ingress"),
-                    kernel::static_lock_class!(),
-                ),
+                suspend_changed <- suspend_changed,
+                wake <- wake,
+                monitor_wake <- monitor_wake,
+                recovery_wake <- recovery_wake,
+                management <- management,
+                delivery <- delivery,
+                delivery_work <- delivery_work,
+                tpc_work <- tpc_work,
+                tpc_retained <- tpc_retained,
+                ingress <- ingress,
             }),
             GFP_KERNEL,
         )?;
@@ -1955,6 +2007,31 @@ impl<P: Protocol> Controller<P> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
         Ok(ingress.transport_mut()?.scan_state())
+    }
+
+    /// Map one original AP power command. Its exact inactive VDEV and
+    /// programmed country ticket are checked again at the CE doorbell.
+    pub(crate) fn prepare_ap_power(
+        &self,
+        target: VifTarget,
+        profile: wireless_ath12k::wmi_vdev::StartProfile,
+        step: transport::ApPowerStep,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_ap_power(target, profile, step)?)
+        };
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(pipe, None, frame.into_reservation(), mapped)
     }
 
     /// Map the typed VDEV frame outside the transport lock. Its lifecycle

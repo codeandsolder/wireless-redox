@@ -110,7 +110,7 @@ fn request(ch: Channel, active: bool) -> TestResult<rf::Request> {
             rf::Operation::Listen(rf::PowerClass::Legacy)
         },
         phy: rf::Phy::Ofdm,
-        power: active.then_some(rf::PowerEvidence {
+        power: active.then_some(rf::PowerEvidence::Measured {
             eirp_gain: 300,
             antenna_gain: 200,
             spectral_spreading: 1000,

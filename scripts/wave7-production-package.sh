@@ -701,8 +701,8 @@ check_coldboot_ap_profile() (
         fail 'missing original AP RF binary'
     digest=$(sha256sum "$profile") || return 1
     [[ ${digest%% *} == "$pin" ]] || fail 'installed AP RF binary differs from build'
-    "$tools/wave7-package-tool.sh" "$scratch" wave7-rf-profile "$review" "$measurements" \
-        "$scratch/replayed-rf.bin" >/dev/null || fail 'failed to replay AP RF review'
+    "$tools/wave7-package-tool.sh" "$scratch" wave7-rf-profile --firmware-root "$root" \
+        "$review" "$measurements" "$scratch/replayed-rf.bin" >/dev/null || fail 'failed to replay AP RF profile'
     cmp -s "$scratch/replayed-rf.bin" "$profile" || fail 'installed AP RF binary differs from review'
     printf '%s\n' "$pin"
 )

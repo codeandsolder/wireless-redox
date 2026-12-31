@@ -1,11 +1,72 @@
 # Wave7 integrated radio RF profile
 
 This is a per-device input to the opt-in cold-boot AP build. Keep the
-review, measurements and binary private. They identify a physical board.
+profile, factory identity, reference and binary private.
 The normal diagnostic, powered experiments, live UMAC trial and external
 QCN6432 do not consume a profile.
 
-## What must be established first
+## Reuse the stock power controller on the original board
+
+The v2 path supports the original integrated antennas, two transmit
+chains, Poland, channel 1 at 2412 MHz and HT20 or HE20. It is specific
+to the observed Wave7 installation. It takes the stock firmware's
+per-rate calibration as the reference. It makes no claim to a measured
+antenna gain, conducted output or radiated power.
+
+Collect the reference from the running stock OpenWrt installation over
+the trusted wired connection. The target script only reads state. Use
+the original board with its stock radio configuration and active
+integrated link. Run it before staging the diagnostic.
+
+```sh
+umask 077
+ssh -o StrictHostKeyChecking=yes "$stock" sh -s \
+    < scripts/physical-wireless/wave7-stock-rf.sh > "$private/reference"
+jq -n --arg hash "$(sha256sum "$private/reference" | cut -d' ' -f1)" \
+    '{schema:"wave7-ipq5332-stock-v2", maximum_phy:"HE20",
+      controller_dbm:14, stock_sha256:$hash}' > "$private/profile.json"
+scratch=$(mktemp -d)
+scripts/wave7-package-tool.sh "$scratch" wave7-rf-profile \
+    --firmware-root "$firmware_root" "$private/profile.json" \
+    "$private/reference" "$private/wave7-rf-v1.bin"
+```
+
+The root contains `lib/firmware/ath12k/IPQ5332/hw1.0`. The tool
+compares all 31 files, including the board data, calibration and
+firmware regulatory database, with the original capture. It rejects
+alternate board or calibration overlays. The package check repeats
+the comparison against the linked RAM root. The firmware filename is
+shared with v1. The version byte determines the record format.
+
+The example selects a conservative initial controller setting. Keep
+`controller_dbm` between 1 and 20 inclusive. Stock mac80211 requested
+20 dBm. The stock driver converts that request to 40 half-dBm units
+before applying the firmware limit. The current power shown by `iw`
+can differ.
+
+The stock reference records the five values displayed by the pinned
+ath12k debugfs formatter in order. These are domain 55, 40 from
+`twice_max_reg_power / 2`, raw `power_limit` 80, two configured TX
+chains and 588 enumerated rates. Compare native firmware events using
+those same conversions. The displayed chain and rate counts come from
+host configuration and enumeration. The CCK 80/68 check covers the
+resulting per-chain targets after the stock table limits are applied.
+The raw regulatory vector alone cannot reproduce those targets.
+
+Scan and VDEV power limits, the PDEV limit and the live regulatory grant
+must respect the selected cap. A mismatched country, different antenna
+field, independent antenna constraint, PSD rule or reduced EIRP ceiling
+prevents reuse. The AP sets the original TX and RX masks before the
+power limit and VDEV start. Completion of a transport write alone cannot
+confirm the power applied by the firmware.
+
+For the package command below set `review` to the private profile JSON
+and `measurements` to the stock reference. Recollect after any board,
+firmware, calibration, antenna or installation change. The digest binds
+the observation to the package. Its provenance still depends on the
+trusted collection and image build.
+
+## Use independent measurements
 
 Use a reviewed measurement record or qualified manufacturer data covering
 the actual IPQ5332 radio, calibration, firmware, installation and antennas.
@@ -15,13 +76,13 @@ rates, simultaneous chains, antenna selection and beamforming. The EIRP
 gain is the maximum increase from the programmed power to radiated EIRP,
 including array effects. The driver takes no spectral-spreading credit.
 
-Regulatory and firmware ceilings, a configured transmit power, a stock
+For this v1 path, regulatory and firmware ceilings, a configured transmit power, a stock
 TPC report or an unset antenna-gain field cannot by themselves supply
 these bounds. If the evidence is incomplete, leave the AP build disabled.
 A checksum can bind a review to a file. The reviewer is responsible for
 its accuracy and scope.
 
-## Review and package
+### Measurement review
 
 Use a UTF-8 JSON object at most 16 KiB, with exactly these fields. Integers
 for power and gain are in **hundredths** of the indicated decibel unit,
@@ -53,7 +114,9 @@ scripts/wave7-package-tool.sh "$scratch" wave7-rf-profile \
 sha256sum "$private/wave7-rf-v1.bin"
 ```
 
-Record the printed digest with the review, build and signed image inputs.
+## Build and verify either profile
+
+Record the printed digest with the profile, build and signed image inputs.
 Use that exact digest for `WIRELESS_REDOX_WAVE7_RF_SHA256` with
 `WIRELESS_REDOX_COLD_BOOT=1` and `WIRELESS_REDOX_WAVE7_AP=1`. The module
 must carry precisely this digest in `modinfo -F wave7_rf_sha256`. Package
@@ -96,6 +159,12 @@ channel, bytes 8–9 the country, and bytes 12–27 the physical radio key
 and 11 are zero. Bytes 28–43 are the four signed 32-bit power and gain
 fields in table order. Bytes 44–75 hold the SHA-256 of the original JSON
 bytes, including whitespace. Any edit requires a new review and build.
+
+Version 2 retains the same length and header layout. Bytes 28–43
+instead contain the programmed ceiling in mBm, the stock regulatory
+ceiling in mBm, the stock PDEV request in half-dBm units and the
+configured TX chain count.
+The JSON digest covers the digest of the complete stock observation.
 
 ## Runtime admission
 

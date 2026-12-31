@@ -1193,7 +1193,7 @@ fn shared_context(channel: Channel) -> Result<wireless_cfg80211::regulatory::Con
             channel,
             operation: rf::Operation::Initiate(rf::PowerClass::Legacy),
             phy: rf::Phy::He,
-            power: Some(rf::PowerEvidence {
+            power: Some(rf::PowerEvidence::Measured {
                 eirp_gain: 500,
                 antenna_gain: 400,
                 spectral_spreading: 1000,

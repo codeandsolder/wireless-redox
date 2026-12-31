@@ -287,6 +287,8 @@ impl<P: Protocol> Controller<P> {
     /// No HIF/upper lock may be held while joining the process worker.
     pub(crate) fn join_delivery(&self) -> Result {
         super::super::irq_lock::flush(&self.shared.delivery_work);
+        super::super::irq_lock::flush(&self.shared.tpc_work);
+        self.retire_ap_tpc()?;
         if self.shared.delivery.lock().joined() {
             Ok(())
         } else {

@@ -27,7 +27,7 @@ fn event(
     raw_tag: Tag,
     raw: &[u8],
 ) -> Vec<u8> {
-    let mut out = vec![4, 0x60, 1, 0]; // WMI event ID 0x16004
+    let mut out = vec![0x0f, 0x60, 1, 0]; // WMI event ID 0x1600f
     let mut fixed = Vec::new();
     word(&mut fixed, PDEV);
     word(&mut fixed, u32::from(terminal));
@@ -82,28 +82,19 @@ fn ctl() -> Vec<u8> {
 fn command_matches_pinned_host_request_and_report_assembles() -> Result<(), String> {
     let query = wmi_tpc::query(PDEV, RequestType::MuBeamformed);
     assert_eq!(
-        u32::from_le_bytes(query[0..4].try_into().map_err(|_| "header")?),
-        0x16004
-    );
-    assert_eq!(
-        u32::from_le_bytes(query[8..12].try_into().map_err(|_| "mask")?),
-        1
-    );
-    assert_eq!(
-        u32::from_le_bytes(query[12..16].try_into().map_err(|_| "request id")?),
-        0
-    );
-    assert_eq!(
-        u32::from_le_bytes(query[16..20].try_into().map_err(|_| "action")?),
-        1
-    );
-    assert_eq!(
-        u32::from_le_bytes(query[20..24].try_into().map_err(|_| "subid")?),
-        3
-    );
-    assert_eq!(
-        u32::from_le_bytes(query[28..32].try_into().map_err(|_| "pdev")?),
-        PDEV
+        query.as_slice(),
+        words(&[
+            0x16012,
+            0x0442_0010,
+            1,
+            0,
+            1,
+            3,
+            0x0010_0004,
+            PDEV,
+            0x0010_0000,
+            0x0013_0000
+        ])
     );
 
     let mut a = Assembler::new(PDEV, RequestType::MuBeamformed);
@@ -125,6 +116,12 @@ fn command_matches_pinned_host_request_and_report_assembles() -> Result<(), Stri
 
 #[test]
 fn rejects_wrong_pdev_order_terminal_unknowns_and_lengths() {
+    let mut unrelated = initial();
+    unrelated[..4].copy_from_slice(&0x16004_u32.to_le_bytes());
+    assert_eq!(
+        Assembler::new(PDEV, RequestType::Su).push(&unrelated),
+        Err(Error::WrongMessage)
+    );
     let mut wrong = initial();
     wrong[8..12].copy_from_slice(&9u32.to_le_bytes());
     assert_eq!(

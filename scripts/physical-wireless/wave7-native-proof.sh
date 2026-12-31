@@ -20,7 +20,7 @@ Usage:
 Execute the entire check or run inside one campaign hardware-run, with
 Wave7 and Wyse reserved. The caller owns configuration and restoration.
 Production PINS_RECEIPT and NATIVE_RECEIPT come from wave7-smoke.sh.
-coldboot-check/run requires #404 and the separate wave7-cold-boot.sh pins
+coldboot-check/run requires a Wave7 diagnostic lease (#354, #404 or #470), wave7-cold-boot.sh pins
 and running observation, sealed preflight and AP configuration; it emits
 a diagnostic-only receipt.
 coldboot-lab-check/run additionally owns one temporary Wyse lab SAE
@@ -187,13 +187,13 @@ EOF
         >"$tmp/forbidden.log" 2>&1; then
         die 'production lease accepted for diagnostic traffic'
     fi
-    rg -Fq 'diagnostic traffic requires the #404 issue lease' "$tmp/forbidden.log"
+    rg -Fq 'diagnostic traffic requires a Wave7 cold-boot lease' "$tmp/forbidden.log"
     if "$here/wave7-native-proof.sh" coldboot-lab-check "$tmp/forbidden" "$tmp/lease" \
         missing missing missing missing none ap0 wlp2s0 02:12:34:56:78:9a 2412 20 SAE CCMP CCMP yes \
         >"$tmp/forbidden.log" 2>&1; then
         die 'production lease accepted for diagnostic lab setup'
     fi
-    rg -Fq 'diagnostic traffic requires the #404 issue lease' "$tmp/forbidden.log"
+    rg -Fq 'diagnostic traffic requires a Wave7 cold-boot lease' "$tmp/forbidden.log"
     if "$here/wave7-native-proof.sh" coldboot-lab-check "$tmp/forbidden" "$tmp/lease" \
         missing missing missing missing none ap0 sta0 02:12:34:56:78:9a 2412 20 SAE CCMP CCMP yes \
         >"$tmp/forbidden.log" 2>&1; then
@@ -261,7 +261,7 @@ if [[ $peer != none ]]; then peer=$(realpath -e "$peer"); fi
 read -r _owner issue _devices <<<"$lease_id"
 [[ $issue != 246 || $peer != none ]] || die 'native-to-native proof requires the Wyse module'
 if [[ $proof == coldboot ]]; then
-    [[ $issue == 404 ]] || die 'diagnostic traffic requires the #404 issue lease'
+    wave7_coldboot_issue "$issue" || die 'diagnostic traffic requires a Wave7 cold-boot lease'
     hold=$("$here/wave7-cold-boot.sh" hold-check "$lease") || die 'persistent recovery hold required'
     [[ $hold == "$(cat "$native/hold.json")" ]] || die 'diagnostic recovery hold changed'
     # No association/traffic until the actual AP configuration is
@@ -276,7 +276,7 @@ if [[ $proof == coldboot ]]; then
         die 'diagnostic measurement differs from configured AP/channel/security'
 
 else
-    [[ $issue != 404 ]] || die 'diagnostic lease cannot produce a production proof'
+    if wave7_coldboot_issue "$issue"; then die 'diagnostic lease cannot produce a production proof'; fi
 fi
 
 mkdir -p "$root"

@@ -751,6 +751,10 @@ impl Control<Published, RequestBuffer> for Device {
                 )?;
                 Ok(Accepted::Execute(Work::Create(work)))
             }
+            dispatch::Operation::SetInterface(target, config) => {
+                self.interfaces()?.confirm_role(target, config)?;
+                Ok(Accepted::Respond(Response::Ack))
+            }
             dispatch::Operation::DeleteInterface(target) => {
                 let work = self.interfaces_mut()?.remove(registry, target.id())?;
                 self.management_mut()?.close_interface(target.id());

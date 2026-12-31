@@ -51,7 +51,7 @@ reject() {
 [[ $(verify) == "$hash" ]]
 cp "$work/measurements" "$work/good"
 printf 'wrong\n' >>"$work/measurements"
-reject measurements 'failed to replay AP RF review'
+reject measurements 'failed to replay AP RF profile'
 cp "$work/good" "$work/measurements"
 printf ' ' >>"$work/review"
 reject review 'differs from review'

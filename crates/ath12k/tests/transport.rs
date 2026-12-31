@@ -481,7 +481,7 @@ fn spatial_reuse_commands_cannot_bypass_typed_authorization() -> Result<(), Erro
             Some(Error::ControlState)
         );
     }
-    for parameter in [0xbc_u32, 0xbe, 0xc6] {
+    for parameter in [0xbc_u32, 0xbe, 0xc6, 1, 2, 3] {
         let mut bytes = [0; 20];
         bytes[..4].copy_from_slice(&0x4003_u32.to_le_bytes());
         bytes[4..8].copy_from_slice(&0x0052_000c_u32.to_le_bytes());
@@ -496,7 +496,7 @@ fn spatial_reuse_commands_cannot_bypass_typed_authorization() -> Result<(), Erro
     let mut bytes = [0; 20];
     bytes[..4].copy_from_slice(&0x4003_u32.to_le_bytes());
     bytes[4..8].copy_from_slice(&0x0052_000c_u32.to_le_bytes());
-    bytes[12..16].copy_from_slice(&0x1_u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&0x5_u32.to_le_bytes());
     let token = transport.prepare(endpoint, &bytes)?;
     transport
         .cancel(token, None)

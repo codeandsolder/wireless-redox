@@ -3450,6 +3450,9 @@ mod key_owner;
 #[path = "support/regulatory_owner.rs"]
 mod regulatory_fixture;
 
+#[path = "support/ap_power_owner.rs"]
+mod ap_power_owner;
+
 const fn vdev_create(target: transport::VifTarget) -> wireless_ath12k::vdev::Command<'static> {
     use wireless_ath12k::{
         vdev::Command,

@@ -191,7 +191,7 @@ fn request_def(
             channel: def,
             operation,
             phy: rf::Phy::He,
-            power: board.power(def).or(Some(rf::PowerEvidence {
+            power: board.power(def).or(Some(rf::PowerEvidence::Measured {
                 eirp_gain: 0,
                 antenna_gain: 0,
                 spectral_spreading: 0,

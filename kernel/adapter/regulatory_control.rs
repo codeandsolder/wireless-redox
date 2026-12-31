@@ -1179,10 +1179,7 @@ impl Owner {
             width_mhz: u16::try_from(def.width().segment_khz() / 1000).map_err(|_| EINVAL)?,
             max_power: conducted.div_euclid(100),
             max_reg_power: limits.eirp_mbm.unwrap_or(conducted).div_euclid(100),
-            max_antenna_gain: limits
-                .antenna_gain_mbi
-                .unwrap_or(power.antenna_gain)
-                .div_euclid(100),
+            max_antenna_gain: power.antenna_setting(limits).div_euclid(100),
             passive: grant
                 .admission
                 .restrictions

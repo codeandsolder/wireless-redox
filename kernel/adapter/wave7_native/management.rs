@@ -10,6 +10,7 @@ use kernel::{
 use wireless_ath12k::{
     htc_ingress::{Delivery, Event},
     mgmt_tx::{self, Identity, Status},
+    peer::Single,
     transport::{BootIdentity, Radio},
     wmi_mgmt::Metadata,
 };
@@ -78,11 +79,29 @@ struct Flight {
     uncertain: Option<KBox<wmi::Tx>>,
 }
 
+/// One radio-wide BA negotiation. The pause and original peer owner remain
+/// retained until REO status and, when needed, the guarded WMI reply receipt.
+struct BaFlow {
+    interface: InterfaceId,
+    peer: Single,
+    /// Dropped only after REO completion and any terminal reply receipt.
+    _pause: super::rx::Pause,
+    stage: BaStage,
+}
+
+enum BaStage {
+    Request(crate::wave7_control::ba::QualifiedAction),
+    Pending(Option<crate::wave7_control::ba::Pending>),
+    Reply(crate::wave7_control::ba::Reply),
+    Tx(crate::wave7_control::management::Tx),
+}
+
 pub(super) struct State {
     subscriptions: Arena<Slot<Arena<u8>>>,
     beacons: [Option<Socket>; BEACON_SUBSCRIPTIONS],
     flights: Arena<Option<Flight>>,
     next: Option<NonZeroU64>,
+    ba: Option<BaFlow>,
 }
 
 impl State {
@@ -96,6 +115,7 @@ impl State {
                 beacons: [None; BEACON_SUBSCRIPTIONS],
                 flights: Arena::allocate(mgmt_tx::MAX_PENDING, || None)?,
                 next: Some(NonZeroU64::MIN),
+                ba: None,
             },
             GFP_KERNEL,
         )?)
@@ -163,7 +183,40 @@ impl State {
     }
 
     pub(super) fn drained(&self) -> bool {
-        self.flights.iter().all(Option::is_none)
+        self.flights.iter().all(Option::is_none) && self.ba.is_none()
+    }
+
+    fn queue_ba(
+        &mut self,
+        interface: InterfaceId,
+        action: super::super::wave7_control::ba::QualifiedAction,
+        pause: super::rx::Pause,
+    ) -> DResult<()> {
+        if self.ba.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.ba = Some(BaFlow {
+            interface,
+            peer: action.peer(),
+            _pause: pause,
+            stage: BaStage::Request(action),
+        });
+        Ok(())
+    }
+
+    fn has_ba(&self) -> bool {
+        self.ba.is_some()
+    }
+
+    fn complete_ba(&mut self, retired: &htc::management::Retired) -> bool {
+        let complete = match self.ba.as_mut().map(|flow| &mut flow.stage) {
+            Some(BaStage::Tx(tx)) => tx.complete(retired),
+            _ => false,
+        };
+        if complete {
+            self.ba = None;
+        }
+        complete
     }
 
     pub(super) fn flight_pending(&self, id: InterfaceId) -> bool {
@@ -171,6 +224,7 @@ impl State {
             .iter()
             .flatten()
             .any(|entry| entry.ticket.target.id() == id)
+            || self.ba.as_ref().is_some_and(|flow| flow.interface == id)
     }
 
     fn reserve(
@@ -621,7 +675,10 @@ impl Route {
     }
 
     fn process_terminal(&self, retired: &htc::management::Retired) -> DResult<()> {
-        let (ticket, net, interface) = self.core.terminal(self.id, |device, registry| {
+        let completion = self.core.terminal(self.id, |device, registry| {
+            if device.management_mut()?.complete_ba(retired) {
+                return Ok(None);
+            }
             let (ticket, net) = match device.management_mut()?.begin_completion(retired) {
                 Ok(owner) => owner,
                 Err(_) => {
@@ -630,8 +687,11 @@ impl Route {
                 }
             };
             let interface = registry.terminal_interface(net.id(), ticket.target.id());
-            Ok((ticket, net, interface))
+            Ok(Some((ticket, net, interface)))
         })??;
+        let Some((ticket, net, interface)) = completion else {
+            return Ok(());
+        };
         let result =
             self.publish_status(retired, &net, ticket.cookie, interface.map_err(Into::into));
         self.core.terminal(self.id, |device, _| {
@@ -672,6 +732,25 @@ impl Route {
         if self.queues.lock().sealed {
             return None;
         }
+        let ba = self
+            .core
+            .live(self.id, |device, _| {
+                (device.member.open() && device.management.as_deref().is_some_and(State::has_ba))
+                    .then(|| device.member.rx_guard())
+            })
+            .ok()?;
+        if let Some(guard) = &ba {
+            // The permit drain is observed after leaving Core. A new ingress
+            // cannot pass the held pause while this exact action is pending.
+            if guard.publications_drained() {
+                let _ = self.with_admission(|runtime| {
+                    self.core.live(self.id, |device, registry| {
+                        device.advance_ba(&runtime, registry)
+                    })?
+                });
+            }
+        }
+        // A BA negotiation cannot suppress unrelated management timeouts.
         let (expired, next) = self
             .core
             .live(self.id, |device, _| {
@@ -690,7 +769,11 @@ impl Route {
             });
             return Some(0);
         }
-        next
+        if ba.is_some() {
+            Some(next.unwrap_or(1).min(1))
+        } else {
+            next
+        }
     }
 }
 
@@ -738,6 +821,202 @@ impl Device {
         self.management
             .as_deref_mut()
             .ok_or(dispatch::Error::NO_DEVICE)
+    }
+
+    #[inline(never)]
+    fn advance_ba(
+        &mut self,
+        runtime: &Runtime<'_, Protocol>,
+        registry: &mut Registry<'_, Published>,
+    ) -> DResult<()> {
+        // Core is held for this one step. Temporarily split off the existing
+        // allocation so the large TX owner stays in place. Restore the
+        // always-present state on all outcomes, including physical errors.
+        let mut state = self.management.take().ok_or(dispatch::Error::NO_DEVICE)?;
+        let result = if let Some(flow) = state.ba.as_mut() {
+            self.step_ba(runtime, registry, flow)
+        } else {
+            Ok(false)
+        };
+        if matches!(result, Ok(true)) {
+            state.ba = None;
+        }
+        self.management = Some(state);
+        if result.is_err() {
+            // Keep the pause and any original REO or management owner.
+            // A consumed but inconsistent ticket stays Pending(None).
+            self.member.fail();
+        }
+        result.map(|_| ())
+    }
+
+    /// The caller holds the same radio pause until this step returns true
+    /// or the original WMI TX has received its terminal callback.
+    #[inline(never)]
+    fn step_ba(
+        &mut self,
+        runtime: &Runtime<'_, Protocol>,
+        registry: &mut Registry<'_, Published>,
+        flow: &mut BaFlow,
+    ) -> DResult<bool> {
+        use crate::wave7_control::{
+            ba::{Completion, Received},
+            management::Progress,
+        };
+        let identity = flow.peer;
+        match &mut flow.stage {
+            BaStage::Request(action) => {
+                let received = self.receive_ba(runtime, registry, identity, *action)?;
+                flow.stage = match received {
+                    Received::Ignored | Received::Complete => return Ok(true),
+                    Received::Pending(pending) => BaStage::Pending(Some(pending)),
+                    Received::Reply(reply) => BaStage::Reply(reply),
+                };
+            }
+            BaStage::Pending(owner) => {
+                let result = self.with_ba_remote(identity, |remote| {
+                    remote
+                        .control
+                        .finish_rx_ba(runtime, owner)
+                        .map_err(super::commands::rejected)
+                })?;
+                match result {
+                    Completion::Wait if owner.is_some() => (),
+                    Completion::Wait => return Err(dispatch::Error::PROTOCOL),
+                    Completion::Complete => return Ok(true),
+                    Completion::Reply(reply) => flow.stage = BaStage::Reply(reply),
+                }
+            }
+            BaStage::Reply(reply) => {
+                let tx = self.prepare_ba_reply(runtime, registry, identity, *reply)?;
+                flow.stage = BaStage::Tx(tx);
+            }
+            BaStage::Tx(tx) => {
+                return Ok(matches!(
+                    self.advance_ba_tx(runtime, registry, identity, tx)?,
+                    Progress::Retired
+                ));
+            }
+        }
+        Ok(false)
+    }
+
+    // Keep the command/REO scratch disjoint from the management TX owner.
+    #[inline(never)]
+    fn receive_ba(
+        &mut self,
+        runtime: &Runtime<'_, Protocol>,
+        registry: &mut Registry<'_, Published>,
+        identity: Single,
+        action: crate::wave7_control::ba::QualifiedAction,
+    ) -> DResult<crate::wave7_control::ba::Received> {
+        self.with_ba_peer(registry, identity, |ap, remote, authority| {
+            // SAFETY: ingress paused the entire radio before queuing
+            // this action. The sole route worker drained its tail
+            // outside Core and still holds this exact pause.
+            unsafe {
+                remote
+                    .control
+                    .receive_block_ack(ap, runtime, authority, action, false)
+                    .map_err(super::commands::rejected)
+            }
+        })
+    }
+
+    fn with_ba_peer<T>(
+        &mut self,
+        registry: &mut Registry<'_, Published>,
+        identity: Single,
+        step: impl FnOnce(
+            &mut crate::wave7_control::Ap,
+            &mut super::ap::Remote,
+            &mut crate::ap_control::Authority<
+                '_,
+                '_,
+                '_,
+                Published,
+                crate::regulatory_control::NativePolicy,
+            >,
+        ) -> DResult<T>,
+    ) -> DResult<T> {
+        let data = self.data.as_deref_mut().ok_or(dispatch::Error::NO_DEVICE)?;
+        let (bsses, peers, rf) = data.management_parts()?;
+        let remote = peers
+            .iter_mut()
+            .flatten()
+            .find(|remote| remote.control.identity() == identity)
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let bss = bsses
+            .iter_mut()
+            .flatten()
+            .find(|bss| bss.target() == remote.control.target() && !bss.closed())
+            .ok_or(dispatch::Error::STALE)?;
+        let ap = bss.ap_mut().map_err(super::commands::rejected)?;
+        let (_, mut rf) = rf.owner().map_err(platform)?;
+        let mut authority = crate::ap_control::Authority {
+            registry,
+            rf: &mut rf,
+            firmware: &*self.firmware,
+        };
+        step(ap, remote, &mut authority)
+    }
+
+    fn with_ba_remote<T>(
+        &mut self,
+        identity: Single,
+        step: impl FnOnce(&mut super::ap::Remote) -> DResult<T>,
+    ) -> DResult<T> {
+        let data = self.data.as_deref_mut().ok_or(dispatch::Error::NO_DEVICE)?;
+        let (_, peers, _) = data.management_parts()?;
+        let remote = peers
+            .iter_mut()
+            .flatten()
+            .find(|remote| remote.control.identity() == identity)
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        step(remote)
+    }
+
+    #[inline(never)]
+    fn prepare_ba_reply(
+        &mut self,
+        runtime: &Runtime<'_, Protocol>,
+        registry: &mut Registry<'_, Published>,
+        identity: Single,
+        reply: super::super::wave7_control::ba::Reply,
+    ) -> DResult<super::super::wave7_control::management::Tx> {
+        self.with_ba_peer(registry, identity, |ap, remote, authority| {
+            let super::ap::Remote { control, data, .. } = remote;
+            let owner = data.as_deref_mut().ok_or(dispatch::Error::NOT_CONNECTED)?;
+            let keys = owner.keys_mut()?;
+            reply
+                .prepare(control, ap, runtime, authority, keys)
+                .map_err(control_error)
+        })
+    }
+
+    #[inline(never)]
+    fn advance_ba_tx(
+        &mut self,
+        runtime: &Runtime<'_, Protocol>,
+        registry: &mut Registry<'_, Published>,
+        identity: Single,
+        tx: &mut super::super::wave7_control::management::Tx,
+    ) -> DResult<super::super::wave7_control::management::Progress> {
+        self.with_ba_peer(registry, identity, |ap, remote, authority| {
+            let keys = remote
+                .data
+                .as_deref()
+                .ok_or(dispatch::Error::NOT_CONNECTED)?
+                .peer()?
+                .keys();
+            let key = if tx.needs_firmware_key() {
+                super::super::wave7_control::management::KeyCheck::Firmware(keys)
+            } else {
+                super::super::wave7_control::management::KeyCheck::Clear
+            };
+            tx.advance(ap, runtime, authority, Some(&remote.control), key)
+                .map_err(control_error)
+        })
     }
 
     fn beacon_destinations(
@@ -833,6 +1112,7 @@ impl Device {
                     && peer.control.address() == header.addresses.transmitter
             });
             let mut plain = None;
+            let mut ba_action = None;
             let Ok(Some(bytes)) = receive_frame(
                 ap,
                 runtime,
@@ -842,9 +1122,15 @@ impl Device {
                 metadata,
                 bytes,
                 &mut plain,
+                &mut ba_action,
             ) else {
                 continue;
             };
+            if let Some(action) = ba_action {
+                let pause = super::rx::Guard::pause(&self.member.rx_guard()).map_err(platform)?;
+                state.queue_ba(bss.id(), action, pause)?;
+                return Ok(None);
+            }
             let parsed = Frame::parse(bytes).map_err(|_| dispatch::Error::PROTOCOL)?;
             let Some(socket) =
                 state
@@ -887,6 +1173,7 @@ fn receive_frame<'a>(
     metadata: Metadata,
     bytes: &'a [u8],
     plain: &'a mut Option<Arena<u8>>,
+    ba_action: &mut Option<super::super::wave7_control::ba::QualifiedAction>,
 ) -> DResult<Option<&'a [u8]>> {
     let Some(peer) = peer.map(|peer| &mut **peer) else {
         return Ok(ap
@@ -933,11 +1220,22 @@ fn receive_frame<'a>(
     ) else {
         return Ok(None);
     };
-    result
-        .admitted()
-        .copy_frame(plain)
-        .map(Some)
-        .ok_or(dispatch::Error::PROTOCOL)
+    let Some(admitted) = result.admitted().copy_frame(plain) else {
+        return Err(dispatch::Error::PROTOCOL);
+    };
+    if Header::parse(Frame::parse(bytes).map_err(|_| dispatch::Error::PROTOCOL)?)
+        .is_ok_and(|header| header.control.subtype() == 13)
+    {
+        if let Ok(block_ack) = result.block_ack() {
+            *ba_action = Some(
+                peer.control
+                    .qualify_block_ack(ap, runtime, authority, block_ack, keys)
+                    .map_err(super::commands::rejected)?,
+            );
+            return Ok(Some(admitted));
+        }
+    }
+    Ok(Some(admitted))
 }
 
 use crate::wave7_control::management as wmi;
@@ -1184,6 +1482,9 @@ impl Device {
             rf: &mut rf,
             firmware: &*self.firmware,
         };
+        // mac80211 normally assigns non-QoS management sequences before
+        // invoking ath12k. This owner is the host equivalent for WMI TX.
+        let sequence = ap.reserve_management_sequence();
         let request = ap
             .management_tx(
                 runtime,
@@ -1191,6 +1492,7 @@ impl Device {
                 request,
                 peer.as_ref().map(|peer| &peer.control),
                 ticket.cookie,
+                sequence,
             )
             .map_err(control_error)?;
         use wireless_ath12k::mgmt_tx::ap::Protection;

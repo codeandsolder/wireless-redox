@@ -55,6 +55,10 @@ impl MessageId {
     pub const SET_INIT_COUNTRY: Self = Self(0x3a004);
     /// Extended country regulatory rule event.
     pub const REG_CHAN_LIST_EXT: Self = Self(0x3a003);
+    /// Request HALPHY control-path statistics, including the PDEV TPC table.
+    pub const REQUEST_HALPHY_CTRL_PATH_STATS: Self = Self(0x16012);
+    /// HALPHY control-path statistics event.
+    pub const HALPHY_CTRL_PATH_STATS: Self = Self(0x1600f);
     /// Suspend the original physical radio and HTC transport.
     pub const PDEV_SUSPEND: Self = Self(0x11001);
     /// Resume the physical radio; terminal retirement does not own this.

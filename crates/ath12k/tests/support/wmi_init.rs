@@ -11,7 +11,10 @@ fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
     r.map_err(|error| format!("{error:?}"))
 }
 
-fn tlv(tag: Tag, value: &[u8]) -> Result<Vec<u8>, String> {
+/// Encode a TLV with raw byte payload, including list and padding fields.
+/// # Errors
+/// The payload length cannot be represented in the WMI TLV header.
+pub fn tlv(tag: Tag, value: &[u8]) -> Result<Vec<u8>, String> {
     let mut buffer = vec![0; 4 + value.len()];
     check(Tlv { tag, value }.write(&mut buffer))?;
     Ok(buffer)
@@ -118,6 +121,7 @@ pub fn discovery_events_with_link(link: u16) -> Result<[Vec<u8>; 2], String> {
 pub fn discovery_events_with_pdev(link: u16, pdev: u16) -> Result<[Vec<u8>; 2], String> {
     let mut fields = [0; 32];
     fields[9] = 4;
+    fields[14] = 30;
     let base = event(
         MessageId::SERVICE_READY,
         &[

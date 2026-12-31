@@ -1462,7 +1462,13 @@ coldboot_ap_waveform() (
     case "$channel" in [1-9]|1[0-3]) ;; *) return 1 ;; esac
     [ "$freq" = "$((2407 + 5 * channel))" ] || return 1
     header=$(hexdump -v -n 12 -e '1/1 "%02x"' "$file") || return 1
-    expected=$(printf '5737524601%02x%02x00' "$max" "$channel") || return 1
+    case "$header" in
+        5737524601*) expected=$(printf '5737524601%02x%02x00' "$max" "$channel") || return 1 ;;
+        5737524602*)
+            [ "$country/$channel" = PL/1 ] || return 1
+            expected=$(printf '5737524602%02x0100' "$max") || return 1 ;;
+        *) return 1 ;;
+    esac
     expected="$expected$(printf '%s' "$country" | hexdump -v -e '1/1 "%02x"')0000" || return 1
     [ "$header" = "$expected" ]
 )
