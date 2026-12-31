@@ -473,9 +473,15 @@ impl<B: Platform, P: htc::Protocol> DeviceOps for Device<B, P> {
     fn boot(&self) -> BootIdentity {
         self.0.boot()
     }
+
+    // Keep per-device shutdown and the two group-member arrays out of
+    // the coordinator's recovery cursor frame on ARM64.
+    #[inline(never)]
     fn shutdown(&mut self, action: Shutdown) -> Result {
         self.0.shutdown(action)
     }
+
+    #[inline(never)]
     fn shutdown_group(
         inventory: &Inventory,
         devices: &mut [Option<Self>; MAX_DEVICES],
