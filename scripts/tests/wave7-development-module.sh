@@ -61,6 +61,10 @@ reject() {
 }
 reject 'unknown development module profile' invalid "$tree" "$kernel" "$admission" "$original" "$revision"
 reject 'exact committed wireless source required' "$development_profile" "$tree" "$kernel" "$admission" "$original" main
+for jobs in 0 -j4 '4 -j'; do
+    WAVE7_DEVELOPMENT_JOBS=$jobs reject 'WAVE7_DEVELOPMENT_JOBS must be a positive integer' \
+        "$development_profile" "$tree" "$kernel" "$admission" "$original" "$revision"
+done
 mkdir "$work/admission"
 cp "$admission/"{status,openwrt-revision,kernel-release,inputs.sha256,abi-inputs.sha256,module-closure.json,kernel-payload.expected} "$work/admission/"
 if [[ $development_profile == coldboot-ap ]]; then
@@ -156,4 +160,39 @@ reject 'installed module payload paths differ' "$development_profile" "$tree" "$
 cp "$work/builtin" "$builtin"
 ln -s "$builtin" "$(dirname "$builtin")/extra"
 reject 'non-regular module tree object' "$development_profile" "$tree" "$kernel" "$work/admission" "$cloned_original" "$revision"
+
+# Exercise the builder's generated recipe with GNU make and a stand-in
+# for OpenWrt and Kbuild. Neither make process enters the admitted tree.
+mkdir "$work/bin" "$work/jobs"
+cat > "$work/bin/make" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == -C && $2 == */package/kernel/wireless-redox ]]
+shift 2
+exec "$WAVE7_TEST_MAKE" -C "$WAVE7_JOB_FIXTURE" "$@"
+SH
+chmod +x "$work/bin/make"
+cat > "$work/jobs/Makefile" <<'MAKE'
+override MAKEFLAGS=
+LINUX_DIR = $(DEV_KERNEL)
+KERNEL_MAKE = $(MAKE) -f kbuild.mk
+MAKE
+cat > "$work/jobs/kbuild.mk" <<'MAKE'
+.PHONY: modules
+modules:
+	@printf 'fixture Kbuild jobs %s\n' '$(filter -j%,$(MAKEFLAGS))'
+	@false
+MAKE
+real_make=$(command -v make)
+for jobs in '' 1; do
+    job_test="$work/jobs-${jobs:-default}"
+    if PATH="$work/bin:$PATH" WAVE7_TEST_MAKE="$real_make" WAVE7_JOB_FIXTURE="$work/jobs" \
+        WAVE7_DEVELOPMENT_JOBS=$jobs "$builder" "$development_profile" "$tree" "$kernel" \
+        "$admission" "$original" "$revision" "$job_test"; then
+        printf 'fixture unexpectedly completed the module build\n' >&2
+        exit 1
+    fi
+    rg -Fxq "fixture Kbuild jobs -j${jobs:-8}" "$job_test/build.log"
+    test "$(cat "$job_test/status")" = incomplete
+done
 echo WAVE7_DEVELOPMENT_MODULE_CONTRACT_PASS
