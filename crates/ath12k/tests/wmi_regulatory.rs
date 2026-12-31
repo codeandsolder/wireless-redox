@@ -194,8 +194,33 @@ fn malformed_events_never_expose_partial_rules() -> Result<(), Error> {
         Err(Error::Rule)
     );
     let mut duplicate = bytes;
-    duplicate.extend(record(Tag::ARRAY_STRUCT, &[]));
+    duplicate.extend(record(Tag::ARRAY_STRUCT, &rules));
     assert_eq!(Event::parse(Message::parse(&duplicate)?), Err(Error::Event));
+    Ok(())
+}
+
+#[test]
+fn trailing_empty_arrays_preserve_the_first_complete_rule_inventory() -> Result<(), Error> {
+    let (fixed, rules) = fixture();
+    let bytes = event(&fixed, &rules);
+    let expected = Event::parse(Message::parse(&bytes)?)?;
+    let mut extended = bytes.clone();
+    for _ in 0..4 {
+        extended.extend(record(Tag::ARRAY_STRUCT, &[]));
+        assert_eq!(Event::parse(Message::parse(&extended)?)?, expected);
+    }
+    extended.extend(record(Tag::ARRAY_STRUCT, &[]));
+    assert_eq!(Event::parse(Message::parse(&extended)?), Err(Error::Event));
+
+    let mut reordered = event(&fixed, &[]);
+    reordered.extend(record(Tag::ARRAY_STRUCT, &rules));
+    assert_eq!(Event::parse(Message::parse(&reordered)?), Err(Error::Event));
+    let mut duplicate_fixed = bytes;
+    duplicate_fixed.extend(record(Tag(938), &fixed));
+    assert_eq!(
+        Event::parse(Message::parse(&duplicate_fixed)?),
+        Err(Error::Event)
+    );
     Ok(())
 }
 
