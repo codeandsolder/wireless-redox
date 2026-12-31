@@ -326,29 +326,42 @@ pub(crate) fn prepare<S: Storage<RxPacket>>(
 }
 
 /// Deferred native RX packet storage, independent of the destination ring.
-pub(crate) struct CpuSlots(KVec<Option<CpuBuffer<RxPacket>>>);
+pub(crate) enum CpuSlots {
+    Single(Option<CpuBuffer<RxPacket>>),
+    Multiple(KVec<Option<CpuBuffer<RxPacket>>>),
+}
 
 impl CpuSlots {
-    /// Transfer the NAPI scratch chain exactly once. The same allocation
-    /// stays with the MPDU through the worker, collector and delivery.
+    /// Transfer the NAPI scratch chain exactly once. An MSDU that fits in
+    /// one DMA buffer carries its owner inline through deferred delivery.
     pub(crate) fn detach(packet: Packet<'_, RxPacket>) -> Result<Chain<RxPacket, Self>> {
-        let mut storage = KVec::with_capacity(packet.len(), GFP_ATOMIC)?;
-        for _ in 0..packet.len() {
+        let count = packet.len();
+        if count == 1 {
+            return packet.detach(Self::Single(None)).map_err(|_| EINVAL);
+        }
+        let mut storage = KVec::with_capacity(count, GFP_ATOMIC)?;
+        for _ in 0..count {
             storage.push(None, GFP_ATOMIC)?;
         }
-        packet.detach(Self(storage)).map_err(|_| EINVAL)
+        packet.detach(Self::Multiple(storage)).map_err(|_| EINVAL)
     }
 }
 
 impl AsRef<[Option<CpuBuffer<RxPacket>>]> for CpuSlots {
     fn as_ref(&self) -> &[Option<CpuBuffer<RxPacket>>] {
-        &self.0
+        match self {
+            Self::Single(buffer) => core::slice::from_ref(buffer),
+            Self::Multiple(buffers) => buffers,
+        }
     }
 }
 
 impl AsMut<[Option<CpuBuffer<RxPacket>>]> for CpuSlots {
     fn as_mut(&mut self) -> &mut [Option<CpuBuffer<RxPacket>>] {
-        &mut self.0
+        match self {
+            Self::Single(buffer) => core::slice::from_mut(buffer),
+            Self::Multiple(buffers) => buffers,
+        }
     }
 }
 
