@@ -13,13 +13,35 @@ out=$(realpath -e "$3")
 printf 'incomplete\n' >"$out/status"
 tmp=$(mktemp -d "$out/fixture.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-policy_rev=9f94355b977cc189b6ff6b962c31969613262b41
-mkdir -p "$tmp/policy/lib/netifd"
-for path in lib/netifd/wireless-device.uc lib/netifd/wireless.uc; do
-    git -C "$owrt" show "$policy_rev:package/network/config/wifi-scripts/files/$path" >"$tmp/policy/$path"
-done
-bash "$here/wave7-smoke-remote.sh" coldboot-ap-policy "$tmp/policy" >"$out/policy.sha256"
-if bash "$here/wave7-smoke-remote.sh" coldboot-ap-policy "$root" >"$out/old-policy.log" 2>&1; then
+# Current main contains the qualified policy. Retain the published source
+# checkpoint for tests using an older OpenWrt checkout. In either case
+# the exact known owner hashes must match before the simulated transaction.
+source_dir=package/network/config/wifi-scripts/files
+copy_policy() {
+    local commit=$1 dest=$2 path
+    mkdir -p "$dest/lib/netifd"
+    for path in lib/netifd/wireless-device.uc lib/netifd/wireless.uc; do
+        git -C "$owrt" show "$commit:$source_dir/$path" >"$dest/$path" || return 1
+        test -s "$dest/$path" || return 1
+    done
+}
+check_policy() { bash "$here/wave7-smoke-remote.sh" coldboot-ap-policy "$1"; }
+policy_rev=$(git -C "$owrt" rev-parse HEAD)
+copy_policy "$policy_rev" "$tmp/policy"
+if ! check_policy "$tmp/policy" >"$out/policy.sha256"; then
+    policy_rev=9f94355b977cc189b6ff6b962c31969613262b41
+    copy_policy "$policy_rev" "$tmp/policy"
+    check_policy "$tmp/policy" >"$out/policy.sha256"
+fi
+printf '%s\n' "$policy_rev" >"$out/policy-revision"
+# A qualified image may already carry the corrected policy. Always
+# exercise a genuine earlier owner in the rejection case.
+previous=$root
+if check_policy "$root" >"$out/installed-policy.log"; then
+    previous=$tmp/previous
+    copy_policy 0742d38ae2bb2d795ed2d9e7d0e1ffe818f5a277 "$previous"
+fi
+if check_policy "$previous" >"$out/old-policy.log" 2>&1; then
     echo 'unqualified original netifd owner admitted' >&2; exit 1
 fi
 printf 'PASS exact qualified lifecycle policy, original refused\n'
@@ -365,6 +387,6 @@ sha256sum "$here/wave7-ap-config.uc" "$here/wave7-ap-config-test.sh" "$here/wave
     "$root/usr/bin/ucode" "$root/sbin/uci" "$root/usr/bin/jsonfilter" \
     "$root/usr/lib/ucode/uci.so" "$root/lib/ld-musl-aarch64.so.1" \
     "$here/native-proof-common.sh" >"$out/inputs.sha256"
-(cd "$out"; sha256sum inputs.sha256 policy.sha256 ./*.log) >"$out/evidence.sha256"
+(cd "$out"; sha256sum inputs.sha256 policy-revision policy.sha256 ./*.log) >"$out/evidence.sha256"
 printf 'ap-config-fixture-verified\n' >"$out/status"
 printf 'WAVE7 AP CONFIGURATION TRANSACTION SELF-TEST PASS (isolated, not RF qualification)\n'
