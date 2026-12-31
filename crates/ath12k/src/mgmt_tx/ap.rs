@@ -12,6 +12,7 @@ use wireless_ieee80211::{
     frame::Frame,
     management::{Header, Kind},
     security::rsn::ManagementProtection,
+    sequence::{Sequence, SequenceControl},
 };
 use wireless_mac80211::{
     bip::{self, Binding},
@@ -74,6 +75,7 @@ pub struct Plan<'a> {
     frame: Frame<'a>,
     bytes: &'a [u8],
     protection: Protection,
+    sequence: Sequence,
 }
 
 impl<'a> Plan<'a> {
@@ -86,6 +88,7 @@ impl<'a> Plan<'a> {
         request: FrameTx<'a>,
         receiver: Receiver,
         policy: ManagementProtection,
+        sequence: Sequence,
     ) -> Result<Self, Error> {
         if request.link.is_some()
             || request
@@ -123,7 +126,17 @@ impl<'a> Plan<'a> {
             frame,
             bytes: request.frame,
             protection,
+            sequence,
         })
+    }
+
+    fn write_sequence(&self, output: &mut [u8]) -> Result<(), Error> {
+        let control = SequenceControl::new(self.sequence, 0).ok_or(Error::Frame)?;
+        output
+            .get_mut(22..24)
+            .ok_or(Error::Buffer)?
+            .copy_from_slice(&control.to_wire());
+        Ok(())
     }
 
     fn protection_for(
@@ -196,6 +209,18 @@ impl<'a> Plan<'a> {
         Ok(self.bytes)
     }
 
+    /// Copy an unprotected frame with the original AP sequence assignment.
+    ///
+    /// # Errors
+    /// Wrong protection class or output shorter than the original frame.
+    pub fn write_clear(&self, output: &mut [u8]) -> Result<usize, Error> {
+        let bytes = self.clear()?;
+        let output = output.get_mut(..bytes.len()).ok_or(Error::Buffer)?;
+        output.copy_from_slice(bytes);
+        self.write_sequence(output)?;
+        Ok(bytes.len())
+    }
+
     /// Required extent including the host IV and hardware MIC tailroom.
     ///
     /// # Errors
@@ -227,6 +252,7 @@ impl<'a> Plan<'a> {
         let iv = keys.hardware_management_iv(epoch).map_err(Error::Key)?;
         let header_len = self.frame.header().len();
         output[..header_len].copy_from_slice(self.frame.header());
+        self.write_sequence(output)?;
         output[1] |= 0x40;
         output[header_len..header_len + 8].copy_from_slice(&iv);
         let body_end = self.bytes.len() + 8;
@@ -272,6 +298,7 @@ impl<'a> Plan<'a> {
             bssid: header.addresses.bssid.ok_or(Error::Frame)?,
         };
         output[..self.bytes.len()].copy_from_slice(self.bytes);
+        self.write_sequence(output)?;
         bip::protect(
             keys,
             binding,

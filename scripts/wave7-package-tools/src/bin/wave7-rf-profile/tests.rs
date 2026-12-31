@@ -101,16 +101,16 @@ fn mismatches_never_publish_and_an_existing_output_is_preserved() -> Result<()> 
     fs::write(&review, serde_json::to_vec(&sample())?)?;
     for bytes in ["", "different"] {
         fs::write(&source, bytes)?;
-        assert!(package(&review, &source, &output).is_err());
+        assert!(package(&review, &source, &output, None).is_err());
         assert!(!output.exists());
     }
     fs::write(&source, "synthetic")?;
-    let digest = package(&review, &source, &output)?;
+    let digest = package(&review, &source, &output, None)?;
     let original = fs::read(&output)?;
     assert_eq!(digest, format!("{:x}", Sha256::digest(&original)));
-    assert!(package(&review, &source, &output).is_err());
+    assert!(package(&review, &source, &output, None).is_err());
     assert_eq!(fs::read(&output)?, original);
     fs::write(&review, vec![b' '; usize::try_from(MAX_REVIEW + 1)?])?;
-    assert!(package(&review, &source, &dir.path().join("other")).is_err());
+    assert!(package(&review, &source, &dir.path().join("other"), None).is_err());
     Ok(())
 }

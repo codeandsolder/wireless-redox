@@ -52,8 +52,9 @@ fn checkpoint<P: PolicyProvider>(
 const DAY: u64 = 86_400_000;
 const NOP: u64 = 1_800_000;
 const CAC: u32 = 60_000;
-const POWER: PowerEvidence = PowerEvidence {
-    eirp_gain: 600,
+const GAIN: i32 = 600;
+const POWER: PowerEvidence = PowerEvidence::Measured {
+    eirp_gain: GAIN,
     antenna_gain: 400,
     spectral_spreading: 1000,
 };
@@ -397,9 +398,10 @@ fn client_network_qualifies_narrower_primary_emissions_without_wide_power_credit
     let narrow = ChannelDef::new(primary, Width::Mhz40, 5_230_000, None, 0)?;
     let fallback = owner.request(
         Request {
-            power: Some(PowerEvidence {
+            power: Some(PowerEvidence::Measured {
                 spectral_spreading: 500,
-                ..POWER
+                eirp_gain: GAIN,
+                antenna_gain: 400,
             }),
             ..tx(narrow, operation, 1000)
         },
@@ -407,25 +409,23 @@ fn client_network_qualifies_narrower_primary_emissions_without_wide_power_credit
     )?;
     assert_eq!(fallback.context, full.context);
     assert_eq!(fallback.admission.expires_ms, 100);
-    assert_eq!(
-        fallback.admission.conducted_mbm,
-        Some(500 - POWER.eirp_gain)
-    );
-    assert_eq!(full.admission.conducted_mbm, Some(1000 - POWER.eirp_gain));
+    assert_eq!(fallback.admission.conducted_mbm, Some(500 - GAIN));
+    assert_eq!(full.admission.conducted_mbm, Some(1000 - GAIN));
     let legacy = ChannelDef::new(primary, Width::Legacy20, 5_240_000, None, 0)?;
     let basic = owner.request(
         Request {
             phy: Phy::Ofdm,
-            power: Some(PowerEvidence {
+            power: Some(PowerEvidence::Measured {
                 spectral_spreading: 0,
-                ..POWER
+                eirp_gain: GAIN,
+                antenna_gain: 400,
             }),
             ..tx(legacy, operation, 1000)
         },
         4,
     )?;
     assert_eq!(basic.context, full.context);
-    assert_eq!(basic.admission.conducted_mbm, Some(-POWER.eirp_gain));
+    assert_eq!(basic.admission.conducted_mbm, Some(-GAIN));
     assert_eq!(
         owner.request(tx(def(Band::Ghz5, 44)?, operation, 1000), 5),
         Err(Error::Evidence)

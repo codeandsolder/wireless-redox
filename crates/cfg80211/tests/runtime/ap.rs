@@ -43,7 +43,7 @@ fn initiate(rf: &mut rf::Owner<'_, rf::Policy<'_>>) -> Test<rf::Grant> {
             channel,
             operation: rf::Operation::Initiate(rf::PowerClass::Legacy),
             phy: rf::Phy::Eht,
-            power: Some(rf::PowerEvidence {
+            power: Some(rf::PowerEvidence::Measured {
                 eirp_gain: 600,
                 antenna_gain: 400,
                 spectral_spreading: 1000,

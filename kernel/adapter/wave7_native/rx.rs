@@ -3,7 +3,7 @@
 //! compact metadata, and a lifetime epoch; Core-side code resolves peers.
 
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use kernel::prelude::*;
 use kernel::{
     sync::{Arc, lock::Lock},
@@ -22,7 +22,11 @@ use wireless_ath12k::rx_delivery::{Queue, Rejected};
 
 /// Even values are stable generations; odd values mean an owner transition
 /// is in progress. Exhaustion leaves the guard permanently busy.
-pub(crate) struct Guard(AtomicU64);
+pub(crate) struct Guard {
+    generation: AtomicU64,
+    pauses: AtomicUsize,
+    publications: AtomicUsize,
+}
 
 /// Stable boot-local generation captured by an RX callback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,44 +35,191 @@ pub(crate) struct Epoch(u64);
 /// RAII transition. Dropping it advances the generation and reopens capture.
 pub(crate) struct Transition<'a>(&'a Guard, u64);
 
+/// Owned radio-wide receive pause retained across asynchronous REO BA work.
+/// Service mutations may still advance the ordinary generation while this
+/// pause is held; raw packets remain blocked by the independent pause count.
+pub(crate) struct Pause(Arc<Guard>);
+
+/// A pre-pause RX publication which still owns its out-of-Core tail.
+/// Keep it until `Publication::finish` has completed or retired the result.
+pub(crate) struct InFlight(Arc<Guard>);
+
 impl Guard {
     pub(crate) const fn new() -> Self {
-        Self(AtomicU64::new(0))
+        Self {
+            generation: AtomicU64::new(0),
+            pauses: AtomicUsize::new(0),
+            publications: AtomicUsize::new(0),
+        }
     }
 
     /// Return the current stable generation, or `None` during mutation or
     /// after generation exhaustion.
     pub(crate) fn snapshot(&self) -> Option<Epoch> {
-        let value = self.0.load(Ordering::Acquire);
-        (value & 1 == 0 && value <= u64::MAX - 1).then_some(Epoch(value))
+        if self.pauses.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let value = self.generation.load(Ordering::Acquire);
+        (value & 1 == 0
+            && value <= u64::MAX - 1
+            && self.pauses.load(Ordering::Acquire) == 0)
+            .then_some(Epoch(value))
     }
 
     /// Begin an owner mutation under Core serialization. Overflow fails
     /// closed by permanently leaving the guard busy.
     pub(crate) fn begin(&self) -> Result<Transition<'_>> {
-        let current = self.0.load(Ordering::Acquire);
+        let current = self.generation.load(Ordering::Acquire);
         if current & 1 != 0 {
             return Err(EBUSY);
         }
         if current > u64::MAX - 3 {
-            self.0.store(u64::MAX, Ordering::Release);
+            self.generation.store(u64::MAX, Ordering::Release);
             return Err(EOVERFLOW);
         }
-        self.0
+        self.generation
             .compare_exchange(current, current | 1, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| EBUSY)?;
         Ok(Transition(self, current))
     }
 
+    /// Pause raw receive admission across an asynchronous hardware operation.
+    /// Acquisition invalidates packets captured before the pause. The caller
+    /// must hold Core serialization so any publication already inside Core
+    /// completes before this barrier is installed.
+    pub(crate) fn pause(this: &Arc<Self>) -> Result<Pause> {
+        let mut pauses = this.pauses.load(Ordering::Acquire);
+        loop {
+            let next = pauses.checked_add(1).ok_or(EOVERFLOW)?;
+            match this.pauses.compare_exchange_weak(
+                pauses,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => pauses = current,
+            }
+        }
+
+        let result = loop {
+            let current = this.generation.load(Ordering::Acquire);
+            if current & 1 != 0 {
+                break Err(EBUSY);
+            }
+            let Some(next) = current
+                .checked_add(2)
+                .filter(|next| *next <= u64::MAX - 1)
+            else {
+                this.generation.store(u64::MAX, Ordering::Release);
+                break Err(EOVERFLOW);
+            };
+            match this.generation.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break Ok(()),
+                Err(_) => continue,
+            }
+        };
+        if let Err(error) = result {
+            this.pauses.fetch_sub(1, Ordering::AcqRel);
+            return Err(error);
+        }
+        Ok(Pause(this.clone()))
+    }
+
+    /// Retain the publication tail for one exact current RX epoch. Acquire
+    /// this under Core before returning a deferred publication to its sink.
+    pub(crate) fn retain(this: &Arc<Self>, epoch: Epoch) -> Result<InFlight> {
+        if !this.matches(epoch) {
+            return Err(EBUSY);
+        }
+        let mut current = this.publications.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(1).ok_or(EOVERFLOW)?;
+            match this.publications.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(value) => current = value,
+            }
+        }
+        if !this.matches(epoch) {
+            this.publications.fetch_sub(1, Ordering::AcqRel);
+            return Err(EBUSY);
+        }
+        Ok(InFlight(this.clone()))
+    }
+
     /// Require exact equality with the capture-time stable generation.
     pub(crate) fn matches(&self, epoch: Epoch) -> bool {
-        self.0.load(Ordering::Acquire) == epoch.0
+        self.pauses.load(Ordering::Acquire) == 0
+            && self.generation.load(Ordering::Acquire) == epoch.0
+            && self.pauses.load(Ordering::Acquire) == 0
+    }
+
+    /// Read the publication tail count after leaving Core. This is the
+    /// drain predicate for the radio-wide asynchronous BA pause.
+    pub(crate) fn publications_drained(&self) -> bool {
+        self.publications.load(Ordering::Acquire) == 0
     }
 }
 
 impl Drop for Transition<'_> {
     fn drop(&mut self) {
-        self.0.0.store(self.1 + 2, Ordering::Release);
+        self.0.generation.store(self.1 + 2, Ordering::Release);
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        let guard = &self.0;
+        loop {
+            let current = guard.generation.load(Ordering::Acquire);
+            if current & 1 != 0 || current == u64::MAX {
+                break;
+            }
+            let Some(next) = current.checked_add(2).filter(|next| *next <= u64::MAX - 1) else {
+                guard.generation.store(u64::MAX, Ordering::Release);
+                break;
+            };
+            if guard
+                .generation
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        let previous = guard.pauses.fetch_sub(1, Ordering::AcqRel);
+        if previous == 0 {
+            guard.pauses.store(usize::MAX, Ordering::Release);
+            guard.generation.store(u64::MAX, Ordering::Release);
+        }
+    }
+}
+
+impl Pause {
+    /// Whether every publication admitted before this pause has completed
+    /// its out-of-Core transport tail. Call or poll only outside Core.
+    pub(crate) fn drained(&self) -> bool {
+        self.0.publications.load(Ordering::Acquire) == 0
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let previous = self.0.publications.fetch_sub(1, Ordering::AcqRel);
+        if previous == 0 {
+            self.0.publications.store(usize::MAX, Ordering::Release);
+            self.0.generation.store(u64::MAX, Ordering::Release);
+        }
     }
 }
 

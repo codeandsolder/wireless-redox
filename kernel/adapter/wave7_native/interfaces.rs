@@ -194,6 +194,23 @@ impl Interfaces {
         })
     }
 
+    /// Hostapd restates AP mode after `NEW_INTERFACE`. Accept that request
+    /// only when it names this published AP and carries no interface change.
+    pub(super) fn confirm_role(
+        &self,
+        target: dispatch::Target,
+        config: InterfaceConfig<'_>,
+    ) -> DResult<()> {
+        if target.interface.spec.role != Role::Ap || !config.role_only(Role::Ap) {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        let record = self.table.get(target.id())?;
+        if !record.published() || record.metadata.host_removed {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(())
+    }
+
     pub(super) fn join_create(
         &mut self,
         registry: &mut Registry<'_, Published>,

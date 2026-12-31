@@ -128,6 +128,31 @@ const fn phy(modulation: Modulation) -> rf::Phy {
     }
 }
 
+// A firmware reference has no standalone gain bounds to mix with another
+// reference or with measurements for a different waveform.
+fn common_power(a: rf::PowerEvidence, b: rf::PowerEvidence) -> Option<rf::PowerEvidence> {
+    use rf::PowerEvidence::Measured;
+    match (a, b) {
+        (
+            Measured {
+                eirp_gain,
+                antenna_gain,
+                spectral_spreading,
+            },
+            Measured {
+                eirp_gain: eirp,
+                antenna_gain: antenna,
+                spectral_spreading: spread,
+            },
+        ) => Some(Measured {
+            eirp_gain: eirp_gain.max(eirp),
+            antenna_gain: antenna_gain.max(antenna),
+            spectral_spreading: spectral_spreading.min(spread),
+        }),
+        _ => (a == b).then_some(a),
+    }
+}
+
 impl Candidate {
     /// Enumerate host/board-qualified waveforms in ascending order.
     /// The scan-list power field applies to every waveform enabled by
@@ -170,7 +195,24 @@ impl Candidate {
             };
             // No 20 MHz waveform can supply more than nominal 20 MHz
             // spreading credit. Keep smaller qualified values exactly.
-            power.spectral_spreading = power.spectral_spreading.min(1300);
+            match &mut power {
+                rf::PowerEvidence::Measured {
+                    spectral_spreading, ..
+                } => {
+                    *spectral_spreading = (*spectral_spreading).min(1300);
+                }
+                rf::PowerEvidence::Calibrated { reference_mbm, .. } => {
+                    // The firmware antenna field cannot qualify a separate
+                    // host antenna constraint. Check the original host
+                    // domain before combining it with the firmware event.
+                    if host.limits.antenna_gain_mbi.is_some()
+                        || host.limits.eirp_mbm != Some(*reference_mbm)
+                        || host.limits.psd_mbm_mhz.is_some()
+                    {
+                        return None;
+                    }
+                }
+            }
             Some(Self {
                 channel,
                 ordinal,
@@ -239,11 +281,7 @@ impl Candidate {
                         ap_power: old
                             .ap_power
                             .zip(candidate.all_tx.then_some(candidate.power))
-                            .map(|(a, b)| rf::PowerEvidence {
-                                eirp_gain: a.eirp_gain.max(b.eirp_gain),
-                                antenna_gain: a.antenna_gain.max(b.antenna_gain),
-                                spectral_spreading: a.spectral_spreading.min(b.spectral_spreading),
-                            }),
+                            .and_then(|(a, b)| common_power(a, b)),
                     }
                 },
             ));
@@ -256,9 +294,9 @@ impl Candidate {
             return None;
         }
         let limits = self.host.limits.intersection(raw.ceilings);
-        let reg_power = limits.eirp_ceiling(self.power.spectral_spreading).ok()?;
+        let reg_power = limits.eirp_ceiling(self.power.spreading()).ok()?;
         let max_power = limits.conducted(self.power).ok()?.min(reg_power);
-        let gain = limits.antenna_gain_mbi.unwrap_or(self.power.antenna_gain);
+        let gain = self.power.antenna_setting(limits);
         Some(ScanChannel {
             channel: self.channel,
             modulation: self.modulation,

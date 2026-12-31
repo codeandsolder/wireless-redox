@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Single-channel Wave7 board qualification, separate from WMI and regdb.
 //!
-//! The platform supplies an independently reviewed board record and the
-//! original factory key. Parsing checks scope and units; it cannot establish
-//! the truth of a measurement or authenticate its source. Use only a trusted
-//! firmware package. The record never replaces the live country transaction.
+//! The trusted package supplies the original factory key and either measured
+//! bounds (v1) or an exact stock power-controller reference (v2). Parsing
+//! checks scope and units. The packager must verify provenance and matching
+//! firmware. The record never replaces the live country transaction.
 
 use super::native::Evidence;
 use crate::wmi_regulatory::{Country, Modulation};
 use wireless_cfg80211::regulatory as rf;
 use wireless_ieee80211::channel::{Band, Channel};
 
-/// Exact length of the little-endian v1 envelope.
+/// Exact length of either little-endian envelope.
 pub const RECORD_BYTES: usize = 76;
 
 /// Failures must leave the entire radio unqualified.
@@ -65,7 +65,11 @@ impl Profile {
     /// Malformed, incomplete, unrepresentable or wrong-board evidence.
     pub fn parse(bytes: &[u8], factory: [u8; 16]) -> Result<Self, Error> {
         let bytes: &[u8; RECORD_BYTES] = bytes.try_into().map_err(|_| Error::Record)?;
-        if &bytes[..5] != b"W7RF\x01" || bytes[7] != 0 || bytes[10..12] != [0; 2] {
+        if &bytes[..4] != b"W7RF"
+            || !matches!(bytes[4], 1 | 2)
+            || bytes[7] != 0
+            || bytes[10..12] != [0; 2]
+        {
             return Err(Error::Record);
         }
         let source = bytes[44..].try_into().map_err(|_| Error::Record)?;
@@ -84,7 +88,7 @@ impl Profile {
             2 => Modulation::He,
             _ => return Err(Error::Scope),
         };
-        let [conducted_mbm, eirp_mbm, antenna_gain, eirp_gain] = bytes[28..44]
+        let [conducted_mbm, eirp_mbm, third, fourth] = bytes[28..44]
             .as_chunks::<4>()
             .0
             .try_into()
@@ -92,13 +96,37 @@ impl Profile {
             .map_err(|_| Error::Record)?;
         // Both the scan list (signed half dBm) and VDEV tuning (whole
         // dBm) must be representable. Never clamp excessive input values.
-        if !(1..=6350).contains(&conducted_mbm)
-            || !(1..=6350).contains(&eirp_mbm)
-            || !(0..=eirp_gain).contains(&antenna_gain)
-            || eirp_gain >= eirp_mbm
-        {
-            return Err(Error::Power);
-        }
+        let power = if bytes[4] == 1 {
+            if !(1..=6350).contains(&conducted_mbm)
+                || !(1..=6350).contains(&eirp_mbm)
+                || !(0..=fourth).contains(&third)
+                || fourth >= eirp_mbm
+            {
+                return Err(Error::Power);
+            }
+            rf::PowerEvidence::Measured {
+                eirp_gain: fourth,
+                antenna_gain: third,
+                spectral_spreading: 0,
+            }
+        } else {
+            // Same integrated factory antennas and calibrated per-rate
+            // firmware table. The PDEV request uses half-dBm units,
+            // derived from the stock mac80211 setting.
+            if country.alpha2() != *b"PL" || bytes[6] != 1 {
+                return Err(Error::Scope);
+            }
+            if [eirp_mbm, third, fourth] != [2000, 40, 2]
+                || !(100..=eirp_mbm).contains(&conducted_mbm)
+                || conducted_mbm % 100 != 0
+            {
+                return Err(Error::Power);
+            }
+            rf::PowerEvidence::Calibrated {
+                reference_mbm: eirp_mbm,
+                antenna_setting_mbi: 0,
+            }
+        };
         Ok(Self {
             country,
             channel: Channel {
@@ -106,11 +134,7 @@ impl Profile {
                 number: u16::from(bytes[6]),
             },
             maximum,
-            power: rf::PowerEvidence {
-                eirp_gain,
-                antenna_gain,
-                spectral_spreading: 0,
-            },
+            power,
             conducted_mbm,
             eirp_mbm,
             source,

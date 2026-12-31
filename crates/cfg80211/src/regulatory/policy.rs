@@ -223,37 +223,93 @@ impl Limits {
         min_option(self.eirp_mbm, density).ok_or(Error::Evidence)
     }
 
-    /// Convert independently qualified power ceilings to programmed
-    /// conducted power. This alone does not authorize radiation.
+    /// Convert the qualified power ceilings to the programmed setting.
+    /// This alone does not authorize radiation.
     ///
     /// # Errors
     /// Missing board limit, incompatible antenna evidence or power overflow.
     pub fn conducted(self, power: PowerEvidence) -> Result<i32, Error> {
-        if self
-            .antenna_gain_mbi
-            .is_some_and(|max| power.antenna_gain > max)
-        {
-            return Err(Error::Evidence);
-        }
         let conducted = self.conducted_mbm.ok_or(Error::Evidence)?;
-        let eirp = self.eirp_ceiling(power.spectral_spreading)?;
-        Ok(conducted.min(eirp.checked_sub(power.eirp_gain).ok_or(Error::Policy)?))
+        match power {
+            PowerEvidence::Measured {
+                antenna_gain,
+                eirp_gain,
+                spectral_spreading,
+            } => {
+                if self.antenna_gain_mbi.is_some_and(|max| antenna_gain > max) {
+                    return Err(Error::Evidence);
+                }
+                let eirp = self.eirp_ceiling(spectral_spreading)?;
+                Ok(conducted.min(eirp.checked_sub(eirp_gain).ok_or(Error::Policy)?))
+            }
+            PowerEvidence::Calibrated {
+                reference_mbm,
+                antenna_setting_mbi,
+            } => {
+                // A reference program is usable only under its original
+                // limits. It supplies no conversion to a different EIRP,
+                // antenna or PSD regime, even one that looks stricter.
+                if self.eirp_mbm != Some(reference_mbm)
+                    || self.antenna_gain_mbi != Some(antenna_setting_mbi)
+                    || self.psd_mbm_mhz.is_some()
+                    || conducted > reference_mbm
+                {
+                    return Err(Error::Evidence);
+                }
+                Ok(conducted)
+            }
+        }
     }
 }
 
-/// Board-qualified power conversion for the exact waveform/geometry.
-///
-/// Values include actual programmed-power convention, antenna/array gain,
-/// and minimum spectral spreading relative to the strongest 1 MHz bin.
+/// Board-qualified power control for the exact waveform and geometry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PowerEvidence {
-    /// Upper bound of gain from programmed power to EIRP, mBi.
-    pub eirp_gain: i32,
-    /// Upper bound of individual antenna gain, mBi.
-    pub antenna_gain: i32,
-    /// Qualified lower bound of spreading gain, hundredths of a dB.
-    /// Use zero when no spreading credit is established.
-    pub spectral_spreading: i32,
+pub enum PowerEvidence {
+    /// Use actual antenna, array and spectral bounds.
+    Measured {
+        /// Upper bound of gain from programmed power to EIRP, mBi.
+        eirp_gain: i32,
+        /// Upper bound of individual antenna gain, mBi.
+        antenna_gain: i32,
+        /// Minimum spreading relative to the strongest 1 MHz bin, in
+        /// hundredths of a dB. Zero gives no credit.
+        spectral_spreading: i32,
+    },
+    /// Reuse an existing calibrated firmware power controller. The
+    /// provider must bind the same board, calibration, firmware, country,
+    /// channel, waveform and chain configuration to the reference.
+    Calibrated {
+        /// Original regulatory and controller ceiling in mBm.
+        reference_mbm: i32,
+        /// Exact firmware antenna setting in mBi. A zero value here
+        /// gives no information about the physical antenna gain.
+        antenna_setting_mbi: i32,
+    },
+}
+
+impl PowerEvidence {
+    /// PSD conversion credit of the supplied evidence.
+    #[must_use = "do not infer credit from the channel width"]
+    pub const fn spreading(self) -> i32 {
+        match self {
+            Self::Measured {
+                spectral_spreading, ..
+            } => spectral_spreading,
+            Self::Calibrated { .. } => 0,
+        }
+    }
+
+    /// Antenna field for the firmware command after admission.
+    #[must_use = "retain the qualified antenna setting"]
+    pub fn antenna_setting(self, limits: Limits) -> i32 {
+        match self {
+            Self::Measured { antenna_gain, .. } => limits.antenna_gain_mbi.unwrap_or(antenna_gain),
+            Self::Calibrated {
+                antenna_setting_mbi,
+                ..
+            } => antenna_setting_mbi,
+        }
+    }
 }
 
 /// EDCA ceiling for one access category.

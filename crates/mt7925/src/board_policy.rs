@@ -561,7 +561,7 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
             power = Some(power.map_or(current, |old| old.intersect(current)));
         }
         let power = power.filter(|p| p.access != Access::Listen)?;
-        Some(rf::PowerEvidence {
+        Some(rf::PowerEvidence::Measured {
             antenna_gain: i32::from(power.antenna_gain) * 50,
             eirp_gain: i32::from(power.eirp_gain) * 50,
             spectral_spreading: 0,

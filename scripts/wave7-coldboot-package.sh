@@ -11,7 +11,7 @@ source "$here/wave7-coldboot-ap-receipt.sh"
 fail() { printf 'Wave7 cold-boot package: %s\n' "$*" >&2; exit 1; }
 ap=0
 if [[ ${1:-} == --ap ]]; then
-    [[ $# == 12 ]] || fail 'supply --ap REVIEW.json MEASUREMENTS before the nine image arguments'
+    [[ $# == 12 ]] || fail 'supply --ap PROFILE.json EVIDENCE before the nine image arguments'
     ap=1
     review=$(realpath -e "$2")
     measurements=$(realpath -e "$3")

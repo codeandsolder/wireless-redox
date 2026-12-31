@@ -61,11 +61,15 @@ pub(super) struct RxSink(pub(super) Arc<Service>);
 
 impl super::rx::Sink for RxSink {
     fn deliver(&self, raw: super::rx::Raw) {
-        if let Ok(Some(Some(publication))) =
+        if let Ok(Some((Some(publication), permit))) =
             self.0.receive_raw(raw, |runtime, device, registry, raw| {
                 device.receive_raw(runtime, registry, raw)
             })
         {
+            // The permit covers the complete out-of-Core transport tail.
+            // A BA pause cannot finish its drain while this publication is
+            // still routing control notifications.
+            let _permit = permit;
             let _ = publication.finish();
         }
     }
@@ -176,7 +180,7 @@ impl Service {
             &mut Registry<'_, Published>,
             super::rx::Raw,
         ) -> DResult<T>,
-    ) -> DResult<Option<T>> {
+    ) -> DResult<Option<(T, super::rx::InFlight)>> {
         let epoch = raw.epoch;
         let mut raw = Some(raw);
         let gated = self
@@ -193,7 +197,13 @@ impl Service {
                                 return Ok(None);
                             }
                             let packet = raw.take().ok_or(Denied::PROTOCOL)?;
-                            step(&mut runtime, device, registry, packet).map(Some)
+                            let result = step(&mut runtime, device, registry, packet)?;
+                            let publication = super::rx::Guard::retain(
+                                &device.member.rx_guard(),
+                                epoch,
+                            )
+                            .map_err(platform)?;
+                            Ok(Some((result, publication)))
                         }))
                     })
                     .map_err(platform)
@@ -397,6 +407,41 @@ impl Work {
         })
     }
 
+    #[inline(never)]
+    fn sample_tpc(&self) {
+        let target = self.request.target();
+        let selected = self.service.run(|_, device, _| {
+            let bss = device
+                .data
+                .as_deref()
+                .ok_or(Denied::NO_DEVICE)?
+                .bss(target.id())
+                .map_err(rejected)?;
+            let active = bss.host().and_then(|host| host.endpoint.active());
+            if active.map(|active| active.route()) != target.activation {
+                return Err(Denied::STALE);
+            }
+            Ok(bss.target())
+        });
+        let Ok(vdev) = selected else {
+            pr_info!("Wave7 AP TPC unavailable: original access point closed\n");
+            return;
+        };
+        // Map and publish under the original group/HIF lease, with no Core
+        // lock. The transport rechecks the exact AP and regulatory owner.
+        if !matches!(
+            self.service.group.runtime(self.service.hif.boot(), || {
+                self.service.hif.with_runtime(|runtime| {
+                    runtime.controller.sample_ap_tpc(runtime.hif, vdev);
+                    Ok(())
+                })
+            }),
+            Ok(Ok(Some(())))
+        ) {
+            pr_info!("Wave7 AP TPC unavailable: original radio closed\n");
+        }
+    }
+
     /// All owners retain their own response deadlines. This additional
     /// upper bound also covers a permanently full CE or lost work wakeup.
     #[inline(never)]
@@ -549,7 +594,11 @@ impl Work {
                 }
             }
         }
-        self.drive(|| self.advance(matches!(command, Command::Start(_))))?;
+        let started = matches!(command, Command::Start(_));
+        self.drive(|| self.advance(started))?;
+        if started {
+            self.sample_tpc();
+        }
         Ok(Response::Ack)
     }
 

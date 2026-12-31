@@ -249,7 +249,7 @@ fn with_owner(run: impl FnOnce(&mut Owner<'_, Policy<'_>>, Link, Link) -> Test) 
         channel: def,
         operation: Operation::Initiate(PowerClass::Legacy),
         phy: Phy::Eht,
-        power: Some(PowerEvidence {
+        power: Some(PowerEvidence::Measured {
             eirp_gain: 600,
             antenna_gain: 400,
             spectral_spreading: 1000,

@@ -1,9 +1,10 @@
-# Wave7 retained UMAC recovery on 13 and 23 December 2026
+# Wave7 retained UMAC recovery in December 2026
 
-This is a physical evidence record for #354, not a production source
-qualification. A single off-air, same-boot paired UMAC reset passed on
-23 December with both original DMA owners retained. Terminal DMA release,
-active datapath recovery, RF and AP traffic remain unqualified.
+This physical evidence record covers #354 and the recovery sequencing
+in #476. A paired UMAC reset passed off-air on 23 December and again
+on each of two fresh boots on 31 December. Both original DMA owners
+remained retained. Terminal DMA release, active datapath recovery,
+RF and AP traffic require separate qualification.
 
 ## Earlier terminal-path observations
 
@@ -119,6 +120,43 @@ UMAC sequencing, source 79062206), #477 (frontend, retained DMA consumer
 and package convergence, source ff746291), or the later physical
 diagnostic commits. Use scoped reconciliation and existing serial
 publication, not a bulk merge of historical diagnostic branches.
+
+## Two cold starts on 31 December
+
+The CE and UMAC work landed in [#509](https://github.com/codeandsolder/wireless-redox/pull/509).
+The frontend and retained datapath followed in [#515](https://github.com/codeandsolder/wireless-redox/pull/515).
+The tests below used two local checkpoints of that integration. Both
+ran on the same Linux 6.18.64 RAM image as the December trial, with
+a private SSH host key supplied through a separate initrd. Each cold
+start loaded exactly one development module.
+
+An initial run captured the diagnostic about ten seconds after recovery.
+The integrated radio had no subsequent CE interrupt in that interval.
+The paired test correctly failed, skipped exposure on the remaining
+boot and returned to stock. The SSH timeout did not provide the intended
+observation delay. For the repeat we waited 120 seconds after observing
+the running state before collecting the diagnostic. All checks stayed
+the same.
+
+| Source checkpoint | Request to recovery | Reset IRQs, integrated / external | Subsequent CE IRQs, integrated / external |
+|---|---:|---:|---:|
+| `3ddf97aee434b4f534c788379387cf443b0a9800` | 124.221 ms | 3 / 4 | 861 / 952 |
+| `b723cbec22cdbd472b38e82059189abab9e2c6f0` | 130.504 ms | 3 / 4 | 889 / 998 |
+
+After both tests the final cold boot restored the original stock
+firmware, wireless configuration and exact raw boot environment.
+The whole 265,027,584-byte temporary partition matched the erased
+image with zero bad blocks, corrected bits or ECC failures.
+
+| Local artifact | SHA-256 |
+|---|---|
+| First module | `61e16e631a943504651e9d92e115075e59fa0a9db17f693006a82503cef11044` |
+| Second module | `8cdf3603178ce8b0d931dc66e27e78d1eb29b16f319966744b4c0226104641fa` |
+| First test manifest | `6379d4afb50537a77e4a6cdfac471f5fd0bdfa6e3a1063ff545a662640a8ea44` |
+| Second test manifest | `040ed958f1501738d93331ec3d914e265f39a1414117ec2669779763bd0d1a55` |
+| Two-boot manifest | `b92a5f4221a6138a1d9f3e006b458ccb80255ed2f9ad094670403b325d302591` |
+| Stock restoration manifest | `effa7fa127542ab2036a89b023b0dfe480b5f59cefd79c7660250f92f7c6a576` |
+| Cleanup manifest | `fdb9bb9ba9f72fc0aa4054ed60a4a58fa085f8cff567e29d3cc2474cb549ea76` |
 
 ## Remaining safety boundary
 

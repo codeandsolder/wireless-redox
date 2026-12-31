@@ -299,7 +299,7 @@ const EXPOSED: u64 = START + 2 * CAC + 30_000;
 pub(super) fn ap_request(channel: Channel) -> Result<Request> {
     Ok(Request {
         operation: Operation::Initiate(PowerClass::Legacy),
-        power: Some(PowerEvidence {
+        power: Some(PowerEvidence::Measured {
             eirp_gain: 600,
             antenna_gain: 400,
             spectral_spreading: 1000,

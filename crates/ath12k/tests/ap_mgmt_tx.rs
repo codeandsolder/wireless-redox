@@ -12,6 +12,7 @@ use wireless_cfg80211::dispatch::operations::FrameTx;
 use wireless_ieee80211::{
     channel::{Band, Channel},
     security::{ExtendedIv, rsn::ManagementProtection},
+    sequence::Sequence,
 };
 use wireless_mac80211::{
     bip::{self, Binding, Crypto, Input},
@@ -101,7 +102,7 @@ fn integrity(
 
 #[test]
 fn management_tx_routes_plaintext_and_qualified_protection() -> Test {
-    use ManagementProtection::{Capable, Disabled, Required};
+    use ManagementProtection::{Capable, Required};
     let auth = frame(11, REMOTE, &[0, 0, 2, 0, 0, 0]);
     let response = frame(1, REMOTE, &[0, 0, 0, 0, 1, 0]);
     let disconnect = frame(12, REMOTE, &[3, 0]);
@@ -130,7 +131,13 @@ fn management_tx_routes_plaintext_and_qualified_protection() -> Test {
             Protection::Clear,
         ),
     ] {
-        let plan = check(Plan::new(ROUTE, request(bytes), receiver, policy))?;
+        let plan = check(Plan::new(
+            ROUTE,
+            request(bytes),
+            receiver,
+            policy,
+            Sequence::new(0),
+        ))?;
         assert_eq!(plan.protection(), expected);
         assert_eq!(plan.original(), bytes);
         assert_eq!(plan.intent().target, ROUTE.target);
@@ -138,39 +145,128 @@ fn management_tx_routes_plaintext_and_qualified_protection() -> Test {
         assert_eq!(plan.intent().link, LinkSelection::Explicit);
         assert_eq!(plan.clear().is_ok(), expected == Protection::Clear);
     }
-    assert!(Plan::new(ROUTE, request(&robust), Receiver::Unassociated, Capable).is_err());
-    assert!(Plan::new(ROUTE, request(&disconnect), PMF, Disabled).is_err());
+    rejects_invalid_management_requests(&robust, &disconnect, &auth);
+    Ok(())
+}
+
+fn rejects_invalid_management_requests(robust: &[u8], disconnect: &[u8], auth: &[u8]) {
+    use ManagementProtection::{Capable, Disabled, Required};
+    assert!(
+        Plan::new(
+            ROUTE,
+            request(robust),
+            Receiver::Unassociated,
+            Capable,
+            Sequence::new(0)
+        )
+        .is_err()
+    );
+    assert!(Plan::new(ROUTE, request(disconnect), PMF, Disabled, Sequence::new(0)).is_err());
     let wrong = Receiver::Associated {
         address: [2, 0, 0, 0, 0, 1],
         scope: PAIRWISE,
         pmf: true,
     };
-    assert!(Plan::new(ROUTE, request(&disconnect), wrong, Required).is_err());
+    assert!(
+        Plan::new(
+            ROUTE,
+            request(disconnect),
+            wrong,
+            Required,
+            Sequence::new(0)
+        )
+        .is_err()
+    );
     let wrong_frequency = FrameTx {
         frequency_khz: Some(5_200_000),
         offchannel: true,
-        ..request(&auth)
+        ..request(auth)
     };
     assert_eq!(
-        Plan::new(ROUTE, wrong_frequency, Receiver::Unassociated, Required).err(),
+        Plan::new(
+            ROUTE,
+            wrong_frequency,
+            Receiver::Unassociated,
+            Required,
+            Sequence::new(0)
+        )
+        .err(),
         Some(Error::Routing)
     );
     let explicit_link = FrameTx {
         link: Some(0),
-        ..request(&auth)
+        ..request(auth)
     };
-    assert!(Plan::new(ROUTE, explicit_link, Receiver::Unassociated, Required).is_err());
+    assert!(
+        Plan::new(
+            ROUTE,
+            explicit_link,
+            Receiver::Unassociated,
+            Required,
+            Sequence::new(0)
+        )
+        .is_err()
+    );
     let wait = FrameTx {
         duration_ms: Some(30),
-        ..request(&auth)
+        ..request(auth)
     };
-    assert!(Plan::new(ROUTE, wait, Receiver::Unassociated, Required).is_err());
-    let mut encrypted = disconnect;
+    assert!(
+        Plan::new(
+            ROUTE,
+            wait,
+            Receiver::Unassociated,
+            Required,
+            Sequence::new(0)
+        )
+        .is_err()
+    );
+    let mut encrypted = disconnect.to_vec();
     encrypted[1] |= 0x40;
-    assert!(Plan::new(ROUTE, request(&encrypted), PMF, Required).is_err());
-    let mut foreign = auth;
+    assert!(Plan::new(ROUTE, request(&encrypted), PMF, Required, Sequence::new(0)).is_err());
+    let mut foreign = auth.to_vec();
     foreign[10] ^= 2;
-    assert!(Plan::new(ROUTE, request(&foreign), Receiver::Unassociated, Required).is_err());
+    assert!(
+        Plan::new(
+            ROUTE,
+            request(&foreign),
+            Receiver::Unassociated,
+            Required,
+            Sequence::new(0)
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn host_management_sequence_overwrites_sequence_control_for_clear_and_protected_frames() -> Test {
+    let bytes = frame(12, REMOTE, &[3, 0]);
+    let sequence = Sequence::new(0xabc);
+    let expected = [0xc0, 0xab];
+
+    let clear = check(Plan::new(
+        ROUTE,
+        request(&bytes),
+        Receiver::Unassociated,
+        ManagementProtection::Required,
+        sequence,
+    ))?;
+    let mut output = vec![0; bytes.len()];
+    assert_eq!(check(clear.write_clear(&mut output))?, bytes.len());
+    assert_eq!(&output[22..24], &expected);
+
+    let protected = check(Plan::new(
+        ROUTE,
+        request(&bytes),
+        PMF,
+        ManagementProtection::Required,
+        sequence,
+    ))?;
+    let mut keys = Keys::new(PAIRWISE, false);
+    let epoch = temporal(&mut keys, Algorithm::Ccmp128)?;
+    let mut output = vec![0; check(protected.firmware_len(epoch))?];
+    check(protected.write_firmware(&mut keys, epoch, &mut output))?;
+    assert_eq!(&output[22..24], &expected);
     Ok(())
 }
 
@@ -182,6 +278,7 @@ fn firmware_management_extent_iv_and_mic_follow_cipher_and_original_key_epoch() 
         request(&bytes),
         PMF,
         ManagementProtection::Required,
+        Sequence::new(0),
     ))?;
     // Pinned Linux mac80211/wpa.c inserts the CCMP/GCMP header before the
     // body; ath12k/mac.c appends cipher-sized MIC space before DMA mapping.
@@ -249,6 +346,7 @@ impl Crypto<Vec<u8>> for IntegrityCrypto {
     type Error = ();
     fn tag(&mut self, _: BipAlgorithm, key: &Vec<u8>, input: Input<'_>) -> Result<[u8; 16], ()> {
         assert!(key.iter().all(|byte| *byte == 0x32));
+        assert_eq!(input.aad.len(), 20);
         assert_eq!(&input.aad[2..8], &[255; 6]);
         assert_eq!(&input.aad[8..14], &LOCAL);
         Ok([0x42; 16])
@@ -263,7 +361,10 @@ fn group_robust_management_uses_original_igtk_and_monotonic_ipn() -> Test {
         request(&bytes),
         Receiver::Group(GROUP),
         ManagementProtection::Capable,
+        Sequence::new(0x456),
     ))?;
+    let mut sequenced = bytes.clone();
+    sequenced[22..24].copy_from_slice(&[0x60, 0x45]);
     assert_eq!(plan.protection(), Protection::Integrity(GROUP));
     assert_eq!(plan.clear(), Err(Error::Protection));
     for algorithm in [
@@ -297,7 +398,7 @@ fn group_robust_management_uses_original_igtk_and_monotonic_ipn() -> Test {
                 check(plan.write_integrity(&mut keys, epoch, &mut IntegrityCrypto, &mut output))?,
                 size
             );
-            assert_eq!(&output[..bytes.len()], bytes);
+            assert_eq!(&output[..bytes.len()], sequenced);
             assert_eq!(
                 &output[bytes.len() + 4..bytes.len() + 10],
                 &u64::to_le_bytes(ipn)[..6]
@@ -309,7 +410,7 @@ fn group_robust_management_uses_original_igtk_and_monotonic_ipn() -> Test {
                 &output[..size],
                 &mut IntegrityCrypto,
             ))?;
-            assert_eq!(body, bytes);
+            assert_eq!(body, sequenced);
             assert!(bip::verify(&mut rx, binding, &output[..size], &mut IntegrityCrypto).is_err());
         }
     }
@@ -380,6 +481,7 @@ fn block_ack_reply_preserves_protocol_and_uses_original_management_protection() 
             self::request(wire),
             PMF,
             ManagementProtection::Required,
+            Sequence::new(0),
         ))?;
         assert_eq!(plan.protection(), Protection::Firmware(PAIRWISE));
     }

@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # All arguments crossing SSH shells are restricted to literal tokens.
 die() { printf '%s\n' "$*" >&2; exit 1; }
+# The retained DMA investigation, original harness qualification and
+# cold-only AP trial share a diagnostic boot and recovery protocol.
+wave7_coldboot_issue() {
+    case "$1" in 354|404|470) return 0 ;; *) return 1 ;; esac
+}
 token() { [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:%-]*$ ]]; }
 uint() { [[ $1 =~ ^[1-9][0-9]*$ ]] && (("${#1}" <= 5)); }
 ipv4() {

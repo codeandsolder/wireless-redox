@@ -699,12 +699,12 @@ mod native_scan {
 
     const fn evidence(modulation: Modulation) -> rf::PowerEvidence {
         match modulation {
-            Modulation::Legacy => rf::PowerEvidence {
+            Modulation::Legacy => rf::PowerEvidence::Measured {
                 eirp_gain: 500,
                 antenna_gain: 400,
                 spectral_spreading: 800,
             },
-            _ => rf::PowerEvidence {
+            _ => rf::PowerEvidence::Measured {
                 eirp_gain: 300,
                 antenna_gain: 300,
                 spectral_spreading: 1300,

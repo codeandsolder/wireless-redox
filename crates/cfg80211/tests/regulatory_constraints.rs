@@ -371,7 +371,7 @@ fn admit(policy: Policy<'_>, request: Request) -> Result<Admission, Error> {
     Ok(grant.admission)
 }
 
-const POWER: PowerEvidence = PowerEvidence {
+const POWER: PowerEvidence = PowerEvidence::Measured {
     eirp_gain: 400,
     antenna_gain: 300,
     spectral_spreading: 800,
@@ -513,22 +513,25 @@ fn transmit_power_requires_actual_board_and_waveform_evidence() -> Result<(), Er
     // Board 12 dBm is the ceiling even when both radiated constraints permit more.
     assert_eq!(admit(qualified, request)?.conducted_mbm, Some(1200));
     let no_spread = Request {
-        power: Some(PowerEvidence {
+        power: Some(PowerEvidence::Measured {
             spectral_spreading: 0,
-            ..POWER
+            eirp_gain: 400,
+            antenna_gain: 300,
         }),
         ..request
     };
     assert_eq!(admit(qualified, no_spread)?.conducted_mbm, Some(400));
     for power in [
         None,
-        Some(PowerEvidence {
+        Some(PowerEvidence::Measured {
             antenna_gain: 301,
-            ..POWER
+            eirp_gain: 400,
+            spectral_spreading: 800,
         }),
-        Some(PowerEvidence {
+        Some(PowerEvidence::Measured {
             spectral_spreading: -1,
-            ..POWER
+            eirp_gain: 400,
+            antenna_gain: 300,
         }),
     ] {
         assert_eq!(

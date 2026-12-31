@@ -68,6 +68,21 @@ pub struct InterfaceConfig<'a> {
     pub mesh_id: Option<&'a [u8]>,
 }
 
+impl InterfaceConfig<'_> {
+    /// Whether this update only confirms the interface's current role.
+    #[must_use]
+    pub fn role_only(self, role: Role) -> bool {
+        self.name.is_none()
+            && self.role == role
+            && self.address.is_none()
+            && self.four_addr.is_none()
+            && !self.socket_owner
+            && self.radio_mask.is_none()
+            && self.monitor_flags.is_none()
+            && self.mesh_id.is_none()
+    }
+}
+
 fn interface<'a>(
     attrs: &Request<'a, '_>,
     caps: Common,
