@@ -173,11 +173,7 @@ unsafe impl Host for WitnessHost {
         Ok((Diagnostic, [Diagnostic, Diagnostic]))
     }
     fn family(&self) -> Result<Family<Self>> {
-        Ok(Family {
-            core: self.family.core.clone(),
-            publisher: self.family.publisher,
-            notifier: self.family.notifier.clone(),
-        })
+        Ok(self.family.clone())
     }
     fn initial(&mut self, _: &mut super::mt7925_driver::Live<'_, PciFrontend>) -> Result<Initial> {
         self.initial.take().ok_or(ENODEV)
@@ -705,7 +701,7 @@ static JOIN_DEVICE_RETIRE: fn(
     &mut Option<Cleanup>,
 ) -> DResult<super::production_owners::RetiredInterface<Endpoint>> =
     Interfaces::finish_device_retirement;
-type Admin = super::production_owners::Admin<CompositeProfile, CompositeFrontend, ()>;
+type Admin = super::native_netdev::Admin<CompositeProfile, CompositeFrontend, ()>;
 #[used]
 static CALLBACK_UP: fn(&Admin, InterfaceId) -> Result =
     <Admin as super::native_netdev::Control>::up;

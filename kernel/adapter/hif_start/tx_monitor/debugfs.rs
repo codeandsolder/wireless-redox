@@ -18,6 +18,7 @@ use kernel::{
 
 struct Control<P: htc::Protocol> {
     hif: Owner<P>,
+    group: crate::wlfw_group::Group,
     open: AtomicBool,
 }
 
@@ -85,11 +86,11 @@ impl<P: htc::Protocol> Reader for Control<P> {
                 if words.next().is_some() {
                     return Err(EINVAL);
                 }
-                self.hif.begin_tx_monitor(config)
+                self.hif.begin_tx_monitor(&self.group, config)
             }
             Some(action @ ("step" | "stop")) if words.next().is_none() => self
                 .hif
-                .advance_tx_monitor(action == "stop")
+                .advance_tx_monitor(&self.group, action == "stop")
                 .map(|_| ())
                 .map_err(|error| {
                     kernel::pr_warn!(
@@ -149,7 +150,10 @@ pub(crate) struct Files<P: htc::Protocol> {
 
 impl<P: htc::Protocol> Files<P> {
     #[inline(never)]
-    pub(crate) fn new(hif: &Owner<P>) -> Result<Self> {
+    pub(crate) fn new(hif: &Owner<P>, group: &crate::wlfw_group::Group) -> Result<Self> {
+        if !hif.uses_group(group) {
+            return Err(EINVAL);
+        }
         let boot = hif.boot();
         let name = CString::try_from_fmt(fmt!(
             "wireless-redox-tx-monitor-{}-{}",
@@ -162,6 +166,7 @@ impl<P: htc::Protocol> Files<P> {
                 kernel::c_str!("control"),
                 Control {
                     hif: hif.clone(),
+                    group: group.clone(),
                     open: AtomicBool::new(true),
                 },
             ),

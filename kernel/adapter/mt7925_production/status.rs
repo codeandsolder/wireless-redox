@@ -162,7 +162,7 @@ impl StatusPublisher {
             .core
             .inspect_retained(target.id, |frontend, phase| {
                 let data = target.owner(frontend)?;
-                if phase == Phase::Reserved {
+                if phase.is_private() {
                     return if data.status_empty() {
                         Ok(None)
                     } else {

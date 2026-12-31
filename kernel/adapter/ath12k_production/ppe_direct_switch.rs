@@ -44,6 +44,8 @@ unsafe extern "C" {
     fn qcom_ppe_ds_stage_refill(lease: *mut c_void, offset: u32, words: *const u32) -> c_int;
     fn qcom_ppe_ds_publish_refill(lease: *mut c_void, count: u32) -> c_int;
     fn qcom_ppe_ds_start(lease: *mut c_void) -> c_int;
+    fn qcom_ppe_ds_recover(lease: *mut c_void, serial: u64, indices: *mut RawIndices) -> c_int;
+    fn qcom_ppe_ds_restart(lease: *mut c_void, serial: u64) -> c_int;
     fn qcom_ppe_ds_stop(lease: *mut c_void) -> c_int;
     fn qcom_ppe_ds_stop_observed(lease: *mut c_void) -> c_int;
     fn qcom_ppe_ds_exchange(
@@ -247,6 +249,7 @@ pub(in super::super) struct GroupLease {
     tx: Option<TxBacking>,
     external_vps: KVVec<Option<ExternalVp>>,
     initial: Option<InitialIndices>,
+    pending_restart: Option<NonZeroU64>,
     faulted: bool,
     running: bool,
     armed: bool,
@@ -315,6 +318,7 @@ impl GroupLease {
             tx: None,
             external_vps,
             initial: None,
+            pending_restart: None,
             faulted: false,
             running: false,
             armed: false,
@@ -435,6 +439,13 @@ impl GroupLease {
         // SAFETY: original issued lease and writable ABI reply. The C
         // provider owns and checks every leased register field.
         kernel::error::to_result(unsafe { qcom_ppe_ds_register(raw, &mut indices) })?;
+        let initial = Self::decode_indices(rings, indices)?;
+        self.initial = Some(initial);
+        self.faulted = false;
+        Ok(initial)
+    }
+
+    fn decode_indices(rings: &Rings, indices: RawIndices) -> Result<InitialIndices> {
         let initial = InitialIndices {
             tcl_head: u16::try_from(indices.tcl_head).map_err(|_| EINVAL)?,
             reo_tail: u16::try_from(indices.reo_tail).map_err(|_| EINVAL)?,
@@ -449,8 +460,6 @@ impl GroupLease {
             .txcmpl()
             .words(u16::try_from(indices.completion_consumer).map_err(|_| EINVAL)?)
             .map_err(|_| EINVAL)?;
-        self.initial = Some(initial);
-        self.faulted = false;
         Ok(initial)
     }
 
@@ -520,7 +529,10 @@ impl GroupLease {
     /// register readback is not a substitute for that external fence.
     pub(in super::super) unsafe fn start_edma(&mut self, mapping: &ce::Mapping) -> Result {
         let raw = self.producer()?;
-        if self.running || self.tx.as_ref().is_none_or(|tx| tx.pages.is_none()) {
+        if self.running
+            || self.pending_restart.is_some()
+            || self.tx.as_ref().is_none_or(|tx| tx.pages.is_none())
+        {
             return Err(EBUSY);
         }
         let rings = self.rings.as_deref().ok_or(EINVAL)?;
@@ -533,6 +545,76 @@ impl GroupLease {
         // SAFETY: WLAN initialization succeeded; C latches exposure
         // before the first EDMA enable write.
         kernel::error::to_result(unsafe { qcom_ppe_ds_start(raw) })?;
+        self.running = true;
+        self.faulted = false;
+        Ok(())
+    }
+
+    /// Rebase the original provider cursors and reconstruct the original
+    /// WLAN rings while both domains remain excluded. Neither operation
+    /// releases the retained DMA backing, VP journals or cookie pool.
+    ///
+    /// # Safety
+    /// Caller holds the exact paired stage and bilateral DMA/route
+    /// exclusion, and has joined all original packet owners.
+    #[inline(never)]
+    unsafe fn recover_edma(
+        &mut self,
+        mapping: &ce::Mapping,
+        serial: NonZeroU64,
+    ) -> Result<InitialIndices> {
+        let raw = self.issued()?;
+        if self.running
+            || self.initial.is_none()
+            || self.pending_restart.is_some()
+            || self.tx.as_ref().is_none_or(|tx| tx.pages.is_none())
+        {
+            return Err(EBUSY);
+        }
+        let stopped = self.stop_observed(mapping)?;
+        if !stopped.edma || stopped.wlan != Some(Halt::Acknowledged) {
+            return Err(EBUSY);
+        }
+        let rings = self.rings.as_deref().ok_or(EINVAL)?;
+        let wlan = self.wlan_rings.as_deref_mut().ok_or(EINVAL)?;
+        self.faulted = true;
+        self.pending_restart = Some(serial);
+        let mut reply = RawIndices::default();
+        // SAFETY: original lease, original group-wide producer exclusion
+        // and packet-owner join. Provider independently verifies stopped
+        // controls, registration, VP fields and all cursor readbacks.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_recover(raw, serial.get(), &mut reply) })?;
+        let initial = Self::decode_indices(rings, reply)?;
+        // SAFETY: EDMA rebased its retained host cursors under the same
+        // authority and both original domains remain excluded.
+        unsafe { wlan.reconstruct(mapping, rings, initial) }?;
+        self.initial = Some(initial);
+        self.faulted = false;
+        Ok(initial)
+    }
+
+    /// # Safety
+    /// Both original members have restored their packet and peer owners;
+    /// route exclusion remains held and the exact fresh refill is ready.
+    #[inline(never)]
+    unsafe fn restart_edma(&mut self, mapping: &ce::Mapping, serial: NonZeroU64) -> Result {
+        let raw = self.producer()?;
+        if self.running || self.pending_restart != Some(serial) {
+            return Err(EBUSY);
+        }
+        let stopped = self.stop_observed(mapping)?;
+        if !stopped.edma || stopped.wlan != Some(Halt::Acknowledged) {
+            return Err(EBUSY);
+        }
+        let wlan = self.wlan_rings.as_deref_mut().ok_or(EINVAL)?;
+        self.faulted = true;
+        self.pending_restart = None;
+        // SAFETY: paired reconstruction and fresh refill completed.
+        // Consume provider restart authority before opening WLAN halt.
+        kernel::error::to_result(unsafe { qcom_ppe_ds_restart(raw, serial.get()) })?;
+        // SAFETY: both domains' original rings and fresh refill are ready,
+        // external ingress remains closed until paired readmission.
+        unsafe { wlan.resume(mapping) }?;
         self.running = true;
         self.faulted = false;
         Ok(())
@@ -790,6 +872,7 @@ impl GroupLease {
     fn stop_edma(&mut self) -> Result {
         self.running = false;
         self.faulted = true;
+        self.pending_restart = None;
         let raw = self.issued()?;
         // SAFETY: exact exclusive lease, with no external pointer input.
         kernel::error::to_result(unsafe { qcom_ppe_ds_stop(raw) })
@@ -855,6 +938,7 @@ impl GroupLease {
         kernel::error::to_result(unsafe { qcom_ppe_ds_group_unprepare(raw) })?;
         self.rings = None;
         self.initial = None;
+        self.pending_restart = None;
         self.faulted = false;
         Ok(())
     }
@@ -883,6 +967,7 @@ impl GroupLease {
         kernel::error::to_result(unsafe { qcom_ppe_ds_group_unprepare(raw) })?;
         self.rings = None;
         self.initial = None;
+        self.pending_restart = None;
         self.faulted = false;
         Ok(())
     }

@@ -11,6 +11,7 @@ unsafe extern "C" {
     fn wireless_redox_request_firmware(
         device: *mut c_void,
         name: *const c_char,
+        direct: bool,
         handle: *mut *const c_void,
         data: *mut *const u8,
         size: *mut usize,
@@ -31,15 +32,36 @@ impl Firmware {
         device: &Device<impl DeviceContext>,
         name: &core::ffi::CStr,
     ) -> Result<Self> {
+        Self::request_raw(core::ptr::from_ref(device).cast_mut().cast(), name, false)
+    }
+
+    /// Request an immutable, packaged per-device object without a
+    /// userspace fallback. Absence of optional files must return promptly.
+    pub(crate) fn request_direct(
+        device: &Device<impl DeviceContext>,
+        name: &core::ffi::CStr,
+    ) -> Result<Self> {
+        Self::request_raw(core::ptr::from_ref(device).cast_mut().cast(), name, true)
+    }
+
+    /// Request a global immutable firmware object with no usermode helper
+    /// fallback. No physical device is registered yet during module init.
+    pub(crate) fn request_global(name: &core::ffi::CStr) -> Result<Self> {
+        Self::request_raw(core::ptr::null_mut(), name, true)
+    }
+
+    fn request_raw(device: *mut c_void, name: &core::ffi::CStr, direct: bool) -> Result<Self> {
         let mut handle = core::ptr::null();
         let mut data = core::ptr::null();
         let mut size = 0;
-        // SAFETY: device and the NUL-terminated name are valid through this
-        // synchronous request; outputs are exclusive stack locations.
+        // SAFETY: a nonnull device is the original live borrow from request;
+        // null is supported by the direct firmware loader. The name and
+        // exclusive output locations remain valid through this request.
         kernel::error::to_result(unsafe {
             wireless_redox_request_firmware(
-                core::ptr::from_ref(device).cast_mut().cast(),
+                device,
                 name.as_ptr().cast(),
+                direct,
                 &mut handle,
                 &mut data,
                 &mut size,

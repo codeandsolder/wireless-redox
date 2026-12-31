@@ -16,7 +16,7 @@ wave7-cold-boot.sh nand-arm CAMPAIGN WORKER LEASE STAGE_RECEIPT NEW_RECEIPT [RES
 wave7-cold-boot.sh nand-arm-verify CAMPAIGN WORKER LEASE STAGE_RECEIPT INTERRUPTED_ARM_RECEIPT NEW_RECEIPT [RESTORATION_RECEIPT]
 wave7-cold-boot.sh nand-cleanup CAMPAIGN WORKER LEASE STAGE_RECEIPT RESTORATION_RECEIPT NEW_RECEIPT
 wave7-cold-boot.sh nand-batch-state CAMPAIGN WORKER LEASE PINS_RECEIPT STAGE_RECEIPT UNEXPOSED_RECEIPT COMPLETED_BOOTS NEW_RECEIPT
-wave7-cold-boot.sh prepare FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
+wave7-cold-boot.sh prepare [--ap PACKAGE_EVIDENCE] FIT VERIFIED_RAM_ROOT LINKED_ELF FLAT_KERNEL CONFIG RELEASE OPENWRT_REV WIRELESS_REV NEW_RECEIPT
 wave7-cold-boot.sh observe unexposed|running CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT PREVIOUS_RECEIPT_OR_none NEW_RECEIPT
 wave7-cold-boot.sh start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE OBSERVATION_SECONDS NEW_RECEIPT
 wave7-cold-boot.sh development-start CAMPAIGN WORKER LEASE PINS_RECEIPT STOCK_RECEIPT UNEXPOSED_RECEIPT EXTERNAL_POWER_EVIDENCE OBSERVATION_SECONDS NEW_RECEIPT DEVELOPMENT_MODULE_RECEIPT
@@ -124,10 +124,54 @@ archived_receipt() {
     done <<<"$actual"
 }
 pin_seal() (
-    cd "$1"
+    cd "$1" || return 1
     sha256sum pins.txt config kernel.note module.note payload.sha256 inputs.sha256 layout.txt \
-        notes/kernel-notes.txt notes/module-notes.txt
+        notes/kernel-notes.txt notes/module-notes.txt || return 1
+    if [[ -e ap-package.sha256 || -L ap-package.sha256 ]]; then
+        [[ -f ap-package.sha256 && ! -L ap-package.sha256 ]] || return 1
+        sha256sum ap-package.sha256
+    fi
 )
+# A coldboot module may select exactly one board envelope. A diagnostic
+# image without AP support must have neither the binary nor the ELF field.
+module_rf_pin() {
+    local root=$1 ko=$2 file hash
+    file="$root/lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin"
+    if [[ -e $file || -L $file ]]; then
+        [[ -f $file && ! -L $file && $(stat -c %s "$file") == 76 ]] || return 1
+        hash=$(digest "$file") || return 1
+        hash_value "$hash" || return 1
+        modinfo -F wave7_rf_sha256 "$ko" | cmp -s - <(printf '%s\n' "$hash") || return 1
+        printf 'wave7_rf_sha256=%s\n' "$hash"
+    else
+        modinfo -F wave7_rf_sha256 "$ko" | cmp -s - /dev/null
+    fi
+}
+rf_pins() {
+    local root=$1 receipt="$1/payload.sha256" pin
+    local binary=lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin
+    local selector=etc/wave7/native-radio-firmware-ap.sha256 helper=lib/functions/wave7-native-ap.sh
+    if grep -Fq 'wave7_rf_sha256=' "$root/pins.txt"; then
+        [[ -s $root/ap-package.sha256 && ! -L $root/ap-package.sha256 ]] || return 1
+        [[ $(field "$root/pins.txt" ap_package_sha256) == "$(digest "$root/ap-package.sha256")" ]] || return 1
+        pin=$(field "$root/pins.txt" wave7_rf_sha256) || return 1
+        hash_value "$pin" || return 1
+        awk -v file="$binary" -v hash="$pin" -v selector="$selector" -v helper="$helper" '
+            NF == 2 && length($1)==64 && $1 ~ /^[0-9a-f]+$/ {
+                if ($2==file) { blobs++; if ($1!=hash) bad=1 }
+                if ($2==selector) sel++
+                if ($2==helper) hooks++
+            }
+            END { exit (bad || blobs!=1 || sel!=1 || hooks!=1) }
+        ' "$receipt"
+    else
+        [[ ! -e $root/ap-package.sha256 && ! -L $root/ap-package.sha256 ]] || return 1
+        ! grep -Fq 'ap_package_sha256=' "$root/pins.txt" || return 1
+        awk -v file="$binary" -v selector="$selector" -v helper="$helper" '
+            index($0,file) || index($0,selector) || index($0,helper) { exit 1 }
+        ' "$receipt"
+    fi
+}
 read_pins() {
     local root=$1 pins="$1/pins.txt" cfg="$1/config" value
     local release module knote modhash mnote confighash payload
@@ -136,6 +180,7 @@ read_pins() {
     [[ $(field "$pins" mode) == diagnostic-ram ]] || die 'not a diagnostic RAM artifact'
     [[ $(rg -Fxc coldboot-userspace-manifest-v1 "$root/payload.sha256") == 1 ]] ||
         die 'static userspace payload missing; extract fresh pins from the exact verified RAM root'
+    rf_pins "$root" || die 'inconsistent AP profile in sealed radio payload'
     release=$(field "$pins" release)
     module=$(field "$pins" module)
     knote=$(field "$pins" kernel_note_sha256)
@@ -162,6 +207,16 @@ read_pins() {
     printf '%s\n' "$release $module $knote $modhash $mnote $confighash $payload"
 }
 prepare() (
+    if [[ ${1:-} == --ap ]]; then
+        [[ $# == 11 ]] || usage
+        # shellcheck source=../wave7-coldboot-ap-receipt.sh
+        source "$here/../wave7-coldboot-ap-receipt.sh"
+    fi
+    local evidence='' scratch
+    if [[ ${1:-} == --ap ]]; then
+        evidence=$(realpath -e "$2")
+        shift 2
+    fi
     [[ $# == 9 ]] || usage
     local fit root elf flat cfg release=$6 owrt=$7 source=$8 out=$9
     local module=wireless_ath12k_coldboot_native ko
@@ -196,6 +251,18 @@ flat_kernel_sha256=$(digest "$flat")
 openwrt_revision=$owrt
 wireless_revision=$source
 PINS
+    module_rf_pin "$root" "$ko" >>"$out/pins.txt" || die 'RF profile and actual module pin differ'
+    if grep -Fq 'wave7_rf_sha256=' "$out/pins.txt"; then
+        [[ -n $evidence ]] || die 'AP observation requires --ap with original package evidence'
+        scratch=$(mktemp -d "$out/check.XXXXXXXX")
+        trap 'rm -rf -- "$scratch"' EXIT
+        wave7_ap_receipt_check "$evidence" "$root" "$release" "$owrt" "$source" \
+            "$out/ap-package.sha256" "$scratch" "$fit" "$elf" "$flat" "$cfg" "$ko" ||
+            die 'AP image, linked root or package evidence mismatch'
+        printf 'ap_package_sha256=%s\n' "$(digest "$out/ap-package.sha256")" >>"$out/pins.txt"
+    else
+        [[ -z $evidence ]] || die 'expected original AP module and RF binary'
+    fi
     sha256sum -c --status "$out/inputs.sha256"
     bash "$remote" coldboot-payload "$root" "$release" | cmp -s - "$out/payload.sha256" ||
         die 'verified RAM payload changed while extracting pins'
@@ -339,6 +406,9 @@ manifest_input() {
 development_pins() (
     local pins=$1 admission=$2 profile module source hash note bytes expected record name
     read_pins "$pins" >/dev/null || die 'invalid retained image pins'
+    if grep -Fq 'wave7_rf_sha256=' "$pins/pins.txt"; then
+        die 'a board-pinned AP image must load its original module'
+    fi
     [[ -d $admission && ! -L $admission ]] || die 'development admission directory required'
     for name in status module-profile.txt module-source.txt module-config.txt openwrt-revision \
         original-module.sha256 admitted-inputs.sha256 abi-inputs.sha256 admission-receipt.sha256 \
@@ -2061,6 +2131,28 @@ FIXTURE
     done
     development_module_seal "$admission" >"$admission/module.sha256"
     development_pins "$tmp/pins" "$admission" >"$tmp/dev-pins"
+    # Even a complete replacement admission cannot substitute a module
+    # into the image that owns an independently qualified AP profile.
+    local ap_pins="$tmp/ap-pins" rf_hash
+    cp -a "$tmp/pins" "$ap_pins"
+    rf_hash=$(digest "$tmp/pins/config")
+    printf '%s  %s\n' "$rf_hash" lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin \
+        "$rf_hash" etc/wave7/native-radio-firmware-ap.sha256 \
+        "$rf_hash" lib/functions/wave7-native-ap.sh >>"$ap_pins/payload.sha256"
+    sed -i "s/^payload_sha256=.*/payload_sha256=$(digest "$ap_pins/payload.sha256")/" "$ap_pins/pins.txt"
+    pin_seal "$ap_pins" >"$ap_pins/pins.sha256"
+    reject read_pins "$ap_pins"
+    printf 'wave7_rf_sha256=%s\n' "$rf_hash" >>"$ap_pins/pins.txt"
+    pin_seal "$ap_pins" >"$ap_pins/pins.sha256"
+    reject read_pins "$ap_pins"
+    printf 'fixture digest\n' >"$ap_pins/ap-package.sha256"
+    printf 'ap_package_sha256=%s\n' "$(digest "$ap_pins/ap-package.sha256")" >>"$ap_pins/pins.txt"
+    pin_seal "$ap_pins" >"$ap_pins/pins.sha256"
+    read_pins "$ap_pins" >/dev/null
+    reject development_pins "$ap_pins" "$admission"
+    sed -i "s/^wave7_rf_sha256=.*/wave7_rf_sha256=$(digest "$ap_pins/kernel.note")/" "$ap_pins/pins.txt"
+    pin_seal "$ap_pins" >"$ap_pins/pins.sha256"
+    reject read_pins "$ap_pins"
     dev_hash=$(field "$tmp/dev-pins" module_sha256)
     dev_note=$(field "$tmp/dev-pins" module_note_sha256)
     stock_boot=$(field "$tmp/stock/stock.txt" boot_id)
@@ -2823,6 +2915,55 @@ MOUNTS
     reject bash "$remote" coldboot-policy-manifest "$policy_root"
     rm "$service_path"
     ln -s ../init.d/wave7-firstboot-failsafe "$service_path"
+    bash "$remote" coldboot-policy-manifest "$policy_root" | cmp -s - "$tmp/policy-manifest"
+    local ap_profile="$policy_root/lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin"
+    local ap_selector="$policy_root/etc/wave7/native-radio-firmware-ap.sha256"
+    local ap_helper="$policy_root/lib/functions/wave7-native-ap.sh"
+    mkdir -p "${ap_profile%/*}" "${ap_selector%/*}" "${ap_helper%/*}"
+    (
+        # Verify the exact modinfo record boundary independently of Kbuild.
+        modinfo() { [[ $1 == -F && $2 == wave7_rf_sha256 ]] && cat "$3"; }
+        : >"$tmp/module-rf"
+        module_rf_pin "$policy_root" "$tmp/module-rf"
+        printf '%s\n' "$rf_hash" >"$tmp/module-rf"
+        reject module_rf_pin "$policy_root" "$tmp/module-rf"
+        truncate -s 76 "$ap_profile"
+        reject bash "$remote" coldboot-policy-manifest "$policy_root"
+        reject module_rf_pin "$policy_root" "$tmp/module-rf"
+        digest "$ap_profile" >"$tmp/module-rf"
+        module_rf_pin "$policy_root" "$tmp/module-rf" | grep -Fxq "wave7_rf_sha256=$(digest "$ap_profile")"
+        digest "$ap_profile" >>"$tmp/module-rf"
+        reject module_rf_pin "$policy_root" "$tmp/module-rf"
+    )
+    printf '%s  IPQ5332/hw1.0/wave7-rf-v1.bin\n' "$(digest "$ap_profile")" >"$ap_selector"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    printf 'helper fixture\n' >"$ap_helper"
+    bash "$remote" coldboot-policy-manifest "$policy_root" >"$tmp/policy-ap"
+    (cat "$tmp/policy-manifest"; cd "$policy_root"; sha256sum etc/wave7/native-radio-firmware-ap.sha256) |
+        cmp -s - "$tmp/policy-ap"
+    local -a waveform=(bash "$remote" coldboot-ap-waveform "$policy_root")
+    reject "${waveform[@]}" 2412 PL HT20
+    printf 'W7RF\001\001\001\000PL\000\000' | dd of="$ap_profile" conv=notrunc status=none
+    reject "${waveform[@]}" 2412 PL HT20
+    printf '%s  IPQ5332/hw1.0/wave7-rf-v1.bin\n' "$(digest "$ap_profile")" >"$ap_selector"
+    "${waveform[@]}" 2412 PL HT20
+    reject "${waveform[@]}" 2412 PL HE20
+    reject "${waveform[@]}" 2412 US HT20
+    reject "${waveform[@]}" 2417 PL HT20
+    printf 'W7RF\001\002\015\000PL\000\000' | dd of="$ap_profile" conv=notrunc status=none
+    printf '%s  IPQ5332/hw1.0/wave7-rf-v1.bin\n' "$(digest "$ap_profile")" >"$ap_selector"
+    "${waveform[@]}" 2472 PL HE20
+    "${waveform[@]}" 2472 PL HT20
+    reject "${waveform[@]}" 2472 PL HE40
+    truncate -s 75 "$ap_profile"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    truncate -s 76 "$ap_profile"
+    printf '\n' >>"$ap_selector"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    rm "$ap_helper" "$ap_selector" "$ap_profile"
+    ln -s invalid "$ap_helper"
+    reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    rm "$ap_helper"
     bash "$remote" coldboot-policy-manifest "$policy_root" | cmp -s - "$tmp/policy-manifest"
     # The actual shell wrapper must subscribe before invoking its
     # callback, preserve emitted records and stop only its own readers.

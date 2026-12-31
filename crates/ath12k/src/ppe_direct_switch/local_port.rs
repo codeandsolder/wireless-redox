@@ -229,6 +229,40 @@ pub fn restore<I: Io>(slots: &mut [Slot], io: &mut I, port: Port) -> Result<(), 
     Ok(())
 }
 
+/// Reconstruct all retained original VP fields and clear stale AST
+/// overrides after the paired physical exclusion and shared-owner join.
+///
+/// Never capture a new undo baseline or allocate another port. The caller
+/// retains all external VP identities and keeps ingress closed.
+///
+/// # Errors
+/// Incomplete original installation or uncertain access. An incomplete
+/// recovery cannot be replayed; terminal restore still owns its journal.
+pub fn recover_all<I: Io>(slots: &mut [Slot], io: &mut I) -> Result<(), Error<I::Error>> {
+    if slots.len() != VP_COUNT
+        || slots
+            .iter()
+            .filter_map(|slot| slot.0.as_ref())
+            .any(|entry| {
+                !entry.installed
+                    || !entry.vp_touched
+                    || entry.ast_touched != entry.port.search().is_some()
+                    || entry.ast_original.is_some() != entry.ast_touched
+            })
+    {
+        return Err(Error::State);
+    }
+    for entry in slots.iter_mut().filter_map(|slot| slot.0.as_mut()) {
+        entry.installed = false;
+        if let Some(search) = entry.port.search() {
+            write(io, ast(search), AST_MASK, 0)?;
+        }
+        write(io, vp(entry.port.index()), VP_MASK, entry.word)?;
+        entry.installed = true;
+    }
+    Ok(())
+}
+
 /// Restore every remaining register obligation after the complete
 /// bilateral fence, including ambiguous partial installations.
 /// # Errors

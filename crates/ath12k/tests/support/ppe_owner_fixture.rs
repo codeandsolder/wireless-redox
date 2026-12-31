@@ -75,6 +75,8 @@ pub enum Step {
     Stage(usize, RefillEntry),
     Publish(usize),
     Start(u32, u32),
+    Recover(NonZeroU64),
+    Restart(NonZeroU64),
     Allocate(VifTarget),
     Install(Port, u32),
     Disable(Port),
@@ -98,6 +100,8 @@ pub enum Fault {
     Stage,
     Publish,
     Start,
+    Recover,
+    Restart,
     Allocate,
     Install,
     Disable,
@@ -289,6 +293,23 @@ impl Backend for Fake {
     fn release_all(&mut self, (): &mut ()) -> Result<(), Fault> {
         assert!(self.trace.borrow().fenced);
         self.act(Step::ReleaseAll, Fault::ReleaseAll)
+    }
+}
+impl wireless_ath12k::ppe_direct_switch::RecoveryBackend for Fake {
+    fn recover(
+        &mut self,
+        (): &mut (),
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result<InitialIndices, Fault> {
+        self.act(Step::Recover(permit.serial()), Fault::Recover)?;
+        Ok(self.trace.borrow().indices)
+    }
+    fn restart(
+        &mut self,
+        (): &mut (),
+        permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+    ) -> Result<(), Fault> {
+        self.act(Step::Restart(permit.serial()), Fault::Restart)
     }
 }
 impl wireless_ath12k::ppe_direct_switch::RefillBackend<&'static str> for Fake {

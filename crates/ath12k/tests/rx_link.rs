@@ -831,6 +831,7 @@ enum Scenario {
     StaleBeforePublish,
     CompetingBeforePublish,
     WrongLookup,
+    Recovery,
 }
 
 #[test]
@@ -848,6 +849,11 @@ fn reinjection_transaction_preserves_link_and_streaming_owner_until_doorbell() -
         exercise_reinjection(scenario)?;
     }
     Ok(())
+}
+
+#[test]
+fn retained_refill_recovery_never_reposts_reinjected_streaming_owner() -> Result<(), String> {
+    exercise_reinjection(Scenario::Recovery)
 }
 
 fn fragment_arrival(
@@ -985,6 +991,9 @@ fn run_scenario(
         return Ok(());
     }
     let wire = fixture.publish(&live, &mut publication)?;
+    if scenario == Scenario::Recovery {
+        return fixture.recover_reinjected(window);
+    }
     let mut packet = fixture.reap(&wire, window, &mut budget)?;
     change_replay(scenario, &mut keys, identity, traffic)?;
     verify_admission(
@@ -1379,6 +1388,42 @@ impl Fixture<'_, '_, '_> {
         Ok(wire)
     }
 
+    fn recover_reinjected(&mut self, window: rx_reinject::Window) -> Result<(), String> {
+        recovery_stage(|permit| {
+            let mut scratch = [None];
+            let mut retired = 0;
+            loop {
+                let complete =
+                    check(
+                        self.packet_pool
+                            .reconcile_refill(permit, 3, 64, &mut scratch),
+                    )?;
+                if let Some(owner) = scratch[0].take() {
+                    assert_eq!(owner.mapping(), Mapping::Reinjected(window));
+                    assert_eq!(owner.into_owner().bytes.len(), 4608);
+                    retired += 1;
+                }
+                if complete {
+                    break;
+                }
+            }
+            assert_eq!(retired, 1);
+            assert_eq!(self.packet_pool.free(), 512);
+            let mut refill = Source::new(check(Geometry::new(4, 8))?, Io::default());
+            loop {
+                if let wireless_ath12k::rx_owner::Repost::Complete(count) = check(
+                    self.packet_pool
+                        .repost_refill(permit, &mut refill, 64, |_, _, _| Err("unexpected refill")),
+                )? {
+                    assert_eq!(count, 0);
+                    break;
+                }
+            }
+            assert_eq!(refill.outstanding(), 0);
+            Ok(())
+        })
+    }
+
     fn reap(
         &mut self,
         wire: &Wire,
@@ -1655,7 +1700,10 @@ fn verify_admission(
             assert_eq!(proof.range().1.get(), 12);
         }
         Scenario::Stale | Scenario::Competing => assert!(matches!(result, Err(Error::Key(_)))),
-        Scenario::WrongLookup | Scenario::StaleBeforePublish | Scenario::CompetingBeforePublish => {
+        Scenario::WrongLookup
+        | Scenario::StaleBeforePublish
+        | Scenario::CompetingBeforePublish
+        | Scenario::Recovery => {
             return Err("unpublished scenario reached completion".to_owned());
         }
     }
@@ -1678,5 +1726,150 @@ fn verify_admission(
         ),
         Err(Error::WrongOwner)
     ));
+    Ok(())
+}
+
+#[path = "support/umac_recovery_runner.rs"]
+mod recovery_fixture;
+
+fn recovery_stage(
+    mut action: impl FnMut(&wireless_ath12k::htt::umac_recovery::StagePermit) -> Result<(), String>,
+) -> Result<(), String> {
+    use wireless_ath12k::htt::umac_recovery::Stage;
+    let a = boot(1)?;
+    let b = boot(2)?;
+    recovery_fixture::run_recoveries([a, b], &Rc::new(Cell::new(0)), 1, |permit| {
+        if permit.stage() == Stage::PostResetStart && permit.setup().boot() == a {
+            action(permit)?;
+        }
+        Ok(true)
+    })
+}
+
+#[test]
+fn reset_reconciles_exact_local_link_claims() -> Result<(), String> {
+    recovery_stage(|permit| {
+        reset_reclaims_partial_chain(permit)?;
+        reset_reclaims_pending_return(permit)
+    })
+}
+
+fn reset_reclaims_partial_chain(
+    permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+) -> Result<(), String> {
+    use wireless_ath12k::rx_link::{Chain, RecoveryError, StepError};
+    let producer = boot(1)?;
+    let stride = NonZeroU32::new(64).ok_or("stride")?;
+    let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
+    let directory = check(Directory::new(producer, pages.as_slice()))?;
+    let mut links = [None; LINKS];
+    links[5] = Some(Link { device: 0, pdev: 0 });
+    let group = check(routing_fixture::group([Device { id: 0, directory }], links))?;
+    let bank = check(Bank::new(2, 0x0020_0000, nz16(3)?))?;
+    let root = check(bank.address(0, 1))?;
+    let tail = check(bank.address(1, 1))?;
+    let unrelated = check(bank.address(2, 1))?;
+    let mut states = [State::Vacant; 3];
+    let mut pool = check(Pool::new(producer, bank, 1, &mut states[..]))?;
+    let other = check(pool.claim(arrival(&group, producer, unrelated, 5)?))?;
+    let mut storage = Some(vec![None, None]);
+    let scratch = storage.as_ref().ok_or("scratch")?.as_ptr();
+    let mut chain = check(Chain::new(
+        &mut storage,
+        arrival(&group, producer, root, 5)?,
+    ))?;
+    assert!(!check(
+        chain.advance(&mut pool, |_, _| link_descriptor(Some(tail), &[]))
+    )?);
+    assert!(matches!(
+        chain.advance(&mut pool, |_, _| Err("failed read")),
+        Err(StepError::Read("failed read"))
+    ));
+    let mut chain = Some(chain);
+    let original = pool.states().to_vec();
+    let mut calls = Vec::new();
+    // Fixture: synthetic producers are stopped and no packet pages were
+    // attached. Reclaim exact original bank owners before rebuilding.
+    let result = Chain::reconcile_for_recovery(&mut chain, &mut storage, |claim| {
+        calls.push(claim.address());
+        if claim.address() == tail {
+            return Err("blocked");
+        }
+        pool.reclaim_for_recovery(permit, claim)
+            .map_err(|_| "claim")
+    });
+    assert_eq!(result, Err(RecoveryError::Claim("blocked")));
+    assert_eq!(calls, [root, tail]);
+    assert!(storage.is_none());
+    assert_eq!(pool.states(), &[State::Device, original[1], original[2]]);
+    assert_eq!(
+        check(chain.as_ref().ok_or("chain")?.pending_address())?,
+        tail
+    );
+    // Fixture: the same simulated excluded producers and original bank.
+    check(Chain::reconcile_for_recovery(
+        &mut chain,
+        &mut storage,
+        |claim| {
+            calls.push(claim.address());
+            pool.reclaim_for_recovery(permit, claim)
+        },
+    ))?;
+    assert_eq!(calls, [root, tail, tail]);
+    assert!(chain.is_none());
+    let recovered = storage.as_ref().ok_or("recovered scratch")?;
+    assert_eq!(recovered.as_ptr(), scratch);
+    assert!(recovered.iter().all(Option::is_none));
+    assert_eq!(pool.states(), &[State::Device, State::Device, original[2]]);
+    // An unrelated live claim remains excluded from the rebuilt list.
+    // Fixture: simulated old packet references are all joined.
+    let _receipt = check(pool.reclaim_for_recovery(permit, &other))?;
+    // Fixture: deliberately repeat the original receipt to verify stale
+    // rejection without any device publication.
+    assert_eq!(
+        pool.reclaim_for_recovery(permit, &other),
+        Err(rx_link::Error::StaleClaim)
+    );
+    assert_eq!(pool.states(), &[State::Device; 3]);
+    Ok(())
+}
+
+fn reset_reclaims_pending_return(
+    permit: &wireless_ath12k::htt::umac_recovery::StagePermit,
+) -> Result<(), String> {
+    use wireless_ath12k::rx_exception::Returns;
+    let producer = boot(1)?;
+    let stride = NonZeroU32::new(64).ok_or("stride")?;
+    let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
+    let directory = check(Directory::new(producer, pages.as_slice()))?;
+    let mut links = [None; LINKS];
+    links[5] = Some(Link { device: 0, pdev: 0 });
+    let group = check(routing_fixture::group([Device { id: 0, directory }], links))?;
+    let bank = check(Bank::new(2, 0x0020_0000, nz16(1)?))?;
+    let address = check(bank.address(0, 1))?;
+    let mut states = [State::Vacant; 1];
+    let mut pool = check(Pool::new(producer, bank, 1, &mut states[..]))?;
+    let claim = check(pool.claim(arrival(&group, producer, address, 5)?))?;
+    let original = pool.states()[0];
+    let mut queue = check(Returns::new([None, None]))?;
+    check(queue.fragment(&mut Some(claim.return_request(Action::ReleaseList))))?;
+    // Fixture: mock reset has excluded all producers and joined pages;
+    // a failed callback must retain the exact return request.
+    assert_eq!(
+        queue.reconcile_for_recovery(|_| Err("blocked")),
+        Err(rx_link::RecoveryError::Claim("blocked"))
+    );
+    assert!(queue.pending());
+    assert_eq!(pool.states(), &[original]);
+    // Fixture: exact bank and original old claim, before reconstruction.
+    check(queue.reconcile_for_recovery(|claim| pool.reclaim_for_recovery(permit, claim)))?;
+    assert!(!queue.pending());
+    assert_eq!(pool.states(), &[State::Device]);
+    // After synthetic reconstruction the same slot can be claimed, but
+    // must use a distinct serial, not the original return's identity.
+    let fresh = check(pool.claim(arrival(&group, producer, address, 5)?))?;
+    assert_ne!(pool.states()[0], original);
+    check(queue.fragment(&mut Some(fresh.return_request(Action::Idle))))?;
+    assert!(queue.pending());
     Ok(())
 }

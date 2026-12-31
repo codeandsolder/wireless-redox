@@ -39,6 +39,57 @@ impl ce_irq::Io for LinuxIo {
     }
 }
 
+/// CE interrupt ownership includes the device-side direct gate as well
+/// as the registered GIC line. Hybrid hardware uses its programmed MSI.
+struct CeIo {
+    lines: Lines,
+    direct: Option<super::ce::DirectHostInterrupts>,
+}
+
+impl CeIo {
+    fn new(lines: Lines, direct: Option<super::ce::DirectHostInterrupts>) -> Result<Self> {
+        if let Some(host) = &direct {
+            let before = host.read();
+            let mask = ce_irq::direct::Mask::all();
+            host.set(mask, false);
+            let after = host.read();
+            pr_info!(
+                "Wave7 direct CE IRQ initial gates: {:?} -> {:?}\n",
+                before,
+                after
+            );
+            if mask.apply(after, false) != after {
+                return Err(EIO);
+            }
+        }
+        Ok(Self { lines, direct })
+    }
+
+    fn set_direct(&self, line: NonZeroU32, enabled: bool) {
+        if let Some(host) = &self.direct {
+            let mask = self
+                .lines
+                .pipes(line)
+                .fold(ce_irq::direct::Mask::EMPTY, |mask, pipe| {
+                    mask.union(ce_irq::direct::Mask::pipe(pipe))
+                });
+            host.set(mask, enabled);
+        }
+    }
+}
+
+impl ce_irq::Io for CeIo {
+    fn mask_nosync(&mut self, line: NonZeroU32) {
+        ce_irq::Io::mask_nosync(&mut LinuxIo, line);
+        self.set_direct(line, false);
+    }
+
+    fn unmask(&mut self, line: NonZeroU32) {
+        self.set_direct(line, true);
+        ce_irq::Io::unmask(&mut LinuxIo, line);
+    }
+}
+
 /// A bounded CE service pass and asynchronous recovery notification.
 /// The latter may be called in hard IRQ context: it must not sleep or
 /// synchronously join this work item.
@@ -49,6 +100,7 @@ pub(crate) trait Service: Send + Sync + 'static {
 
 struct State {
     gate: Gate,
+    io: CeIo,
     pending: [Option<Queued>; PIPE_COUNT],
     // Retain a rejected running owner instead of silently abandoning it.
     rejected: [Option<Running>; PIPE_COUNT],
@@ -62,12 +114,13 @@ struct Shared<S: Service> {
 }
 
 impl<S: Service> Shared<S> {
-    fn new(boot: BootIdentity, lines: Lines, service: S) -> Result<Arc<Self>> {
+    fn new(boot: BootIdentity, lines: Lines, io: CeIo, service: S) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 state <- Lock::new(
                     State {
                         gate: Gate::new(boot, lines),
+                        io,
                         pending: core::array::from_fn(|_| None),
                         rejected: core::array::from_fn(|_| None),
                     },
@@ -181,7 +234,8 @@ impl<S: Service> WorkItem for Worker<S> {
             }
         });
         let mut state = this.shared.state.lock();
-        match state.gate.finish(running, disposition, &mut LinuxIo) {
+        let State { gate, io, .. } = &mut *state;
+        match gate.finish(running, disposition, io) {
             Ok(Some(ticket)) => Self::queue(&this, &mut state, ticket),
             Ok(None) => {
                 if disposition == Disposition::Fault {
@@ -300,7 +354,8 @@ impl<S: Service> InterruptWorkers<S> {
 
     fn interrupt(&self, line: NonZeroU32) -> bool {
         let mut state = self.shared.state.lock();
-        match state.gate.interrupt(self.boot, line, &mut LinuxIo) {
+        let State { gate, io, .. } = &mut *state;
+        match gate.interrupt(self.boot, line, io) {
             Ok(batch) => {
                 let mut claimed = false;
                 for (worker, ticket) in self.workers.iter().zip(batch) {
@@ -404,8 +459,13 @@ impl<S: Service> Irqs<S> {
     /// No other code changes their enable depth or releases/rebinds the
     /// lines while this set exists. Drop/join occur in process context,
     /// never from one of these handlers or workers.
-    pub(crate) unsafe fn register(boot: BootIdentity, lines: Lines, service: S) -> Result<Self> {
-        let shared = Shared::new(boot, lines, service)?;
+    pub(crate) unsafe fn register(
+        boot: BootIdentity,
+        lines: Lines,
+        direct: Option<super::ce::DirectHostInterrupts>,
+        service: S,
+    ) -> Result<Self> {
+        let shared = Shared::new(boot, lines, CeIo::new(lines, direct)?, service)?;
         let pollers = Pollers::new(boot, &shared)?;
         let workers = InterruptWorkers::new(boot, lines, &shared, &pollers)?;
         let mut registrations = core::array::from_fn(|_| None);
@@ -428,17 +488,28 @@ impl<S: Service> Irqs<S> {
 
     /// Enable delivery only after hardware, ring owners and service are ready.
     pub(crate) fn start(&self) -> Result {
-        self.shared
-            .state
-            .lock()
-            .gate
-            .start(&mut LinuxIo)
-            .map_err(|_| EINVAL)
+        let mut state = self.shared.state.lock();
+        let State { gate, io, .. } = &mut *state;
+        gate.start(io).map_err(|_| EINVAL)?;
+        // The same IRQ-save lock prevents a handler from masking its bits
+        // until this initial verification has completed.
+        if let Some(host) = &io.direct {
+            let observed = host.read();
+            let mask = ce_irq::direct::Mask::all();
+            pr_info!("Wave7 direct CE IRQ armed gates: {:?}\n", observed);
+            if mask.apply(observed, true) != observed {
+                let _ = gate.close(io);
+                return Err(EIO);
+            }
+        }
+        Ok(())
     }
 
     /// Stop rearming, then return the exact masked inventory for group join.
     pub(crate) fn close(&self) -> Closed {
-        self.shared.state.lock().gate.close(&mut LinuxIo)
+        let mut state = self.shared.state.lock();
+        let State { gate, io, .. } = &mut *state;
+        gate.close(io)
     }
 
     /// Join the hard handlers and every delayed service pass outside the

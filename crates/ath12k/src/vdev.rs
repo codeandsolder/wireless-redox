@@ -326,8 +326,17 @@ pub struct TxConfig {
     mld: Option<[u8; 6]>,
     bssid: [u8; 6],
     revision: u64,
+    radar_revision: u32,
 }
 impl TxConfig {
+    // Stamp the transport's original ingress observation sequence. The
+    // route equality check at TCL publication rejects a staged descriptor
+    // even if the upper owner has since completed the radar handoff.
+    pub(crate) const fn with_radar_revision(mut self, revision: u32) -> Self {
+        self.radar_revision = revision;
+        self
+    }
+
     /// Original VDEV incarnation.
     #[must_use = "retain the original VDEV"]
     pub const fn target(self) -> VifTarget {
@@ -483,6 +492,7 @@ impl Lane {
             mld: self.mld,
             bssid: self.bssid.ok_or(Error::WrongPhase)?,
             revision: self.tx_revision,
+            radar_revision: 0,
         })
     }
 
@@ -801,6 +811,19 @@ pub struct Snapshot {
     pub parameters: Parameters,
     /// Published response owner, if any.
     pub awaiting: Option<Ticket>,
+}
+
+impl Snapshot {
+    /// Only a published, idle CREATE owned by the off-air trial can
+    /// address the WAL command. Do not select another interface by role.
+    #[must_use = "check the original idle VDEV before attempting diagnostic recovery"]
+    pub fn recovery_test_ready(&self, target: VifTarget) -> bool {
+        self.target == target
+            && self.state.phase == Phase::Created
+            && !self.state.busy
+            && self.kind == Some(wmi_vdev::Kind::Ap)
+            && self.mld.is_none()
+    }
 }
 
 // Both supported Wave 7 devices have one physical radio per boot, with

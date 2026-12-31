@@ -680,6 +680,32 @@ coldboot_cmdline() {
       }' "$1"
 }
 
+# AP selection is atomic. The userspace and firmware trees already cover
+# the helper and binary. Include their exact installed selector under /etc
+# only for an AP root so that previous diagnostic identities stay intact.
+coldboot_rf_manifest() (
+    local selector=etc/wave7/native-radio-firmware-ap.sha256
+    local helper=lib/functions/wave7-native-ap.sh
+    local relative=IPQ5332/hw1.0/wave7-rf-v1.bin path present=0 actual
+    local profile="lib/firmware/ath12k/$relative"
+    cd "$1" || return 1
+    for path in etc etc/wave7 lib lib/functions lib/firmware lib/firmware/ath12k \
+        lib/firmware/ath12k/IPQ5332 lib/firmware/ath12k/IPQ5332/hw1.0; do
+        [ ! -L "$path" ] || return 1
+    done
+    for path in "$selector" "$helper" "$profile"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            [ -f "$path" ] && [ ! -L "$path" ] && [ -s "$path" ] || return 1
+            present=$((present+1))
+        fi
+    done
+    [ "$present" -ne 0 ] || return 0
+    [ "$present" -eq 3 ] && [ "$(stat -c %s "$profile")" = 76 ] || return 1
+    actual=$(digest "$profile") || return 1
+    printf '%s  %s\n' "$actual" "$relative" | cmp -s - "$selector" || return 1
+    sha256sum "$selector"
+)
+
 # The complete emitted FIT is verified separately by the packaging owner.
 # This runtime subset binds shared boot policy, modules, all preinit
 # hooks, original firmware bytes and the automatic late-boot policy.
@@ -696,7 +722,8 @@ coldboot_policy_manifest() (
     [ "$target" = ../init.d/wave7-firstboot-failsafe ] &&
         [ -f "$service" ] || return 1
     sha256sum "$policy" || return 1
-    printf 'symlink %s -> %s\n' "$service" "$target"
+    printf 'symlink %s -> %s\n' "$service" "$target" || return 1
+    coldboot_rf_manifest .
 )
 # The original verified RAM root is also the source of the live AP
 # userspace authority. Bind its immutable program/link/library/script
@@ -1419,6 +1446,27 @@ coldboot_ap_active_identity() (
     fi
     printf '%s\nap_config_binding=matched\n' "$result"
 )
+# Check the requested waveform against the same immutable record admitted
+# by the module. HE20 includes HT20 rates, never the reverse. The driver
+# independently checks board identity, country acknowledgement and power.
+coldboot_ap_waveform() (
+    local root="$1" freq="$2" country="$3" mode="$4"
+    local file=lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin max channel header expected
+    cd "$root" || return 1
+    coldboot_rf_manifest . >/dev/null || return 1
+    [ -s "$file" ] || return 1
+    case "$country" in [A-Z][A-Z]) ;; *) return 1 ;; esac
+    max=$(hexdump -s 5 -n 1 -e '1/1 "%u"' "$file") || return 1
+    case "$max/$mode" in 1/HT20|2/HT20|2/HE20) ;; *) return 1 ;; esac
+    channel=$(hexdump -s 6 -n 1 -e '1/1 "%u"' "$file") || return 1
+    case "$channel" in [1-9]|1[0-3]) ;; *) return 1 ;; esac
+    [ "$freq" = "$((2407 + 5 * channel))" ] || return 1
+    header=$(hexdump -v -n 12 -e '1/1 "%02x"' "$file") || return 1
+    expected=$(printf '5737524601%02x%02x00' "$max" "$channel") || return 1
+    expected="$expected$(printf '%s' "$country" | hexdump -v -e '1/1 "%02x"')0000" || return 1
+    [ "$header" = "$expected" ]
+)
+
 coldboot_ap_configure() (
     local stock="$1" id="$2" release="$3" knote="$4" module="$5"
     local modhash="$6" mnote="$7" config="$8" payload="$9"
@@ -1449,6 +1497,11 @@ coldboot_ap_configure() (
         die 'invalid observed AP channel'
     index=$(printf '%s\n' "$preflight" | awk -F= '$1=="wiphy_index"{print $2}')
     parent=$(printf '%s\n' "$preflight" | awk -F= '$1=="physical_parent"{print $2}')
+    if ! { [ -z "$replacement_hash" ] &&
+        [ "$parent" = "$(coldboot_platform /sys qcom,ipq5332-wifi)" ] &&
+        coldboot_ap_waveform / "$freq" "$country" "$mode"; }; then
+        die 'AP selection outside the original integrated RF profile'
+    fi
     coldboot_ap_policy "" || die 'qualified retained netifd owner absent'
     [ ! -e /tmp/wave7-coldboot-ap-attempt ] && [ ! -L /tmp/wave7-coldboot-ap-attempt ] ||
         die 'original netifd already reserved this boot'
@@ -1617,6 +1670,10 @@ case "${1:-}" in
     coldboot-ap-policy)
         [ "$#" -eq 2 ] || die 'coldboot-ap-policy ROOT'
         coldboot_ap_policy "$2"
+        ;;
+    coldboot-ap-waveform)
+        [ "$#" -eq 5 ] || die 'coldboot-ap-waveform ROOT FREQ COUNTRY MODE'
+        coldboot_ap_waveform "$2" "$3" "$4" "$5"
         ;;
     coldboot-ap-channel-test)
         [ "$#" -eq 5 ] || die 'coldboot-ap-channel-test INFO PHY INDEX FREQ'

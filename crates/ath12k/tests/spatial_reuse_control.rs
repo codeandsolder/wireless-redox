@@ -221,7 +221,7 @@ fn with_owner(run: impl FnOnce(&mut Owner<'_, Policy<'_>>, Link, Link) -> Test) 
     }];
     let policy = Policy {
         channels: &channels,
-        kernel: Source::constraints(&rules),
+        kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::constraints(&rules)),
         firmware: Source::constraints(&rules),
         board: Source::constraints(&rules),
         environment: Environment::Indoor,

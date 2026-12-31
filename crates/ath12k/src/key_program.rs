@@ -13,7 +13,7 @@ use crate::{
     wmi_key::{self, Action, Cipher, Command, Kind, Lane, Target},
 };
 use wireless_mac80211::rx_security::{
-    self, Algorithm, Keys, Operation, Outcome, Phase, ProgrammingClaim, Scope,
+    self, Algorithm, Keys, Operation, Outcome, Phase, ProgrammingClaim, Scope, Traffic,
 };
 
 /// Multi-link data-key programming barrier failure.
@@ -146,6 +146,11 @@ impl<L: Storage<Option<LinkStep>>, Q: Storage<QueueStep>> Transaction<L, Q> {
         // A live-link extension must never be treated as a removal.
         if phase == Phase::Extending {
             return Err(Error::WrongStep);
+        }
+        // The firmware command has no qualified TX-PN restoration.
+        // Reinstalling previously active TX material would reset its nonce.
+        if phase == Phase::Installing && !keys.receive_only() && !keys.fresh_install(operation)? {
+            return Err(Error::Key(rx_security::Error::KeyReuse));
         }
         let replay = if keys.single_pairwise_after(operation)? {
             Replay::Enable48
@@ -309,7 +314,7 @@ impl<L: Storage<Option<LinkStep>>, Q: Storage<QueueStep>> Transaction<L, Q> {
             Action::Install {
                 cipher: Cipher::Data(self.algorithm),
                 material: keys.material(self.operation.identity())?.as_ref(),
-                receive_counter: None,
+                receive_counter: keys.floor(self.operation.identity(), Traffic::NonQos)?,
             }
         } else {
             Action::Remove
@@ -458,6 +463,33 @@ impl<L: Storage<Option<LinkStep>>, Q: Storage<QueueStep>> Transaction<L, Q> {
         let success = completion.status.outcome() == reo::Outcome::Success;
         step.state = if success { Step::Done } else { Step::Failed };
         self.faulted |= !success;
+        Ok(())
+    }
+
+    /// Reconcile the original REO step after same-boot ring recovery.
+    /// The key transaction fails rather than committing unknown replay
+    /// programming. All other original steps still require retirement.
+    /// # Errors
+    /// Wrong original allocation, ticket or recovery stage.
+    pub fn abort_reo<O>(
+        &mut self,
+        queue: &mut Queue<O>,
+        permit: &crate::htt::umac_recovery::StagePermit,
+        receipt: &reo::RecoveryAbort<reo::Ticket>,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        let step = self
+            .queues
+            .as_mut()
+            .iter_mut()
+            .find(|step| step.allocation == queue.allocation())
+            .ok_or(Error::WrongStep)?;
+        if step.state != Step::Pending(receipt.aborted().owner) {
+            return Err(Error::WrongStep);
+        }
+        queue.abort_for_recovery(permit, receipt, now_ms)?;
+        step.state = Step::Failed;
+        self.faulted = true;
         Ok(())
     }
 

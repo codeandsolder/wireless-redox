@@ -665,6 +665,10 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
         );
     }
 
+    fn credit(&self) {
+        self.delivery.credit();
+    }
+
     fn pair_station(&self, owner: &Mapped<T>, wlan: u16) -> Option<Station> {
         owner.authority()?.pair_station(wlan)
     }
@@ -681,10 +685,6 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
             return;
         }
         table.unattributed_txfree.merge(group.counters());
-    }
-
-    fn credit(&self) {
-        self.delivery.credit();
     }
 
     fn record(&self, epoch: Epoch, record: Record) {

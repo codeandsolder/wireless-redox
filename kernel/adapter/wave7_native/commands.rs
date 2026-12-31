@@ -1,0 +1,567 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Process-context AP work. Keep the original datagram alive, take the
+//! runtime locks for one transition at a time and let CE ingress deliver
+//! the original receipts between transitions.
+
+use super::{Completion, DResult, Device, Global, Member, Protocol, Published, ap, genl};
+use crate::{
+    ap_control::{Failure, Progress},
+    genl::{RequestBuffer, Scratch},
+    hif_start::{Owner, Runtime},
+    monitor_control::now_ms,
+    production_core::Core,
+    regulatory_control::NativePolicy,
+    wlfw_group::Group,
+};
+use kernel::{
+    prelude::*,
+    sync::Arc,
+    time::{Delta, delay},
+};
+use wireless_ath12k::ap_control::{Error as ApError, native};
+use wireless_cfg80211::{
+    dispatch::{self, Error as Denied, LinkTarget},
+    inventory::{Registry, WiphyId, capability::Role},
+    regulatory::{ChannelDef, Phy, Width},
+    runtime::{
+        ap::{Command, Request},
+        connection::Decode,
+        production::Response,
+    },
+};
+
+fn platform(error: Error) -> Denied {
+    Denied::platform(error.to_errno())
+}
+
+pub(super) fn rejected(reason: Failure) -> Denied {
+    match reason {
+        Failure::Kernel(error) => platform(error),
+        Failure::Dispatch(error) => error,
+        Failure::State(ApError::Busy) => Denied::BUSY,
+        Failure::State(ApError::Unsupported) => Denied::UNSUPPORTED,
+        Failure::State(ApError::Stale) => Denied::STALE,
+        Failure::State(ApError::Template | ApError::Beacon(_) | ApError::Mac(_)) => Denied::INVALID,
+        Failure::Timeout(_) => platform(ETIMEDOUT),
+        _ => platform(EIO),
+    }
+}
+
+/// The frontend drops its reference on close. A retained request cannot
+/// cross a reprobe, even if Linux recycles the ifindex or wiphy number.
+pub(super) struct Service {
+    core: Core<Published, Device, Global>,
+    id: WiphyId,
+    publisher: genl::Publisher,
+    hif: Owner<Protocol>,
+    group: Group,
+}
+
+pub(super) struct RxSink(pub(super) Arc<Service>);
+
+impl super::rx::Sink for RxSink {
+    fn deliver(&self, raw: super::rx::Raw) {
+        if let Ok(Some(Some(publication))) =
+            self.0.receive_raw(raw, |runtime, device, registry, raw| {
+                device.receive_raw(runtime, registry, raw)
+            })
+        {
+            let _ = publication.finish();
+        }
+    }
+}
+
+impl Service {
+    pub(super) fn new(
+        core: Core<Published, Device, Global>,
+        id: WiphyId,
+        publisher: genl::Publisher,
+        hif: Owner<Protocol>,
+        group: Group,
+    ) -> DResult<Arc<Self>> {
+        Arc::new(
+            Self {
+                core,
+                id,
+                publisher,
+                hif,
+                group,
+            },
+            GFP_KERNEL,
+        )
+        .map_err(|_| Denied::NO_MEMORY)
+    }
+
+    /// The caller must not hold any of these locks or wait for firmware,
+    /// join a worker, or deliver a netlink notification in the callback.
+    #[inline(never)]
+    pub(super) fn run<T>(
+        &self,
+        step: impl FnOnce(
+            &mut Runtime<'_, Protocol>,
+            &mut Device,
+            &mut Registry<'_, Published>,
+        ) -> DResult<T>,
+    ) -> DResult<T> {
+        self.run_with(false, step)
+    }
+
+    /// State changing AP, peer, key and vdev transactions invalidate raw
+    /// frames captured before the transition. Read-only passes use `run`.
+    #[inline(never)]
+    pub(super) fn mutate<T>(
+        &self,
+        step: impl FnOnce(
+            &mut Runtime<'_, Protocol>,
+            &mut Device,
+            &mut Registry<'_, Published>,
+        ) -> DResult<T>,
+    ) -> DResult<T> {
+        self.run_with(true, step)
+    }
+
+    #[inline(never)]
+    fn run_with<T>(
+        &self,
+        transition: bool,
+        step: impl FnOnce(
+            &mut Runtime<'_, Protocol>,
+            &mut Device,
+            &mut Registry<'_, Published>,
+        ) -> DResult<T>,
+    ) -> DResult<T> {
+        let result = self
+            .group
+            .runtime(self.hif.boot(), || {
+                self.hif.with_runtime(|mut runtime| {
+                    Ok(self.core.live(self.id, |device, registry| {
+                        if !device.command_open()
+                            || device.id != Some(self.id)
+                            || device.profile.boot() != self.hif.boot()
+                            || !device
+                                .service
+                                .as_deref()
+                                .is_some_and(|active| core::ptr::eq(self, active))
+                        {
+                            return Err(Denied::STALE);
+                        }
+                        let rx_guard = device.member.rx_guard();
+                        let _rx_transition = if transition {
+                            Some(rx_guard.begin().map_err(platform)?)
+                        } else {
+                            None
+                        };
+                        if transition && let Some(data) = device.data.as_deref_mut() {
+                            data.clear_rx();
+                        }
+                        step(&mut runtime, device, registry)
+                    }))
+                })
+            })
+            .map_err(platform)?
+            .map_err(platform)?;
+        result.ok_or(Denied::BUSY)??
+    }
+
+    /// Process one detached raw MPDU only if no owner transition crossed
+    /// its NAPI capture epoch. The worker already holds the paired group
+    /// runtime; this method takes HIF, then Core, in the established order.
+    #[inline(never)]
+    pub(super) fn receive_raw<T>(
+        &self,
+        raw: super::rx::Raw,
+        step: impl FnOnce(
+            &mut Runtime<'_, Protocol>,
+            &mut Device,
+            &mut Registry<'_, Published>,
+            super::rx::Raw,
+        ) -> DResult<T>,
+    ) -> DResult<Option<T>> {
+        let epoch = raw.epoch;
+        let mut raw = Some(raw);
+        let gated = self
+            .group
+            .runtime(self.hif.boot(), || {
+                self.hif
+                    .with_runtime(|mut runtime| {
+                        Ok(self.core.live(self.id, |device, registry| {
+                            if !device.command_open()
+                                || device.id != Some(self.id)
+                                || device.profile.boot() != self.hif.boot()
+                                || !device.member.rx_guard().matches(epoch)
+                            {
+                                return Ok(None);
+                            }
+                            let packet = raw.take().ok_or(Denied::PROTOCOL)?;
+                            step(&mut runtime, device, registry, packet).map(Some)
+                        }))
+                    })
+                    .map_err(platform)
+            })
+            .map_err(platform)?;
+        drop(raw);
+        match gated? {
+            None => Ok(None),
+            Some(result) => result?,
+        }
+    }
+
+    pub(super) const fn publisher(&self) -> genl::Publisher {
+        self.publisher
+    }
+}
+
+pub(super) fn channel_only(config: dispatch::operations::WiphyConfig<'_>) -> DResult<ChannelDef> {
+    if config.name.is_some()
+        || config.unsupported_parameters
+        || config.power.is_some()
+        || config.antennas.is_some()
+        || config.short_retry.is_some()
+        || config.long_retry.is_some()
+        || config.fragmentation.is_some()
+        || config.rts.is_some()
+    {
+        return Err(Denied::UNSUPPORTED);
+    }
+    config.channel.ok_or(Denied::INVALID)
+}
+
+impl Device {
+    /// SET_WIPHY stages a preset for this running incarnation only.
+    /// The original firmware START is the first physical VDEV operation.
+    pub(super) fn stage_channel(
+        &mut self,
+        target: dispatch::Target,
+        channel: ChannelDef,
+    ) -> DResult<()> {
+        if self.id != Some(target.id().wiphy())
+            || target.interface.spec.role != Role::Ap
+            || channel.width() != Width::Mhz20
+        {
+            return Err(Denied::UNSUPPORTED);
+        }
+        let activation = target.activation.ok_or(Denied::DOWN)?;
+        if self.peer_pending.is_some()
+            || dispatch::Policy::ap_state(self, target, LinkTarget::Legacy)
+                != dispatch::ApState::Idle
+        {
+            return Err(Denied::BUSY);
+        }
+        let now = now_ms();
+        NativePolicy::current_policy(
+            self.rf_authority()?.ok_or(Denied::PERMISSION)?,
+            &self.controller,
+            self.profile.radio(),
+            now,
+        )?
+        .ok_or(Denied::PERMISSION)?
+        .ap_request(&self.controller, channel, Phy::Ofdm, now)?;
+        self.staged_channel = Some((activation, channel));
+        Ok(())
+    }
+}
+
+pub(crate) struct Work {
+    service: Arc<Service>,
+    member: Arc<Member>,
+    request: Request<RequestBuffer>,
+    staged: Option<ChannelDef>,
+}
+
+impl Work {
+    pub(super) fn reserve(device: &mut Device, request: Request<RequestBuffer>) -> DResult<Self> {
+        if device.ap_pending.is_some() {
+            return Err(Denied::BUSY);
+        }
+        let target = request.target();
+        if request.link() != LinkTarget::Legacy || target.activation.is_none() {
+            return Err(Denied::UNSUPPORTED);
+        }
+        let service = device.service.clone().ok_or(Denied::NO_DEVICE)?;
+        if service.id != target.id().wiphy() {
+            return Err(Denied::STALE);
+        }
+        if device.rf_authority()?.is_none() {
+            return Err(Denied::PERMISSION);
+        }
+        device.ap_pending = Some(target);
+        Ok(Self {
+            service,
+            member: device.member.clone(),
+            staged: device
+                .staged_channel
+                .filter(|(activation, _)| Some(*activation) == target.activation)
+                .map(|(_, channel)| channel),
+            request,
+        })
+    }
+
+    fn step<T>(
+        &self,
+        transition: impl FnOnce(
+            &mut Runtime<'_, Protocol>,
+            &mut Device,
+            &mut Registry<'_, Published>,
+        ) -> DResult<T>,
+    ) -> DResult<T> {
+        let target = self.request.target();
+        self.service.mutate(|runtime, device, registry| {
+            if device.ap_pending != Some(target)
+                || Some(registry.running(target.id())?) != target.activation
+            {
+                return Err(Denied::STALE);
+            }
+            transition(runtime, device, registry)
+        })
+    }
+
+    #[inline(never)]
+    fn reserve_start(
+        &self,
+        command: &dispatch::ap::Start<'_>,
+        phy: wireless_cfg80211::regulatory::Phy,
+    ) -> DResult<()> {
+        self.step(|runtime, device, registry| {
+            let now = now_ms();
+            let authority = device.rf_authority()?.ok_or(Denied::PERMISSION)?;
+            NativePolicy::current_policy(
+                authority,
+                runtime.controller,
+                device.profile.radio(),
+                now,
+            )?
+            .ok_or(Denied::PERMISSION)?
+            .ap_request(
+                runtime.controller,
+                command.channel.ok_or(Denied::INVALID)?,
+                phy,
+                now,
+            )?;
+            if !device.has_bss(command.target.id()) {
+                // Initial wiphy default in net/wireless/core.c. A change to
+                // the RTS threshold requires a separately acknowledged setter.
+                device
+                    .reserve_bss(
+                        runtime,
+                        registry,
+                        self.request.transport().context.socket,
+                        command.target,
+                        u32::MAX,
+                    )
+                    .map_err(rejected)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[inline(never)]
+    fn provision(&self) -> DResult<ap::Progress> {
+        self.step(|runtime, device, registry| {
+            device
+                .data
+                .as_deref_mut()
+                .ok_or(Denied::NO_DEVICE)?
+                .provision_bss(runtime, registry, self.request.target().id())
+                .map_err(rejected)
+        })
+    }
+
+    #[inline(never)]
+    fn advance(&self, start: bool) -> DResult<ap::Progress> {
+        let target = self.request.target();
+        self.step(|runtime, device, registry| {
+            let data = device.data.as_deref_mut().ok_or(Denied::NO_DEVICE)?;
+            match data
+                .advance_ap(runtime, registry, &device.firmware, target)
+                .map_err(rejected)?
+            {
+                Progress::Again => Ok(ap::Progress::Again),
+                Progress::Wait { retry_ms } => Ok(ap::Progress::Wait { retry_ms }),
+                Progress::Response { deadline_ms } => Ok(ap::Progress::Response { deadline_ms }),
+                Progress::Drain => Err(Denied::BUSY),
+                Progress::Complete => {
+                    if start {
+                        data.attach_group(runtime, registry, target.id())
+                            .map_err(rejected)?;
+                        let host = data
+                            .bss_mut(target.id())
+                            .map_err(rejected)?
+                            .host()
+                            .ok_or(Denied::NO_DEVICE)?;
+                        host.endpoint
+                            .activate(target.activation.ok_or(Denied::STALE)?, |_| Ok(()))?;
+                    }
+                    Ok(ap::Progress::Ready)
+                }
+            }
+        })
+    }
+
+    /// All owners retain their own response deadlines. This additional
+    /// upper bound also covers a permanently full CE or lost work wakeup.
+    #[inline(never)]
+    fn drive(&self, mut step: impl FnMut() -> DResult<ap::Progress>) -> DResult<()> {
+        let end = now_ms().saturating_add(10_000);
+        loop {
+            let now = now_ms();
+            let result = if now < end {
+                step()
+            } else {
+                Err(platform(ETIMEDOUT))
+            };
+            match result {
+                Ok(ap::Progress::Again) => continue,
+                Ok(ap::Progress::Ready) => return Ok(()),
+                Ok(ap::Progress::Wait { retry_ms }) if retry_ms <= now => continue,
+                Ok(ap::Progress::Wait { .. } | ap::Progress::Response { .. }) => {
+                    delay::fsleep(Delta::from_millis(1));
+                }
+                Err(error) => {
+                    // After physical reservation no failed transition is a
+                    // release proof. Keep all original owners until recovery.
+                    self.member.fail();
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Close the original netdev without unregistering it. There must be
+    /// no Core, HIF or runtime lock around the callback and FIFO joins.
+    #[inline(never)]
+    fn stop(&self) -> DResult<()> {
+        let target = self.request.target();
+        let host = self.step(|_, device, _| {
+            let bss = device
+                .data
+                .as_deref()
+                .ok_or(Denied::NO_DEVICE)?
+                .bss(target.id())
+                .map_err(rejected)?;
+            bss.host().cloned().ok_or(Denied::NO_DEVICE)
+        })?;
+        let active = host.endpoint.active().ok_or(Denied::STALE)?;
+        if Some(active.route()) != target.activation {
+            return Err(Denied::STALE);
+        }
+        let closed = host.endpoint.join_association_close(Some(active))?;
+        // AP admission is sealed by this request. A prior management
+        // producer may still need the old PTK or IGTK through status.
+        self.drive(|| {
+            self.step(|_, device, _| {
+                if device.management_flight_pending(target.id()) {
+                    Ok(ap::Progress::Wait {
+                        retry_ms: now_ms().saturating_add(1),
+                    })
+                } else {
+                    Ok(ap::Progress::Ready)
+                }
+            })
+        })?;
+        super::peers::drain(&self.service, &self.member, target)?;
+        self.step(|_, device, _| {
+            let data = device.data.as_deref_mut().ok_or(Denied::NO_DEVICE)?;
+            data.begin_stop(&host).map_err(rejected)
+        })?;
+        self.drive(|| {
+            let step = self.step(|runtime, device, _| {
+                if device.management_flight_pending(target.id()) || device.peer_pending.is_some() {
+                    return Err(Denied::STALE);
+                }
+                let data = device.data.as_deref_mut().ok_or(Denied::NO_DEVICE)?;
+                data.join_stop(runtime, &host, active, closed)
+            })?;
+            Ok(match step {
+                super::data::Drain::Packet(packet) => {
+                    // Host skb destruction may re-enter the networking stack.
+                    drop(packet);
+                    ap::Progress::Again
+                }
+                super::data::Drain::Pending => ap::Progress::Wait {
+                    retry_ms: now_ms().saturating_add(1),
+                },
+                super::data::Drain::Ready => ap::Progress::Ready,
+            })
+        })
+    }
+
+    #[inline(never)]
+    fn prepare(&self, command: Command<'_>) -> DResult<Response> {
+        match command {
+            Command::Start(start) => {
+                let mut start = *start;
+                if let Some(channel) = self.staged {
+                    if start.channel.is_some_and(|explicit| channel != explicit) {
+                        return Err(Denied::INVALID);
+                    }
+                    start.channel = Some(channel);
+                }
+                if start.spatial_reuse.is_some() {
+                    return Err(Denied::UNSUPPORTED);
+                }
+                let frame = start.beacon.template(None)?;
+                let invalid = |error| rejected(Failure::State(error));
+                native::security(start.crypto).map_err(invalid)?;
+                native::protected(frame).map_err(invalid)?;
+                native::host_ies(start.beacon, frame).map_err(invalid)?;
+                let phy = native::waveform(start.channel.ok_or(Denied::INVALID)?, frame)
+                    .map_err(invalid)?;
+                self.reserve_start(&start, phy)?;
+                self.drive(|| self.provision())?;
+                self.step(|runtime, device, registry| {
+                    device
+                        .data
+                        .as_deref_mut()
+                        .ok_or(Denied::NO_DEVICE)?
+                        .start_ap(
+                            runtime,
+                            registry,
+                            &device.firmware,
+                            self.request.transport().context.socket,
+                            &start,
+                            phy,
+                        )
+                        .map_err(rejected)
+                })?;
+            }
+            Command::Update(beacon) => {
+                self.step(|_, device, _| {
+                    let bss = device
+                        .data
+                        .as_deref_mut()
+                        .ok_or(Denied::NO_DEVICE)?
+                        .bss_mut(self.request.target().id())
+                        .map_err(rejected)?;
+                    if bss.closed() {
+                        return Err(Denied::STALE);
+                    }
+                    bss.ap_mut()
+                        .map_err(rejected)?
+                        .update(*beacon)
+                        .map_err(rejected)
+                })?;
+            }
+            Command::Stop => {
+                if let Err(error) = self.stop() {
+                    // Never reopen a partially closed or unconfirmed BSS.
+                    self.member.fail();
+                    return Err(error);
+                }
+            }
+        }
+        self.drive(|| self.advance(matches!(command, Command::Start(_))))?;
+        Ok(Response::Ack)
+    }
+
+    pub(super) fn execute(self) -> Completion {
+        let result = Scratch::new().map_err(platform).and_then(|mut scratch| {
+            let mut decode = Decode {
+                limits: Device::ap_limits(),
+                index: scratch.index_mut(),
+            };
+            self.request
+                .with_command(&mut decode, |command| self.prepare(command))
+        });
+        Completion::Ap(self.request.target(), result)
+    }
+}

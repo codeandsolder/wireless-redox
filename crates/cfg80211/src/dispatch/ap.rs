@@ -131,6 +131,20 @@ pub(super) fn start<'a>(
         ApState::Running => return Err(Error::ALREADY),
         ApState::Idle => (),
     }
+    start_fields(attrs, target, link, limits)
+}
+
+/// Decode the immutable fields of an already accepted original start.
+/// Only the owner can revalidate the current activation and phase.
+pub(crate) fn start_fields<'a>(
+    attrs: &Request<'a, '_>,
+    target: Target,
+    link: LinkTarget,
+    limits: Limits<'_>,
+) -> Result<Start<'a>> {
+    if attrs.flag(u::NL80211_ATTR_TX_RATES) {
+        return Err(Error::UNSUPPORTED);
+    }
     let interval = u16::try_from(required(attrs.u32(u::NL80211_ATTR_BEACON_INTERVAL)?)?)
         .map_err(|_| Error::INVALID)?;
     let dtim = u8::try_from(required(attrs.u32(u::NL80211_ATTR_DTIM_PERIOD)?)?)
@@ -172,6 +186,13 @@ pub(super) fn start<'a>(
     })
 }
 
+pub(crate) fn update_fields<'a>(attrs: &Request<'a, '_>) -> Result<Beacon<'a>> {
+    if attrs.flag(u::NL80211_ATTR_TX_RATES) {
+        return Err(Error::UNSUPPORTED);
+    }
+    Ok(beacon(attrs))
+}
+
 pub(super) fn update<'a>(
     attrs: &Request<'a, '_>,
     target: Target,
@@ -182,7 +203,7 @@ pub(super) fn update<'a>(
     if policy.ap_state(target, link) != ApState::Running {
         return Err(Error::INVALID);
     }
-    Ok(beacon(attrs))
+    update_fields(attrs)
 }
 fn offsets<'a>(attr: Option<Attribute<'a>>, region: Option<&[u8]>, count: u8) -> Result<&'a [u8]> {
     let bytes = attr.map_or(&[][..], Attribute::bytes);
@@ -238,4 +259,55 @@ pub(super) fn switch<'a>(
         offsets,
         probe_offsets,
     })
+}
+/// Partial BSS parameter update. Absent fields leave the active value alone.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BssParameters<'a> {
+    /// Require support for every requested field.
+    pub strict: bool,
+    /// CTS protection for the BSS.
+    pub cts_protection: Option<bool>,
+    /// Short preamble for 2.4 GHz legacy rates.
+    pub short_preamble: Option<bool>,
+    /// Short slot time.
+    pub short_slot_time: Option<bool>,
+    /// Basic rates in the original 500 kbit/s octet encoding.
+    pub basic_rates: Option<&'a [u8]>,
+    /// Bridge isolation between associated stations.
+    pub isolate: Option<bool>,
+    /// BSS HT operating mode bits.
+    pub ht_operation: Option<u16>,
+    /// P2P GO `CTWindow` in time units.
+    pub p2p_ctwindow: Option<u8>,
+    /// P2P GO opportunistic power save.
+    pub p2p_oppps: Option<bool>,
+}
+
+impl<'a> BssParameters<'a> {
+    pub(super) fn parse(attrs: &Request<'a, '_>, target: Target) -> Result<Self> {
+        check_role(target)?;
+        let p2p_ctwindow = attrs.u8(u::NL80211_ATTR_P2P_CTWINDOW)?;
+        let p2p_oppps = attrs.u8(u::NL80211_ATTR_P2P_OPPPS)?.map(|value| value != 0);
+        if target.interface.spec.role != Role::P2pGo
+            && (p2p_ctwindow.is_some() || p2p_oppps.is_some())
+        {
+            return Err(Error::INVALID);
+        }
+        let basic_rates = attrs.bytes(u::NL80211_ATTR_BSS_BASIC_RATES);
+        if basic_rates.is_some_and(|rates| rates.iter().any(|rate| matches!(rate, 0 | 0x80))) {
+            return Err(Error::INVALID);
+        }
+        let boolean = |kind| attrs.u8(kind).map(|value| value.map(|value| value != 0));
+        Ok(Self {
+            strict: attrs.flag(u::NL80211_ATTR_BSS_PARAM),
+            cts_protection: boolean(u::NL80211_ATTR_BSS_CTS_PROT)?,
+            short_preamble: boolean(u::NL80211_ATTR_BSS_SHORT_PREAMBLE)?,
+            short_slot_time: boolean(u::NL80211_ATTR_BSS_SHORT_SLOT_TIME)?,
+            basic_rates,
+            isolate: boolean(u::NL80211_ATTR_AP_ISOLATE)?,
+            ht_operation: attrs.u16(u::NL80211_ATTR_BSS_HT_OPMODE)?,
+            p2p_ctwindow,
+            p2p_oppps,
+        })
+    }
 }

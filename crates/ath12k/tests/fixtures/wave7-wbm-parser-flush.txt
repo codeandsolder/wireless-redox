@@ -1,0 +1,6 @@
+[10128.087333] wave7-group: parser-flush-before member=c000000.wifi ctrl=00000004 status=00000420 ns=10128078265495
+[10128.105706] wave7-group: parser-flush-before member=soc@0:wifi ctrl=00000004 status=00000420 ns=10128096637829
+[10128.115992] wave7-group: parser-flush-result member=c000000.wifi initial-readback=00000005 ctrl=00000005 status=00000c20 ns=10128106924037
+[10128.125668] wave7-group: parser-flush-result member=soc@0:wifi initial-readback=00000005 ctrl=00000005 status=00000c20 ns=10128116600704
+[10128.579470] wave7-group: parser-flush-restore member=soc@0:wifi ctrl=00000004 status=00000420 ns=10128570401704
+[10128.588135] wave7-group: parser-flush-restore member=c000000.wifi ctrl=00000004 status=00000420 ns=10128579067454

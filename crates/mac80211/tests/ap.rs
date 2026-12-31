@@ -162,7 +162,9 @@ fn independent_link_clocks_shared_tim_and_stale_aid() -> Result<(), String> {
     assert_eq!(LinkId::new(15), Err(Error::Link));
     start(check(ap.link_mut(a))?, config(1, 10, 3)?)?;
     start(check(ap.link_mut(b))?, config(6, 20, 2)?)?;
+    assert!(!ap.has_associations());
     let peer = check(ap.associate(check(Aid::new(17))?))?;
+    assert!(ap.has_associations());
     assert!(check(ap.indicate(peer, true))?);
     let mut out = [0; 256];
     assert_eq!(
@@ -184,6 +186,7 @@ fn independent_link_clocks_shared_tim_and_stale_aid() -> Result<(), String> {
     assert_eq!(transmit(ca, true)?.count(), 2);
     assert_eq!(transmit(clock(check(ap.link_mut(b))?)?, false)?.count(), 1);
     check(ap.disassociate(peer))?;
+    assert!(!ap.has_associations());
     let replacement = check(ap.associate(peer.aid()))?;
     assert_ne!(peer, replacement);
     assert_eq!(ap.indicate(peer, true), Err(Error::Stale));
@@ -1121,5 +1124,44 @@ fn negotiated_uapsd_limits_do_not_release_legacy_poll_traffic() -> Result<(), St
         assert_eq!(check(sta.tim_pending(&arena))?, Some(false));
         assert_eq!(arena.normal(), 0);
     }
+    Ok(())
+}
+
+#[test]
+fn beacon_wmm_admission_uses_actual_ac_records() -> Result<(), String> {
+    use wireless_ieee80211::qos::Tid;
+    use wireless_mac80211::tx_scheduler::{Ac, Wmm};
+    let mut head = [0; 36];
+    head[0] = 0x80;
+    head[32] = 100;
+    let default = check(BeaconTemplate::new(&head, &[]))?;
+    assert_eq!(check(default.wmm())?, Wmm::default());
+    // AC records deliberately reordered: VO and VI both require admission.
+    let mut tail = [
+        221, 24, 0x00, 0x50, 0xf2, 2, 1, 1, 0, 0, 0x73, 0x43, 0x2f, 0, 0x03, 0xa4, 0, 0, 0x53,
+        0x43, 0x5e, 0, 0x27, 0xa4, 0, 0,
+    ];
+    let wmm = check(check(BeaconTemplate::new(&head, &tail))?.wmm())?;
+    assert_eq!(wmm.admission_required, 0xf0);
+    let voice = Tid::new(6).ok_or("voice TID")?;
+    assert_eq!(wmm.classify(voice, true, false).ac, Ac::BestEffort);
+    // Duplicate ACI must not turn a malformed advertisement into open ACs.
+    tail[22] = 0x03;
+    assert_eq!(
+        check(BeaconTemplate::new(&head, &tail))?.wmm(),
+        Err(Error::Template)
+    );
+    tail[22] = 0x27;
+    let mut twice = tail.to_vec();
+    twice.extend_from_slice(&tail);
+    assert_eq!(
+        check(BeaconTemplate::new(&head, &twice))?.wmm(),
+        Err(Error::Template)
+    );
+    tail[6] = 0; // station-only WMM Information element is not AP Parameters.
+    assert_eq!(
+        check(BeaconTemplate::new(&head, &tail))?.wmm(),
+        Err(Error::Template)
+    );
     Ok(())
 }

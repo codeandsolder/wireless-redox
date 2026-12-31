@@ -24,6 +24,35 @@ pub const REQUEST_OFFSET: u32 = 4;
 /// Host-to-firmware acknowledgement word offset.
 pub const ACK_OFFSET: u32 = 8;
 
+/// WMI unit-test command extent including the WMI header. Used only by
+/// an explicitly selected physical recovery qualification.
+pub const TEST_COMMAND_BYTES: usize = 36;
+
+/// Encode the exact WBE1.4 WAL debug request for ordinary UMAC recovery.
+///
+/// The original handler requires an existing VDEV and a configured mailbox.
+/// QCN6432 dispatch: module 0x48 -> d01a945c, group 2 index 0x8e ->
+/// d01acb30; option 1 calls d0168db0(4). No MLO teardown or error injection.
+#[must_use = "publish on the original VDEV's negotiated WMI endpoint"]
+pub fn test_command(vdev: u32) -> [u8; TEST_COMMAND_BYTES] {
+    let mut output = [0; TEST_COMMAND_BYTES];
+    let words = [
+        0x1f003_u32,
+        0x0147_0010,
+        vdev,
+        0x48,
+        2,
+        0,
+        0x0010_0008,
+        0x28e,
+        1,
+    ];
+    for (bytes, word) in output.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *bytes = word.to_le_bytes();
+    }
+    output
+}
+
 /// Invalid setup geometry, sample, or acknowledgement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -525,6 +554,85 @@ impl Completed {
     #[must_use = "validate the original member pair and recovery serial"]
     pub fn contains(self, setup: Setup, peer: Setup, serial: NonZeroU64) -> bool {
         self.serial == serial && (self.members == [setup, peer] || self.members == [peer, setup])
+    }
+}
+
+/// Command/topology admission for one original frontend. The caller
+/// serializes all mutations with that frontend's existing owner lock.
+/// This does not grant physical exclusion or retire any DMA resource.
+#[derive(Debug)]
+pub struct CommandAdmission {
+    boot: BootIdentity,
+    last: u64,
+    paused: Option<(Setup, Setup, NonZeroU64)>,
+}
+
+impl CommandAdmission {
+    /// Initially open for the exact original frontend boot.
+    #[must_use = "retain the admission in the original frontend"]
+    pub const fn new(boot: BootIdentity) -> Self {
+        Self {
+            boot,
+            last: 0,
+            paused: None,
+        }
+    }
+
+    /// Whether ordinary commands can mutate the retained topology.
+    #[must_use = "exclude topology changes while recovery is paused"]
+    pub const fn open(&self) -> bool {
+        self.paused.is_none()
+    }
+
+    /// Close admission before joining the original producers. Retries
+    /// of the same pre-reset permit are idempotent.
+    ///
+    /// # Errors
+    /// Foreign boot, stale serial, wrong stage or overlapping pause.
+    pub fn pause(&mut self, permit: &StagePermit) -> Result<(), Error> {
+        if permit.setup().boot() != self.boot || permit.stage() != Stage::PreReset {
+            return Err(Error::Ownership);
+        }
+        let scope = (permit.setup(), permit.peer(), permit.serial());
+        if let Some(old) = self.paused {
+            return if old == scope {
+                Ok(())
+            } else {
+                Err(Error::Ownership)
+            };
+        }
+        if permit.serial().get() <= self.last {
+            return Err(Error::Ownership);
+        }
+        self.last = permit.serial().get();
+        self.paused = Some(scope);
+        Ok(())
+    }
+
+    /// Verify that a recovery operation has the same retained pair and
+    /// serial. The operation must separately validate its allowed stage.
+    #[must_use = "validate the original upper exclusion"]
+    pub fn holds(&self, permit: &StagePermit) -> bool {
+        self.paused == Some((permit.setup(), permit.peer(), permit.serial()))
+    }
+
+    /// Check the final receipt before any deferred administrative work.
+    #[must_use = "do not reopen on a foreign or incomplete receipt"]
+    pub fn completed(&self, receipt: Completed) -> bool {
+        self.paused
+            .is_some_and(|(setup, peer, serial)| receipt.contains(setup, peer, serial))
+    }
+
+    /// Reopen only after both firmware members consumed the final ACKs.
+    ///
+    /// # Errors
+    /// No outstanding pause or a foreign/stale completion.
+    pub fn resume(&mut self, receipt: Completed) -> Result<(), Error> {
+        if !self.completed(receipt) {
+            return Err(Error::Ownership);
+        }
+        self.paused = None;
+        Ok(())
     }
 }
 

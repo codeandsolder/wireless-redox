@@ -264,7 +264,21 @@ impl NativeFrontend<Profile<'static>, Vec<u8>> for Device {
         self.connection.is_none() && self.activation.is_none()
     }
 }
-type Routing = Router<Device, Device, Vec<DeviceSlot<Device>>, Vec<WorkSlot>>;
+type Routing = Router<
+    Device,
+    wireless_cfg80211::runtime::production::NoGlobal,
+    Vec<DeviceSlot<Device>>,
+    Vec<WorkSlot>,
+>;
+
+fn routing() -> TestResult<Routing> {
+    checked(Router::new(
+        NS,
+        wireless_cfg80211::runtime::production::NoGlobal,
+        vec![DeviceSlot::EMPTY],
+        vec![WorkSlot::EMPTY],
+    ))
+}
 
 fn register(reg: &mut Registry<'_, Profile<'static>>, router: &mut Routing) -> TestResult<WiphyId> {
     let id = checked(router.reserve(reg, NS, PROFILE, Device::new()))?;
@@ -299,12 +313,7 @@ fn register(reg: &mut Registry<'_, Profile<'static>>, router: &mut Routing) -> T
 fn production_dispatch_joins_original_mlme_request_and_socket_drain() -> TestResult {
     let mut inv = authority()?;
     let mut reg = inv.registry();
-    let mut router = checked(Router::new(
-        NS,
-        Device::new(),
-        vec![DeviceSlot::EMPTY],
-        vec![WorkSlot::EMPTY],
-    ))?;
+    let mut router = routing()?;
     let id = register(&mut reg, &mut router)?;
     let bytes = station_auth_message(4, Some(&[1, 0, 0, 0, 7]), false)?;
     let mut retained = Some(bytes.clone());
@@ -365,12 +374,7 @@ fn rejected_private_preparation_returns_original_bss_and_request() -> TestResult
     use wireless_cfg80211::runtime::connection::{DriverCompletion, PrivateTerminal};
     let mut inv = authority()?;
     let mut reg = inv.registry();
-    let mut router = checked(Router::new(
-        NS,
-        Device::new(),
-        vec![DeviceSlot::EMPTY],
-        vec![WorkSlot::EMPTY],
-    ))?;
+    let mut router = routing()?;
     let id = register(&mut reg, &mut router)?;
     let bytes = station_auth_message(4, Some(&[1, 0, 0, 0, 7]), false)?;
     let mut retained = Some(bytes.clone());

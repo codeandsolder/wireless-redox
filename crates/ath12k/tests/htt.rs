@@ -212,7 +212,7 @@ fn exact_ring_wire_and_boundaries() -> Result<(), Error> {
         0x1111_0000,
         0x1234_5678,
         0x0004_8040,
-        0x000b_0020,
+        0x000b_0080,
     ];
     assert_eq!(
         encoded
@@ -238,6 +238,30 @@ fn exact_ring_wire_and_boundaries() -> Result<(), Error> {
     invalid = setup;
     invalid.addresses.head += 1;
     assert_eq!(invalid.encode(), Err(Error::UnalignedAddress));
+    Ok(())
+}
+
+#[test]
+fn low_watermark_uses_word_units_for_every_descriptor_stride() -> Result<(), Error> {
+    for words in 1..=255_u32 {
+        let entries = u32::from(u16::MAX) / words;
+        let mut ring = setup()?;
+        ring.geometry = Geometry::new(entries, words * 4)?;
+        ring.interrupt.batch_entries = 0;
+        for threshold in [0, entries / 8, entries] {
+            ring.interrupt.low_threshold =
+                Some(u16::try_from(threshold).map_err(|_| Error::InvalidLowThreshold)?);
+            let wire = ring.encode()?;
+            assert_eq!(
+                u32::from(u16::from_le_bytes([wire[48], wire[49]])),
+                threshold * words
+            );
+            assert_eq!(&wire[50..], &[0x0b, 0]);
+        }
+        ring.interrupt.low_threshold = None;
+        let wire = ring.encode()?;
+        assert_eq!(&wire[48..], &[0, 0, 0x0b, 0]);
+    }
     Ok(())
 }
 

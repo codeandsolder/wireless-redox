@@ -748,3 +748,23 @@ fn poll_local_debt_transfers_once_and_preserves_overflowing_inputs() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn recovery_debt_rebases_only_the_exact_origin() -> Result<(), String> {
+    use wireless_ath12k::rx_poll::{Debt, Error};
+    let mut debt = Debt::default();
+    check(debt.add(0, 100))?;
+    check(debt.add(1, 200))?;
+    check(debt.rebase_recovery(0, 4095, 4000))?;
+    assert_eq!(debt.outstanding()[0], 95);
+    assert_eq!(debt.outstanding()[1], 200);
+    assert_eq!(
+        debt.rebase_recovery(0, 4095, 4096),
+        Err(Error::InvalidRefill)
+    );
+    assert_eq!(debt.outstanding()[0], 95);
+    check(debt.posted(0, 95))?;
+    assert_eq!(debt.outstanding()[0], 0);
+    assert_eq!(debt.outstanding()[1], 200);
+    Ok(())
+}

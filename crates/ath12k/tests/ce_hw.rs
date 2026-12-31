@@ -520,3 +520,64 @@ fn wave7_allocation_geometry_matches_all_active_ring_strides()
     assert!(Kind::Source.allocation_bytes(rounded).is_err());
     Ok(())
 }
+
+#[test]
+fn live_ce_locations_use_exact_host_ring_pointer_slots_and_mmio_addresses() -> Result<(), String> {
+    use ce_hw::{Kind, RingLocation};
+    // Original IPQ5332 CE0 source, CE1 destination/status and CE4
+    // interruptless HTT source; hybrid uses the same offsets in its
+    // device-addressed CE aperture. Each ring ID selects its own WRP.
+    let cases = [
+        (0, Kind::Source, 64, 0, 0x400),
+        (1, Kind::Destination, 82, 0x3000, 0x3400),
+        (1, Kind::Status, 101, 0x3058, 0x3408),
+        (4, Kind::Source, 68, 0x8000, 0x8400),
+        (9, Kind::Destination, 90, 0x1_3000, 0x1_3400),
+        (9, Kind::Status, 109, 0x1_3058, 0x1_3408),
+    ];
+    for (chip, space, aperture) in [
+        (Chip::Ipq5332, Space::CopyEngine, 0),
+        (Chip::Qcn6432, Space::Device, 0x01b8_0000),
+    ] {
+        for (pipe, kind, ring_id, base, head) in cases {
+            let location = check(RingLocation::new(chip, pipe, kind))?;
+            assert_eq!(location.ring_id, ring_id);
+            let mut observed = Vec::new();
+            let readback = check(location.registers.readback(|register| {
+                observed.push(register);
+                let value = match register.offset - aperture {
+                    offset if offset == base + 4 => 0x1234,
+                    offset if offset == base + 0x10 => 0x40,
+                    offset if offset == head => 8,
+                    offset if offset == head + 4 => 4,
+                    _ => return Err("unrelated register"),
+                };
+                Ok(value)
+            }))?;
+            assert_eq!(
+                observed,
+                [base + 4, base + 0x10, head, head + 4].map(|offset| Register {
+                    space,
+                    offset: aperture + offset
+                })
+            );
+            assert_eq!(readback.head, 8);
+            assert_eq!(readback.tail, 4);
+            assert!(readback.enabled());
+        }
+        // Firmware-only or inactive directions must not be sampled.
+        for (pipe, kind) in [
+            (0, Kind::Destination),
+            (0, Kind::Status),
+            (1, Kind::Source),
+            (4, Kind::Status),
+            (6, Kind::Source),
+            (6, Kind::Destination),
+            (12, Kind::Source),
+            (255, Kind::Status),
+        ] {
+            assert!(RingLocation::new(chip, pipe, kind).is_err());
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,15 @@
+wave7-group: fw-cache-sample member=c000000.wifi phase=0 result=0:0:0:0 before=00000000:00000001:00000000:0000985a fw=00000000:00000001:00000000:0000985a host=00000000:00000001:00000000:0000985a ns=19614670647269
+wave7-group: fw-cache-sample member=soc@0:wifi phase=0 result=0:0:0:0 before=00000000:00000001:00000000:000120e8 fw=00000000:00000001:00000000:000120e8 host=00000000:00000001:00000000:000120e8 ns=19614681408769
+wave7-group: fw-cache-write member=c000000.wifi result=0 ns=19614692051019
+wave7-group: tqm-cache member=c000000.wifi phase=4 config=00000002 status=00000001 alternate=00000000 empty=0000985a ns=19614709382561
+wave7-group: fw-cache-write member=soc@0:wifi result=0 ns=19614719556602
+wave7-group: tqm-cache member=soc@0:wifi phase=4 config=00000002 status=00000001 alternate=00000000 empty=000120e8 ns=19614730392352
+wave7-group: tqm-cache member=c000000.wifi phase=5 config=00000002 status=00000001 alternate=00000000 empty=0000985a ns=19614894442602
+wave7-group: tqm-cache member=soc@0:wifi phase=5 config=00000002 status=00000001 alternate=00000000 empty=000120e8 ns=19614894483269
+wave7-group: fw-cache-restore member=soc@0:wifi result=0 ns=19614908717019
+wave7-group: fw-cache-sample member=soc@0:wifi phase=1 result=0:0:0:0 before=00000000:00000001:00000000:000120e8 fw=00000000:00000001:00000000:000120e8 host=00000000:00000001:00000000:000120e8 ns=19614929335436
+wave7-group: fw-cache-restore member=c000000.wifi result=0 ns=19614931628852
+wave7-group: fw-cache-sample member=c000000.wifi phase=1 result=0:0:0:0 before=00000000:00000001:00000000:0000985a fw=00000000:00000001:00000000:0000985a host=00000000:00000001:00000000:0000985a ns=19614957730811
+wave7-group: fw-cache-trial eligible=1 stable=1 done=0 restored=1 attempted=2 evidence=ffffffff:ffffffff poll=2000 ns=19614957789478
+wave7-group: tqm-cache member=c000000.wifi phase=6 config=00000000 status=00000001 alternate=00000000 empty=0000985a ns=19615268194019
+wave7-group: tqm-cache member=soc@0:wifi phase=6 config=00000000 status=00000001 alternate=00000000 empty=000120e8 ns=19615274471103

@@ -47,17 +47,23 @@ impl ManagementProtection {
         let pmf = match (ap, sta) {
             (Some(ap), Some(sta)) => {
                 if !crypto.requires_protection()
-                    || ap.group != sta.group
-                    || crypto.group.is_some_and(|group| group != sta.group)
-                    || !limits.ciphers.contains(&sta.group)
-                    || !sta.pairwise.iter().any(|suite| ap.pairwise.contains(suite))
-                    || !sta.akms.iter().any(|suite| ap.akms.contains(suite))
-                    || sta.pairwise.iter().any(|suite| {
+                    || ap.group_cipher() != sta.group_cipher()
+                    || crypto
+                        .group
+                        .is_some_and(|group| group != sta.group_cipher())
+                    || !limits.ciphers.contains(&sta.group_cipher())
+                    || !sta
+                        .pairwise_suites()
+                        .any(|suite| ap.pairwise_suites().any(|entry| entry == suite))
+                    || !sta
+                        .akm_suites()
+                        .any(|suite| ap.akm_suites().any(|entry| entry == suite))
+                    || sta.pairwise_suites().any(|suite| {
                         !limits.ciphers.contains(&suite)
                             || (crypto.pairwise.iter().next().is_some()
                                 && !crypto.pairwise.iter().any(|allowed| allowed == suite))
                     })
-                    || sta.akms.iter().any(|suite| {
+                    || sta.akm_suites().any(|suite| {
                         !limits.akms.contains(&suite)
                             || (crypto.akms.iter().next().is_some()
                                 && !crypto.akms.iter().any(|allowed| allowed == suite))
@@ -70,8 +76,8 @@ impl ManagementProtection {
                     return Err(Error::PERMISSION);
                 }
                 if selected
-                    && (ap.management != sta.management
-                        || !limits.ciphers.contains(&sta.management))
+                    && (ap.management_cipher() != sta.management_cipher()
+                        || !limits.ciphers.contains(&sta.management_cipher()))
                 {
                     return Err(Error::UNSUPPORTED);
                 }
@@ -187,17 +193,15 @@ impl Authentication {
             return Err(Error::PERMISSION);
         }
         if let Some(rsn) = rsn {
-            if !limits.ciphers.contains(&rsn.group)
+            if !limits.ciphers.contains(&rsn.group_cipher())
                 || !rsn
-                    .pairwise
-                    .iter()
+                    .pairwise_suites()
                     .any(|cipher| limits.ciphers.contains(&cipher))
                 || !rsn
-                    .akms
-                    .iter()
+                    .akm_suites()
                     .any(|suite| limits.akms.contains(&suite) && native_akm(wire, suite))
                 || wire == Algorithm::SAE && !rsn.capable()
-                || rsn.required() && !limits.ciphers.contains(&rsn.management)
+                || rsn.required() && !limits.ciphers.contains(&rsn.management_cipher())
             {
                 return Err(Error::UNSUPPORTED);
             }
@@ -211,7 +215,7 @@ impl Authentication {
             Mode::Connect => {
                 ManagementProtection::candidate(request, limits, capability, ap_ies)?;
                 if let Some(sta) = Rsn::from_ies(request.ies).map_err(|_| Error::INVALID)?
-                    && !sta.akms.iter().all(|suite| native_akm(wire, suite))
+                    && !sta.akm_suites().all(|suite| native_akm(wire, suite))
                 {
                     return Err(Error::UNSUPPORTED);
                 }
@@ -238,7 +242,7 @@ impl Authentication {
         let management = ManagementProtection::candidate(request, limits, capability, ap_ies)?;
         let algorithm = station::algorithm_from_uapi(self.algorithm)?;
         match Rsn::from_ies(request.ies).map_err(|_| Error::INVALID)? {
-            Some(sta) if sta.akms.iter().all(|suite| native_akm(algorithm, suite)) => {}
+            Some(sta) if sta.akm_suites().all(|suite| native_akm(algorithm, suite)) => {}
             None if algorithm == Algorithm::OPEN => {}
             _ => return Err(Error::UNSUPPORTED),
         }

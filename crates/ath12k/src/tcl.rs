@@ -19,6 +19,11 @@ pub const COMMAND_BYTES: usize = COMMAND_WORDS as usize * 4;
 pub const EXTENSION_BYTES_U16: u16 = 72;
 /// Byte extent of an extension descriptor.
 pub const EXTENSION_BYTES: usize = EXTENSION_BYTES_U16 as usize;
+/// The firmware exception descriptor appends a 28-byte HTT metadata
+/// structure, rounded to the firmware's eight-byte alignment.
+pub const FIRMWARE_EXTENSION_BYTES_U16: u16 = EXTENSION_BYTES_U16 + 32;
+/// Total extent of the mapped firmware exception descriptor.
+pub const FIRMWARE_EXTENSION_BYTES: usize = FIRMWARE_EXTENSION_BYTES_U16 as usize;
 /// Maximum scatter buffers in one extension descriptor.
 pub const EXTENSION_BUFFERS: usize = 6;
 const DMA_LIMIT: u64 = 1 << 40;
@@ -375,6 +380,31 @@ pub fn extension(buffers: &[Buffer], mode: ExtensionMode) -> Result<[u8; EXTENSI
             1 << 8 | (u32::from(encapsulation as u8) << 9) | (u32::from(encryption as u8) << 11);
     }
     Ok(encode_words(words))
+}
+
+/// Encode the original one-buffer native-Wi-Fi clear-control exception
+/// for an Ethernet-encapsulated VDEV.
+///
+/// The firmware expects a RAW/OPEN
+/// extension followed by valid no-encryption and host descriptor-pool
+/// metadata, not an Ethernet descriptor with an encryption override.
+///
+/// # Errors
+/// Invalid original DMA buffer geometry.
+pub fn clear_control_extension(buffer: Buffer) -> Result<[u8; FIRMWARE_EXTENSION_BYTES], Error> {
+    let descriptor = extension(
+        &[buffer],
+        ExtensionMode::Override {
+            encapsulation: Encapsulation::Raw,
+            encryption: Encryption::Open,
+        },
+    )?;
+    let mut bytes = [0; FIRMWARE_EXTENSION_BYTES];
+    bytes[..EXTENSION_BYTES].copy_from_slice(&descriptor);
+    // HAL_TX_MSDU_METADATA_INFO0_ENCRYPT_FLAG | HOST_TX_DESC_POOL,
+    // with ENCRYPT_TYPE = NO_ENCRYPT. Remaining words and pad are zero.
+    bytes[EXTENSION_BYTES..EXTENSION_BYTES + 4].copy_from_slice(&0x8000_0100_u32.to_le_bytes());
+    Ok(bytes)
 }
 
 /// IP-specific header update policy for segmentation.

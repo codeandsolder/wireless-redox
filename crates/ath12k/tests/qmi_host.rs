@@ -192,3 +192,55 @@ fn platform_model_has_exact_wire_length_and_no_terminator() -> Result<(), WireEr
     assert_eq!(out, previous);
     Ok(())
 }
+
+#[test]
+fn wave7_host_advertisement_selects_actual_chip_policy() -> Result<(), WireError> {
+    use core::num::NonZeroU64;
+    use wireless_ath12k::{
+        platform_group::{Binding, NodeId},
+        radio_profile::Wave7Rf,
+        transport::BootIdentity,
+    };
+    let binding = |rf| Binding {
+        node: NodeId(NonZeroU64::MIN),
+        rf,
+        boot: BootIdentity {
+            device: NonZeroU64::MIN,
+            generation: NonZeroU64::MIN,
+        },
+        firmware_mlo: None,
+    };
+    let model = [b'x'; 80];
+    for (chip, model, expected) in [
+        (
+            Wave7Rf::Integrated,
+            Some(model.as_slice()),
+            &b"\x27\x08\x00\x08\x00\x00\x00\x00\x00\x00\x00"[..],
+        ),
+        (
+            Wave7Rf::External5,
+            Some(&b"Acer Wave 7"[..]),
+            &b"\x1e\x0b\x00Acer Wave 7"[..],
+        ),
+        (Wave7Rf::External5, None, &b""[..]),
+    ] {
+        let settings = binding(chip).host_settings(2, 0, model);
+        let caps = HostCapabilities {
+            memory_mode: settings.memory_mode,
+            calibration_done: settings.calibration_done,
+            host_loads_m3: false,
+            internal_sleep_clock: settings.internal_sleep_clock,
+            features: settings.features,
+            platform_name: settings.platform_name,
+            mlo: None,
+        };
+        let mut bytes = [0; 128];
+        let length = caps.encode(0x1234, &mut bytes)?;
+        assert_eq!(&bytes[26..length], expected);
+        assert_eq!(&bytes[22..26], &[0x1c, 1, 0, 2]);
+    }
+    let long = binding(Wave7Rf::External6).host_settings(1, 1, Some(&model));
+    assert_eq!(long.platform_name, Some(&model[..64]));
+    assert_eq!((long.memory_mode, long.calibration_done), (1, 1));
+    Ok(())
+}

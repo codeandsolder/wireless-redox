@@ -276,6 +276,16 @@ impl<C: Transmit> Endpoint<C> {
         self.state.lock().queue.active()
     }
 
+    /// Check a completed join under the original endpoint lock. A later
+    /// activation, including one that has itself closed, supersedes it.
+    pub(crate) fn joined(
+        &self,
+        expected: Activation<C::Route>,
+        receipt: ClosedActivation<C::Route>,
+    ) -> bool {
+        self.state.lock().queue.closed(Some(expected)) == Ok(receipt)
+    }
+
     /// Join the exact shared association before publishing carrier or
     /// queue admission. Caller holds Core and the native operation gates.
     /// The callback is a non-sleeping shared state transition, not another

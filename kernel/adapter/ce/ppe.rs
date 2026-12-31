@@ -295,6 +295,20 @@ impl Wlan {
             .ok_or(EINVAL)?
             .enable(&mut control_io)
             .map_err(control_error)?;
+        self.program_rings(mapping, rings, initial, &plan)
+    }
+
+    /// Reuse exactly the original completion allocation and RDP claim.
+    /// Both initial registration and retained reconstruction use this
+    /// one physical programming path.
+    #[inline(never)]
+    fn program_rings(
+        &mut self,
+        mapping: &Mapping,
+        rings: &Rings,
+        initial: InitialIndices,
+        plan: &WlanPlan<'_>,
+    ) -> Result {
         let mut io = InitIo {
             mapping,
             read: &self.read,
@@ -330,6 +344,72 @@ impl Wlan {
             rings.reo().words(initial.reo_tail).map_err(|_| EINVAL)?,
         ));
         Ok(())
+    }
+
+    fn disable_rings(&self, mapping: &Mapping) -> Result {
+        for role in ROLES {
+            let control = registers(role)?.control();
+            let value = read_register(mapping, control)?;
+            write_checked(mapping, control, value & !ENABLE, ENABLE)?;
+        }
+        Ok(())
+    }
+
+    /// Reconstruct the original WLAN peer cursors and coherent WBM
+    /// completion ring. Retain the VP and control journals; never touch
+    /// either external streaming descriptor allocation.
+    ///
+    /// # Safety
+    /// Both original producer domains and all callbacks are excluded,
+    /// all old packet owners are joined, and EDMA has already rebased its
+    /// original host cursors under the same retained recovery authority.
+    #[inline(never)]
+    pub(in super::super) unsafe fn reconstruct(
+        &mut self,
+        mapping: &Mapping,
+        rings: &Rings,
+        initial: InitialIndices,
+    ) -> Result {
+        self.check(mapping)?;
+        if self.published.is_some()
+            || rings.wbm() != self.release_ring
+            || self.halt_observed(mapping)? != Some(wlan_control::Halt::Acknowledged)
+        {
+            return Err(EBUSY);
+        }
+        let plan = WlanPlan::new(
+            Chip::Qcn6432,
+            rings,
+            initial,
+            self.read.table.storage.region,
+        )
+        .map_err(|_| EINVAL)?;
+        self.disable_rings(mapping)?;
+        self.recover_completion();
+        self.control
+            .as_mut()
+            .ok_or(EINVAL)?
+            .recover_conversion(&mut ControlIo(mapping))
+            .map_err(control_error)?;
+        local_port::recover_all(&mut self.ports, &mut ControlIo(mapping)).map_err(port_error)?;
+        self.program_rings(mapping, rings, initial, &plan)?;
+        self.completion_fault = false;
+        Ok(())
+    }
+
+    /// # Safety
+    /// The exact paired restart is authorized, the original rings and
+    /// fresh refill are ready, and external ingress remains closed.
+    pub(in super::super) unsafe fn resume(&mut self, mapping: &Mapping) -> Result {
+        self.check(mapping)?;
+        if self.published.is_none() || self.completion_fault {
+            return Err(EBUSY);
+        }
+        self.control
+            .as_mut()
+            .ok_or(EINVAL)?
+            .resume(&mut ControlIo(mapping))
+            .map_err(control_error)
     }
 
     /// Actual WLAN-owned TCL consumer and REO producer in DWORD units.
@@ -533,11 +613,7 @@ impl Wlan {
             self.check(mapping)?;
             // Disable all three original WLAN rings after exclusion and
             // before allowing the provider to retire their shared backing.
-            for role in ROLES {
-                let control = registers(role)?.control();
-                let value = read_register(mapping, control)?;
-                write_checked(mapping, control, value & !ENABLE, ENABLE)?;
-            }
+            self.disable_rings(mapping)?;
             local_port::restore_all(&mut self.ports, &mut ControlIo(mapping))
                 .map_err(port_error)?;
             self.control

@@ -67,6 +67,23 @@ pub struct Record {
     pub loops: u8,
 }
 
+impl Record {
+    /// Interpret the RX destination `END_OFFSET` as the last written byte.
+    /// Use only for the Wave7 live qualification. Never extend a flush,
+    /// truncated record or a data window beyond its actual allocation.
+    /// # Errors
+    /// The inclusive end must fall inside the original DMA window.
+    pub const fn with_inclusive_rx_end(mut self) -> Result<Self, Error> {
+        if self.end.has_data() {
+            if self.bytes >= RX_DMA_BYTES {
+                return Err(Error::Extent(self.bytes));
+            }
+            self.bytes += 1;
+        }
+        Ok(self)
+    }
+}
+
 /// Empty descriptors carry no usable ownership cookie.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Completion {
@@ -202,7 +219,22 @@ pub enum PollError<E> {
     /// Invalid pointer, descriptor or owner.
     State(Error),
     /// Adapter read failed before the current descriptor was consumed.
-    Read(E),
+    Read {
+        /// Original destination descriptor slot.
+        slot: u32,
+        /// Original adapter failure.
+        reason: E,
+    },
+    /// A copied descriptor could not be decoded or assigned an original owner.
+    /// The offending slot and unmodified descriptor remain unconsumed.
+    Descriptor {
+        /// Original destination descriptor slot.
+        slot: u32,
+        /// The exact sixteen bytes returned by the original ring.
+        wire: [u8; BYTES],
+        /// Original decode or ownership failure.
+        reason: Error,
+    },
     /// A consumed terminal buffer could not be processed.
     Consume(E),
 }
@@ -448,9 +480,17 @@ impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Pool<T, S> {
             let remaining = (descriptor_limit - report.descriptors) as usize;
             let count = remaining.min(scratch.len());
             let batch = snapshot.batch(&mut scratch[..count], |io, slot| {
-                let wire = read(io, slot).map_err(PollError::Read)?;
-                let record = destination(wire).map_err(PollError::State)?;
-                let event = self.claim(record).map_err(PollError::State)?;
+                let wire = read(io, slot).map_err(|reason| PollError::Read {
+                    slot: slot.index(),
+                    reason,
+                })?;
+                let invalid = |reason| PollError::Descriptor {
+                    slot: slot.index(),
+                    wire,
+                    reason,
+                };
+                let record = destination(wire).map_err(invalid)?;
+                let event = self.claim(record).map_err(invalid)?;
                 if matches!(&event, Event::Buffer { record, .. } if record.end.completes_ppdu()) {
                     report.ppdus += 1;
                 }

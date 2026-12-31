@@ -9,7 +9,7 @@ use wireless_ath12k::{
     srng::{Geometry, RemoteIo, Slot, Source, SourceIo},
     tcl::{Checksums, Classification, Command, CommandBuffer, Mapping, Search},
     transport::BootIdentity,
-    tx_aggregate::{Aggregate, Error, Identity, Owner, SubmitError},
+    tx_aggregate::{Abort, Aggregate, Error, Identity, Owner, SubmitError},
     tx_owner::{self, Submission},
     wbm::Completion,
 };
@@ -179,6 +179,7 @@ fn complete_out_of_order<'a>(
         } else {
             let done = done.ok_or_else(|| "shared owner missing".to_owned())?;
             assert!(!done.acknowledged);
+            assert!(!done.fenced);
             assert_eq!(done.owner.id, 99);
             drop(done);
         }
@@ -328,7 +329,9 @@ fn quiesced_drain_and_unpublished_cancellation() -> Result<(), String> {
             return Err("unexpected ordinary packet".to_owned());
         };
         let done = check(
-            aggregate.drain_quiesced(proof, segment, |extension| extensions.push(extension)),
+            aggregate.abort(Abort::Terminal(proof), segment, |extension| {
+                extensions.push(extension);
+            }),
         )?;
         if index == 0 {
             assert!(done.is_none());
@@ -336,6 +339,7 @@ fn quiesced_drain_and_unpublished_cancellation() -> Result<(), String> {
             let done = done.ok_or_else(|| "missing aggregate".to_owned())?;
             assert_eq!(done.owner, 42);
             assert!(!done.acknowledged);
+            assert!(done.fenced);
         }
     }
     assert_eq!(extensions, [10, 11]);
@@ -354,3 +358,100 @@ fn quiesced_drain_and_unpublished_cancellation() -> Result<(), String> {
 
 #[path = "support/quiescence.rs"]
 mod quiescence;
+
+#[path = "support/umac_recovery_runner.rs"]
+mod recovery_fixture;
+
+#[test]
+fn paired_recovery_aborts_remaining_segments_without_fabricated_wbm() -> Result<(), String> {
+    use wireless_ath12k::htt::umac_recovery::Stage;
+    let a = boot()?;
+    let b = BootIdentity {
+        device: nz64(2)?,
+        ..a
+    };
+    let layout = check(Layout::new(0, nz16(1)?, nz16(1)?))?;
+    let pages = [check(ConversionPage::new(0, nz64(0x40000)?, nz32(64)?))?];
+    let directory = check(Directory::new(a, pages.as_slice()))?;
+    let drops = RefCell::new(Vec::new());
+    let mut aggregate = Aggregate::new(
+        identity(1)?,
+        nz16(3)?,
+        Resource {
+            id: 99,
+            drops: &drops,
+        },
+    );
+    let mut entries = (0..3)
+        .map(|index| {
+            Ok(Submission::new(
+                Owner::<u32, _>::Segment(check(aggregate.segment(Resource {
+                    id: index,
+                    drops: &drops,
+                }))?),
+                command(index)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut slots = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
+    let mut pool = check(Pool::new(a, layout, 0, &mut Some(slots.as_mut_slice())))?;
+    let backend = Backend::default();
+    let mut ring = Source::new(check(Geometry::new(8, 32))?, backend.clone());
+    check(aggregate.submit(
+        &mut pool,
+        &mut ring,
+        &mut entries,
+        Backend::write,
+        |batch| backend.account(batch),
+    ))?;
+    let first = entries[0].identity().ok_or("missing identity")?;
+    let mut bytes = [0; 32];
+    bytes[4..8].copy_from_slice(&(first.cookie.raw() << 12).to_le_bytes());
+    let terminal =
+        check(directory.terminal(a, check(Completion::parse(&bytes))?))?.ok_or("terminal")?;
+    let retirement = check(pool.claim(terminal, |_| true))?;
+    let Owner::Segment(segment) = retirement.owner else {
+        return Err("not a segment".to_owned());
+    };
+    let done = check(aggregate.complete(
+        tx_owner::Retirement {
+            identity: retirement.identity,
+            terminal: retirement.terminal,
+            owner: segment,
+        },
+        drop,
+    ))?;
+    assert!(done.is_none());
+    assert_eq!(*drops.borrow(), [0]);
+    let mut completed = None;
+    recovery_fixture::run_recoveries([a, b], &Rc::new(Cell::new(0)), 1, |permit| {
+        if permit.stage() != Stage::PostResetStart || permit.setup().boot() != a {
+            return Ok(true);
+        }
+        while !check(pool.reconcile_tx(permit, 1, |owner| {
+            let Owner::Segment(segment) = owner else {
+                return Err(owner);
+            };
+            match aggregate.abort(Abort::Recovery(permit), segment, drop) {
+                Ok(done) => {
+                    if let Some(done) = done {
+                        completed = Some(done);
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(Owner::Segment(error.owner)),
+            }
+        }))? {}
+        assert!(check(pool.reconcile_tx(permit, 32, Err))?);
+        Ok(true)
+    })?;
+    let done = completed.ok_or("original shared owner missing")?;
+    assert!(!done.acknowledged);
+    assert!(done.fenced);
+    assert_eq!(done.owner.id, 99);
+    assert_eq!(*drops.borrow(), [0, 1, 2]);
+    drop(done);
+    assert_eq!(*drops.borrow(), [0, 1, 2, 99]);
+    assert_eq!(pool.free(), 512);
+    Ok(())
+}

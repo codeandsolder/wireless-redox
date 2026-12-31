@@ -5,7 +5,7 @@
 //! epoch. Local disable/idle never authorizes DMA reclamation.
 
 use super::{
-    BASE_MSB, Direction, DmaRegion, ENABLE, Geometry, MISC, Plan, ReadError, Register, Registers,
+    BASE_MSB, Direction, ENABLE, Geometry, MISC, Plan, ReadError, Register, Registers,
     WBM_IDLE_RING_ID,
 };
 use crate::transport::BootIdentity;
@@ -75,8 +75,11 @@ pub struct Ring {
     direction: Direction,
     id: u8,
     geometry: Geometry,
-    descriptors: DmaRegion,
-    remote: DmaRegion,
+    // Only the two original 40-bit address values are read back.
+    // Keep their exact register words. Allocation extents and ownership
+    // remain in the validated plan and the DMA owner.
+    descriptors: (u32, u32),
+    remote: (u32, u32),
     cursor: Option<u32>,
 }
 
@@ -94,8 +97,8 @@ impl Ring {
             direction: plan.parameters.direction,
             id: plan.parameters.ring_id,
             geometry: plan.parameters.geometry,
-            descriptors: plan.ring,
-            remote: plan.remote,
+            descriptors: plan.ring.words(),
+            remote: plan.remote.words(),
             cursor: None,
         })
     }
@@ -106,8 +109,8 @@ impl Ring {
         }
         let registers = self.registers;
         let geometry = self.geometry;
-        let (low, high) = self.descriptors.words();
-        let (remote_low, remote_high) = self.remote.words();
+        let (low, high) = self.descriptors;
+        let (remote_low, remote_high) = self.remote;
         let (id, mask, remote_offset) = match self.direction {
             Direction::Source => (geometry.stride_words(), 0xff, 0x1c),
             Direction::Destination => (

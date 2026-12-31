@@ -28,6 +28,31 @@ pub struct Identity {
     pub serial: NonZeroU64,
 }
 
+/// Authority for retirement without a terminal WBM record.
+#[derive(Clone, Copy, Debug)]
+pub enum Abort<'a> {
+    /// Complete original device-group DMA quiescence.
+    Terminal(&'a crate::platform_lifecycle::Quiesced),
+    /// Original paired UMAC reset operation. The backend must separately
+    /// establish both members' physical producer exclusion before use;
+    /// this permit by itself does not attest that DMA stopped.
+    Recovery(&'a crate::htt::umac_recovery::StagePermit),
+}
+
+impl Abort<'_> {
+    /// Check that this scope names the exact original packet's boot.
+    #[must_use = "validate the original packet boot before retiring it"]
+    pub fn contains(self, boot: BootIdentity) -> bool {
+        match self {
+            Self::Terminal(proof) => proof.contains(boot),
+            Self::Recovery(permit) => {
+                permit.stage() == crate::htt::umac_recovery::Stage::PostResetStart
+                    && permit.setup().boot() == boot
+            }
+        }
+    }
+}
+
 /// Aggregate ownership or preparation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -108,6 +133,7 @@ enum State<T> {
         shared: ManuallyDrop<T>,
         remaining: u16,
         failed: bool,
+        fenced: bool,
     },
     Finished,
 }
@@ -119,6 +145,8 @@ pub struct Completed<T> {
     pub owner: T,
     /// Whether every segment reported acknowledgment.
     pub acknowledged: bool,
+    /// Whether any segment required a device fence rather than terminal WBM.
+    pub fenced: bool,
 }
 
 /// Failed aggregate batch submission.
@@ -270,6 +298,7 @@ impl<T> Aggregate<T> {
             shared: ManuallyDrop::new(shared),
             remaining: self.count.get(),
             failed: false,
+            fenced: false,
         };
         match pool.submit_batch(ring, entries, write, account) {
             Ok(count) => Ok(count),
@@ -300,26 +329,38 @@ impl<T> Aggregate<T> {
         &mut self,
         segment: Segment<E>,
         acknowledged: bool,
+        fence: bool,
         cleanup: impl FnOnce(E),
     ) -> Option<Completed<T>> {
         // Caller already validated a published aggregate and its unique
         // segment token. Finish all extension accesses before decrementing.
         cleanup(segment.extension);
         if let State::Published {
-            remaining, failed, ..
+            remaining,
+            failed,
+            fenced,
+            ..
         } = &mut self.state
         {
             *failed |= !acknowledged;
+            *fenced |= fence;
             *remaining -= 1;
             if *remaining != 0 {
                 return None;
             }
         }
         let state = replace(&mut self.state, State::Finished);
-        if let State::Published { shared, failed, .. } = state {
+        if let State::Published {
+            shared,
+            failed,
+            fenced,
+            ..
+        } = state
+        {
             Some(Completed {
                 owner: ManuallyDrop::into_inner(shared),
                 acknowledged: !failed,
+                fenced,
             })
         } else {
             self.state = state;
@@ -351,21 +392,21 @@ impl<T> Aggregate<T> {
             });
         }
         let acknowledged = completion.terminal.release().acknowledged();
-        Ok(self.retire(completion.owner, acknowledged, cleanup))
+        Ok(self.retire(completion.owner, acknowledged, false, cleanup))
     }
 
-    /// Retire a segment recovered by the quiesced cookie-pool drain.
-    /// Actual device quiescence is required; a boot value is not proof.
+    /// Retire a segment recovered by the original cookie-pool drain.
+    /// Both recovery and terminal scopes require actual physical exclusion.
     ///
     /// # Errors
     /// Returns the original segment on wrong boot or aggregate state.
-    pub fn drain_quiesced<E>(
+    pub fn abort<E>(
         &mut self,
-        proof: &crate::platform_lifecycle::Quiesced,
+        scope: Abort<'_>,
         segment: Segment<E>,
         cleanup: impl FnOnce(E),
     ) -> Result<Option<Completed<T>>, OwnerError<Segment<E>>> {
-        if !proof.contains(self.identity.boot) {
+        if !scope.contains(self.identity.boot) {
             return Err(OwnerError {
                 reason: Error::WrongBoot,
                 owner: segment,
@@ -377,7 +418,7 @@ impl<T> Aggregate<T> {
                 owner: segment,
             });
         }
-        Ok(self.retire(segment, false, cleanup))
+        Ok(self.retire(segment, false, true, cleanup))
     }
 
     /// Abandon a never-published aggregate and recover the shared owner.

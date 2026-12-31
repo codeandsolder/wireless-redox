@@ -274,7 +274,7 @@ impl ClientRf {
             ClientChannel::Staged(change) | ClientChannel::Armed(change) => {
                 registry.rollback_change_restored(change)?
             }
-            ClientChannel::Published => registry.release_channel_drained(self.link, self.config)?,
+            ClientChannel::Published => registry.release_channel_drained(self.link, self.config, || Ok::<(), dispatch::Error>(()))?,
         }
         self.channel = ClientChannel::Joined;
         // SAFETY: the caller supplies the original physical drain or
@@ -3715,15 +3715,16 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         match self.statuses.complete(completed) {
             Ok(Some(packet)) => {
                 if let Some((route, published)) = packet.terminal.ethernet() {
-                    let stats = Self::find(&self.stations, route.source().connection.interface())
-                        .ok()
-                        .filter(|owner| {
-                            owner.peer.as_ref().is_some_and(|peer| {
-                                peer.connection() == route.source().connection
-                                    && peer.owner() == route.owner()
-                            })
-                        })
-                        .and_then(|owner| owner.tx_stats.as_ref());
+                    let stats = route.station().ok().and_then(|route| {
+                        let owner =
+                            Self::find(&self.stations, route.source().connection.interface())
+                                .ok()?;
+                        let peer = owner.peer.as_ref()?;
+                        (peer.owner() == route.owner()
+                            && peer.connection() == route.source().connection)
+                            .then_some(owner.tx_stats.as_ref())
+                            .flatten()
+                    });
                     let Some(stats) = stats else {
                         // Never attribute an old terminal to another netdev.
                         self.faulted = Some(packet);
@@ -4279,14 +4280,18 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 .map_err(station::mac_error)?
             {
                 let (packet, terminal) = packet.retire();
-                return Ok(Some(self.join_completed(Completed {
+                let joined = self.join_completed(Completed {
                     packet: Frame {
                         packet,
                         evidence: Retirement::NeverVisible,
                     },
                     terminal,
                     acked: false,
-                })));
+                });
+                if !matches!(joined, Joined::Fault) {
+                    self.wake_credit();
+                }
+                return Ok(Some(joined));
             }
         }
         Self::find_mut(&mut self.stations, id.wire())?.data_drain = DataDrain::Drained;

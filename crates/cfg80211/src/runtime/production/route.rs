@@ -21,9 +21,9 @@ pub(super) const fn destination(op: &Operation<'_>) -> Destination {
         ControlPort, Deauthenticate, DeleteInterface, DeleteStation, Disassociate, Disconnect,
         DumpInterfaces, DumpReg, DumpStations, DumpWiphy, ExternalAuth, Frame, GetInterface,
         GetPowerSave, GetReg, GetScan, GetStation, GetWiphy, Key, MoveWiphy, NewInterface,
-        NewStation, NotifyRadar, ProtocolFeatures, RadarDetect, RegisterFrame, RequestReg,
-        SetBeacon, SetChannel, SetInterface, SetPowerSave, SetReg, SetStation, SetWiphy, StartAp,
-        StopAp, TriggerScan,
+        NewStation, NotifyRadar, ProtocolFeatures, RadarDetect, RegisterBeacons, RegisterFrame,
+        RegisterUnexpectedFrame, RequestReg, SetBeacon, SetBss, SetChannel, SetInterface,
+        SetPowerSave, SetReg, SetStation, SetWiphy, StartAp, StopAp, TriggerScan,
     };
     const fn target(t: Target) -> Destination {
         Frontend(t.id().wiphy())
@@ -39,19 +39,23 @@ pub(super) const fn destination(op: &Operation<'_>) -> Destination {
         | GetStation(..)
         | GetScan(_)
         | ProtocolFeatures => Core,
-        NewInterface(id, _) | SetWiphy(id, _, _) | MoveWiphy(id, _) => Frontend(*id),
+        NewInterface(id, _) | SetWiphy(id, _, _) | MoveWiphy(id, _) | RegisterBeacons(id) => {
+            Frontend(*id)
+        }
         RequestReg(_) | SetReg(_) => Global,
         SetInterface(t, _)
         | DeleteInterface(t)
         | AbortScan(t)
         | AuthenticateLocal(t)
         | SetBeacon(t, _, _)
+        | SetBss(t, _, _)
         | StopAp(t, _)
         | SetChannel(t, _, _)
         | NewStation(t, _)
         | SetStation(t, _)
         | DeleteStation(t, _)
-        | RegisterFrame(t, _, _)
+        | RegisterFrame(t, _)
+        | RegisterUnexpectedFrame(t)
         | Frame(t, _)
         | CancelFrame(t, _)
         | ControlPort(t, _)

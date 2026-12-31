@@ -6,8 +6,9 @@ use core::num::{NonZeroU8, NonZeroU64};
 
 use crate::{
     ce_hw::Chip,
-    platform_lifecycle::{Inventory, MAX_DEVICES},
+    platform_lifecycle::{Inventory, MAX_DEVICES, Restart},
     qmi_group::Member,
+    radio_profile::Wave7Rf,
     transport::BootIdentity,
 };
 
@@ -115,6 +116,31 @@ impl Topology {
         Ok(Self { ordered })
     }
 
+    /// The physically qualified Wave7 ring has the integrated IPQ5332
+    /// as WSI controller and one QCN6432 companion. A generic valid
+    /// topology is not sufficient to authorize this board's powered
+    /// recovery sequence (standalone or larger groups need their own
+    /// physical backend).
+    #[must_use = "qualify the actual paired physical topology"]
+    pub const fn wave7_pair(&self) -> bool {
+        matches!(
+            self.ordered,
+            [
+                Some(Node {
+                    chip: Chip::Ipq5332,
+                    controller: true,
+                    ..
+                }),
+                Some(Node {
+                    chip: Chip::Qcn6432,
+                    controller: false,
+                    ..
+                }),
+                None
+            ]
+        )
+    }
+
     /// Original nodes in physical WSI order.
     pub fn nodes(&self) -> impl Iterator<Item = Node> + '_ {
         self.ordered.iter().flatten().copied()
@@ -134,12 +160,40 @@ impl Topology {
 pub struct Binding {
     /// Node from this physical topology.
     pub node: NodeId,
-    /// Chip established by the platform resource owner.
-    pub chip: Chip,
+    /// Physical RF path established by the original platform owner.
+    pub rf: Wave7Rf,
     /// Exact fresh physical boot allocated by the binding owner.
     pub boot: BootIdentity,
     /// MLO feature from the actual selected image, if present.
     pub firmware_mlo: Option<bool>,
+}
+
+impl Binding {
+    /// Host advertisement for the original bound Wave7 radio.
+    ///
+    /// Pinned backports 7.2 `wifi7/hw.c` and `OpenWrt` patch 701 select
+    /// QDSS configuration-missing for IPQ5332, and the actual root DT
+    /// model for QCN6432. Neither uses the internal sleep clock.
+    /// Memory mode and completed calibration remain platform-owned.
+    #[must_use = "use the settings for the original physical radio"]
+    pub fn host_settings(
+        self,
+        memory_mode: u8,
+        calibration_done: u8,
+        model: Option<&[u8]>,
+    ) -> crate::firmware_boot::HostSettings<'_> {
+        let (features, platform_name) = match self.rf.chip() {
+            Chip::Ipq5332 => (NonZeroU64::new(1 << 3), None),
+            Chip::Qcn6432 => (None, model.map(|name| &name[..name.len().min(64)])),
+        };
+        crate::firmware_boot::HostSettings {
+            memory_mode,
+            calibration_done,
+            internal_sleep_clock: false,
+            features,
+            platform_name,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -194,7 +248,7 @@ impl<T> Assembly<T> {
     /// or missing original owner.
     pub fn admit(&mut self, binding: Binding, input: &mut Option<T>) -> Result<(), Error> {
         let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
-        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.chip) {
+        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.rf.chip()) {
             return Err(Error::Foreign);
         }
         if self.members[slot].is_some()
@@ -242,7 +296,7 @@ impl<T> Assembly<T> {
             let index = u8::try_from(i).map_err(|_| Error::Count)?;
             // Wave 7 patch 714: one default PHY, max_mlo_peer = 256
             // on both IPQ5332 and QCN6432. Patch 105 uses WSI device ID.
-            let radios = NonZeroU8::new(binding.chip.wmi_endpoints()).ok_or(Error::Foreign)?;
+            let radios = NonZeroU8::new(binding.rf.chip().wmi_endpoints()).ok_or(Error::Foreign)?;
             boots[i] = Some(binding.boot);
             members[i] = Some(Member {
                 boot: binding.boot,
@@ -293,6 +347,158 @@ impl Plan {
     }
 }
 
+/// Runtime readiness of the exact current physical boot inventory.
+///
+/// A firmware fault during initial startup must not spin through repeated
+/// boots. Only a group whose every original member reached runtime can
+/// automatically restart after a successful physical retirement.
+#[derive(Clone, Debug)]
+pub struct BootProgress {
+    inventory: Inventory,
+    ready: u32,
+    intent: RecoveryIntent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoveryIntent {
+    Live,
+    Restart,
+    Diagnostic,
+    Retire,
+}
+
+/// Snapshot of the deliberately selected complete runtime inventory.
+///
+/// Take it after joining the original callbacks and rechecking the intent.
+/// The parked recovery owner checks this identity and consumes its own
+/// one-shot operation independently; this is never a quiescence proof.
+#[derive(Debug)]
+pub struct DiagnosticAdmission {
+    inventory: Inventory,
+}
+
+impl DiagnosticAdmission {
+    pub(crate) const fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+}
+
+impl BootProgress {
+    /// Start with no member ready, including on an automatic restart.
+    #[must_use = "retain the returned owner or validated protocol value"]
+    pub const fn new(inventory: Inventory) -> Self {
+        Self {
+            inventory,
+            ready: 0,
+            intent: RecoveryIntent::Live,
+        }
+    }
+
+    /// Whether this notification belongs to the current epoch.
+    #[must_use = "reject notifications outside the original boot inventory"]
+    pub fn contains(&self, boot: BootIdentity) -> bool {
+        self.inventory.contains(boot)
+    }
+
+    /// Record actual native runtime publication of one original member.
+    /// Duplicate notifications cannot complete a different member.
+    /// # Errors
+    /// The callback is from another physical group or boot.
+    pub fn ready(&mut self, boot: BootIdentity) -> Result<(), Error> {
+        let index = self.inventory.device_index(boot).ok_or(Error::Foreign)?;
+        if self.invalidated() {
+            return Err(Error::Closed);
+        }
+        self.ready |= 1 << index;
+        Ok(())
+    }
+
+    /// Permanently invalidate this original epoch for a correlated fault.
+    /// The first fault requests retirement; only a fully ready group can
+    /// request a successor. A later terminal fault may revoke that request,
+    /// including during private successor preparation, but never upgrade it.
+    ///
+    /// # Errors
+    /// A foreign or stale boot cannot change the current recovery intent.
+    pub fn invalidate(&mut self, boot: BootIdentity, recover: bool) -> Result<bool, Error> {
+        if !self.contains(boot) {
+            return Err(Error::Foreign);
+        }
+        if self.invalidated() {
+            if !recover || self.diagnostic_requested() {
+                self.halt();
+            }
+            return Ok(false);
+        }
+        self.intent = if recover && self.complete() {
+            RecoveryIntent::Restart
+        } else {
+            RecoveryIntent::Retire
+        };
+        Ok(true)
+    }
+
+    /// Select a separately admitted diagnostic after all original runtime
+    /// callbacks. Never upgrade a failed or already closed epoch.
+    /// The binding coordinator closes its producer gate on success.
+    #[must_use = "close ordinary admission only for a newly selected diagnostic"]
+    pub fn request_diagnostic(&mut self) -> bool {
+        if self.invalidated() || !self.complete() {
+            return false;
+        }
+        self.intent = RecoveryIntent::Diagnostic;
+        true
+    }
+
+    /// Whether a deliberate diagnostic park, rather than a fault, is pending.
+    #[must_use = "reject fault-driven diagnostic entry"]
+    pub const fn diagnostic_requested(&self) -> bool {
+        matches!(self.intent, RecoveryIntent::Diagnostic)
+    }
+
+    /// Snapshot a still-selected diagnostic for the exact original group.
+    #[must_use = "do not diagnose a fault-invalidated or incomplete epoch"]
+    pub const fn diagnostic_admission(&self) -> Option<DiagnosticAdmission> {
+        if self.diagnostic_requested() {
+            Some(DiagnosticAdmission {
+                inventory: self.inventory,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Revoke all successor permission, including after a private
+    /// preparation has started. Used for local startup failure and unbind.
+    pub const fn halt(&mut self) {
+        self.intent = RecoveryIntent::Retire;
+    }
+
+    /// Whether ordinary admission is permanently invalidated.
+    #[must_use = "do not reopen a terminally invalidated owner"]
+    pub const fn invalidated(&self) -> bool {
+        !matches!(self.intent, RecoveryIntent::Live)
+    }
+
+    /// Whether this exact original epoch still permits a successor.
+    /// Recheck at commit, not just before private preparation. The caller
+    /// also owes the complete physical retirement proof and producer join.
+    #[must_use = "recheck restart admission at the commit boundary"]
+    pub const fn restart_allowed(&self) -> bool {
+        matches!(self.intent, RecoveryIntent::Restart)
+    }
+
+    /// Every populated physical slot actually reached runtime.
+    #[must_use = "require actual runtime readiness of every member"]
+    pub fn complete(&self) -> bool {
+        self.inventory
+            .boots()
+            .iter()
+            .enumerate()
+            .all(|(index, boot)| boot.is_none() || self.ready & (1 << index) != 0)
+    }
+}
+
 /// Linux binding lifetime, independent of the hardware recovery cursor.
 /// The original callback leases survive resource retirement and prevent
 /// replacement of a partly removed group.
@@ -306,7 +512,7 @@ pub enum BindingPhase {
     Running,
     /// Admission closed; original hardware owners still retained.
     Closing,
-    /// Hardware retired; wait for every Linux binding to disappear.
+    /// Hardware retired; exact successor proof or original Linux detach.
     Retired,
     /// A non-fallible removal failed. Never retry using a lost DMA domain.
     Quarantined,
@@ -317,6 +523,7 @@ pub enum BindingPhase {
 pub struct Bindings {
     topology: Topology,
     slots: [Option<Binding>; MAX_DEVICES],
+    current: Option<Inventory>,
     phase: BindingPhase,
 }
 
@@ -327,6 +534,7 @@ impl Bindings {
         Self {
             topology,
             slots: [None; MAX_DEVICES],
+            current: None,
             phase: BindingPhase::Collecting,
         }
     }
@@ -348,7 +556,7 @@ impl Bindings {
             return Err(Error::Closed);
         }
         let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
-        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.chip) {
+        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.rf.chip()) {
             return Err(Error::Foreign);
         }
         if self.slots[slot].is_some()
@@ -373,6 +581,7 @@ impl Bindings {
         };
         self.slots = next;
         if complete {
+            self.current = inventory;
             self.phase = BindingPhase::Starting;
         }
         Ok(inventory)
@@ -422,6 +631,53 @@ impl Bindings {
             BindingPhase::Retired
         };
         Ok(())
+    }
+
+    /// Reopen the same fully bound Linux topology only after the actual
+    /// complete physical retirement issued this exact successor proof.
+    /// Keep the original callback tokens unchanged; new firmware epochs
+    /// are not new Linux probe leases.
+    ///
+    /// # Errors
+    /// Group not retired, stale/foreign proof or a detached member.
+    pub fn restart(
+        &mut self,
+        proof: &Restart,
+        replacement: &[Option<Binding>; MAX_DEVICES],
+    ) -> Result<(), Error> {
+        if self.phase != BindingPhase::Retired {
+            return Err(Error::Closed);
+        }
+        if self.current.as_ref() != Some(proof.old())
+            || self
+                .slots
+                .iter()
+                .zip(proof.next().boots())
+                .zip(replacement)
+                .any(
+                    |((original, boot), candidate)| match (original, boot, candidate) {
+                        (None, None, None) => false,
+                        (Some(original), Some(boot), Some(candidate)) => {
+                            original.node != candidate.node
+                                || original.rf != candidate.rf
+                                || candidate.boot != *boot
+                                || original.boot.device != boot.device
+                        }
+                        _ => true,
+                    },
+                )
+        {
+            return Err(Error::Foreign);
+        }
+        self.current = Some(*proof.next());
+        self.phase = BindingPhase::Starting;
+        Ok(())
+    }
+
+    /// The original Linux topology remains immutable across firmware boots.
+    #[must_use = "retain the immutable original Linux topology"]
+    pub const fn topology(&self) -> &Topology {
+        &self.topology
     }
 
     /// Consume one exact Linux callback after retirement or terminal quarantine.

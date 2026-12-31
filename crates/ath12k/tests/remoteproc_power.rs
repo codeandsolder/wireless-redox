@@ -183,9 +183,11 @@ fn intentional_root_shutdown_is_disarmed_and_late_shutdown_is_detected() {
     let closed = RootWatch::new(boot);
     assert!(closed.arm());
     closed.close();
+    assert!(!closed.invalidated());
     assert_eq!(closed.notify(RootEvent::BeforeShutdown, &admission), None);
     assert_eq!(closed.notify(RootEvent::AfterShutdown, &admission), None);
     assert!(!closed.arm());
+    assert!(closed.invalidated());
     assert!(admission.is_open());
     let active = RootWatch::new(boot);
     assert!(active.arm());
@@ -194,5 +196,276 @@ fn intentional_root_shutdown_is_disarmed_and_late_shutdown_is_detected() {
         Some(boot)
     );
     assert!(admission.drained());
+    assert!(active.invalidated());
+    active.close();
+    assert!(active.invalidated());
     assert_eq!(active.notify(RootEvent::BeforeShutdown, &admission), None);
+}
+
+#[test]
+fn original_epoch_rejects_recovered_root_or_child_even_if_running()
+-> Result<(), wireless_ath12k::remoteproc_power::EpochError> {
+    use wireless_ath12k::remoteproc_power::{Epoch, EpochError, PairSnapshot};
+    let preboot = PairSnapshot {
+        child: Snapshot {
+            references: 0,
+            state: State::Offline,
+        },
+        root: Snapshot {
+            references: 0,
+            state: State::Offline,
+        },
+        child_crashes: 3,
+        root_crashes: 5,
+    };
+    let epoch = Epoch::prepare(preboot)?;
+    let running = PairSnapshot {
+        child: Snapshot {
+            references: 1,
+            state: State::Running,
+        },
+        root: Snapshot {
+            references: 2,
+            state: State::Running,
+        },
+        ..preboot
+    };
+    epoch.powered(running)?;
+    assert_eq!(
+        epoch.powered(PairSnapshot {
+            root_crashes: 6,
+            ..running
+        }),
+        Err(EpochError::Changed)
+    );
+    assert_eq!(
+        epoch.powered(PairSnapshot {
+            child_crashes: 4,
+            ..running
+        }),
+        Err(EpochError::Changed)
+    );
+    assert_eq!(Epoch::prepare(running), Err(EpochError::State));
+    for pair in [
+        PairSnapshot {
+            child: Snapshot {
+                references: 0,
+                state: State::Running,
+            },
+            ..running
+        },
+        PairSnapshot {
+            child: Snapshot {
+                references: 2,
+                state: State::Running,
+            },
+            ..running
+        },
+        PairSnapshot {
+            child: Snapshot {
+                references: 1,
+                state: State::Crashed,
+            },
+            ..running
+        },
+        PairSnapshot {
+            root: Snapshot {
+                references: 0,
+                state: State::Running,
+            },
+            ..running
+        },
+        PairSnapshot {
+            root: Snapshot {
+                references: 2,
+                state: State::Crashed,
+            },
+            ..running
+        },
+        preboot,
+    ] {
+        assert_eq!(epoch.powered(pair), Err(EpochError::State));
+    }
+    // A genuinely new, offline epoch may capture the incremented
+    // counters. It must not be used to revive the former owner.
+    let next = Epoch::prepare(PairSnapshot {
+        child_crashes: 4,
+        root_crashes: 6,
+        ..preboot
+    })?;
+    next.powered(PairSnapshot {
+        child_crashes: 4,
+        root_crashes: 6,
+        ..running
+    })?;
+    Ok(())
+}
+
+#[test]
+fn powered_group_requires_both_original_children_and_exclusive_root()
+-> Result<(), wireless_ath12k::remoteproc_power::EpochError> {
+    use wireless_ath12k::remoteproc_power::{Epoch, EpochError, PairSnapshot};
+    let first = PairSnapshot {
+        child: OFFLINE,
+        root: OFFLINE,
+        child_crashes: 2,
+        root_crashes: 5,
+    };
+    let second = PairSnapshot {
+        child_crashes: 9,
+        ..first
+    };
+    let epochs = [Epoch::prepare(first)?, Epoch::prepare(second)?];
+    let running = Snapshot {
+        references: 2,
+        state: State::Running,
+    };
+    let first = PairSnapshot {
+        child: RUNNING,
+        root: running,
+        ..first
+    };
+    let second = PairSnapshot {
+        child: RUNNING,
+        root: running,
+        ..second
+    };
+    Epoch::powered_group(epochs, [first, second])?;
+    for references in [0, 1, 3, 4] {
+        let root = Snapshot {
+            references,
+            ..running
+        };
+        assert_eq!(
+            Epoch::powered_group(
+                epochs,
+                [
+                    PairSnapshot { root, ..first },
+                    PairSnapshot { root, ..second }
+                ]
+            ),
+            Err(EpochError::State),
+        );
+    }
+    assert_eq!(
+        Epoch::powered_group(
+            epochs,
+            [
+                first,
+                PairSnapshot {
+                    child_crashes: 10,
+                    ..second
+                }
+            ]
+        ),
+        Err(EpochError::Changed),
+    );
+    assert_eq!(
+        Epoch::powered_group(
+            epochs,
+            [
+                PairSnapshot {
+                    root_crashes: 6,
+                    ..first
+                },
+                second
+            ]
+        ),
+        Err(EpochError::Changed),
+    );
+    assert_eq!(
+        Epoch::powered_group(
+            epochs,
+            [
+                first,
+                PairSnapshot {
+                    child: OFFLINE,
+                    ..second
+                }
+            ]
+        ),
+        Err(EpochError::State),
+    );
+    assert_eq!(
+        Epoch::powered_group(
+            epochs,
+            [
+                first,
+                PairSnapshot {
+                    root: RUNNING,
+                    ..second
+                }
+            ]
+        ),
+        Err(EpochError::State),
+    );
+    Ok(())
+}
+
+#[test]
+fn exact_pair_retirement_preserves_the_surviving_root_reference()
+-> Result<(), wireless_ath12k::remoteproc_power::EpochError> {
+    use wireless_ath12k::remoteproc_power::{Epoch, EpochError, PairSnapshot};
+    let original = [
+        PairSnapshot {
+            child: OFFLINE,
+            root: OFFLINE,
+            child_crashes: 3,
+            root_crashes: 7,
+        },
+        PairSnapshot {
+            child: OFFLINE,
+            root: OFFLINE,
+            child_crashes: 5,
+            root_crashes: 7,
+        },
+    ];
+    let epochs = [Epoch::prepare(original[0])?, Epoch::prepare(original[1])?];
+    let running = original.map(|pair| PairSnapshot {
+        child: RUNNING,
+        root: Snapshot {
+            references: 2,
+            state: State::Running,
+        },
+        ..pair
+    });
+    Epoch::retirement_group(epochs, running, [false; 2])?;
+    for first in 0..2 {
+        let mut half = running.map(|pair| PairSnapshot {
+            root: RUNNING,
+            ..pair
+        });
+        half[first].child = OFFLINE;
+        let mut stopped = [false; 2];
+        stopped[first] = true;
+        Epoch::retirement_group(epochs, half, stopped)?;
+        // A root that lost both references prematurely is not a valid
+        // retirement of just one child, even if it is reported offline.
+        assert_eq!(
+            Epoch::retirement_group(
+                epochs,
+                half.map(|pair| PairSnapshot {
+                    root: OFFLINE,
+                    ..pair
+                }),
+                stopped
+            ),
+            Err(EpochError::State)
+        );
+        // Nor does a child that reports an extra reference count qualify.
+        let mut extra = half;
+        extra[1 - first].child.references = 2;
+        assert_eq!(
+            Epoch::retirement_group(epochs, extra, stopped),
+            Err(EpochError::State)
+        );
+    }
+    Epoch::retirement_group(epochs, original, [true; 2])?;
+    let mut restarted = original;
+    restarted[1].child_crashes += 1;
+    assert_eq!(
+        Epoch::retirement_group(epochs, restarted, [true; 2]),
+        Err(EpochError::Changed)
+    );
+    Ok(())
 }

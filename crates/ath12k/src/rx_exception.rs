@@ -151,6 +151,34 @@ impl<S: AsRef<[Option<ReturnRequest>]> + AsMut<[Option<ReturnRequest>]>> Returns
         Ok(&mut self.storage.as_mut()[run.records.clone()])
     }
 
+    /// Reclaim outstanding original return requests without publishing
+    /// a stale SW2WBM command. The idle-list rebuild publishes the
+    /// reclaimed links under their existing bank ownership.
+    ///
+    /// Both original producers must be excluded and all old referenced
+    /// packets reconciled. The callback returns the original bank's
+    /// exact receipt before the idle-list rebuild.
+    ///
+    /// # Errors
+    /// A failed reclaim retains the failed and later requests. Previously
+    /// joined requests are not replayed.
+    pub fn reconcile_for_recovery<E>(
+        &mut self,
+        mut reclaim: impl FnMut(&rx_link::Claim) -> Result<rx_link::Reclaimed, E>,
+    ) -> Result<(), rx_link::RecoveryError<E>> {
+        for slot in self.storage.as_mut() {
+            if let Some(request) = slot.as_ref() {
+                let receipt = reclaim(request.claim()).map_err(rx_link::RecoveryError::Claim)?;
+                if !receipt.matches(request.claim()) {
+                    return Err(rx_link::RecoveryError::Identity);
+                }
+                *slot = None;
+            }
+        }
+        self.next = 0;
+        Ok(())
+    }
+
     /// Recycle the original traversal allocation after every link return
     /// has been published. A retained fragment uses `Chain::recycle` directly.
     ///

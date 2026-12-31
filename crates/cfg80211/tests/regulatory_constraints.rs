@@ -340,7 +340,7 @@ const fn policy<'a>(
 ) -> Policy<'a> {
     Policy {
         channels,
-        kernel: Source::constraints(kernel),
+        kernel: wireless_cfg80211::regulatory::HostDomain::Managed(Source::constraints(kernel)),
         firmware: Source::constraints(firmware),
         board: Source::constraints(board),
         environment: Environment::Indoor,

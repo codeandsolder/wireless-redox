@@ -217,6 +217,16 @@ fn modern_aead_management_replay_is_independent_and_authentication_precedes_comm
             &mut scratch,
         ))?;
         assert_eq!(admitted.body, &[8, 0]);
+        let mut too_short = [0xff; 25];
+        assert!(admitted.copy_frame(&mut too_short).is_none());
+        assert_eq!(too_short, [0xff; 25]);
+        let mut delivered = [0xff; 64];
+        let delivered_frame = admitted.copy_frame(&mut delivered).ok_or("delivery")?;
+        let delivered_frame = check(Frame::parse(delivered_frame))?;
+        assert!(delivered_frame.control().protected());
+        assert_eq!(delivered_frame.header(), frame.header());
+        assert_eq!(delivered_frame.body(), &[8, 0]);
+        assert_eq!(delivered[26..], [0xff; 38]);
         assert_eq!(
             admitted.proof.ok_or("proof")?.traffic(),
             Traffic::Management

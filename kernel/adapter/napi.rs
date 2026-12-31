@@ -100,7 +100,7 @@ struct State {
     queued: Batch,
     deferred: [Option<Deferred>; COUNT],
     rejected: [Option<Running>; COUNT],
-    closed: bool,
+    stopped: bool,
 }
 
 impl State {
@@ -145,7 +145,7 @@ impl<S: Service> Shared<S> {
         // Stop new work on this boot, including other physical vectors.
         // A failure to schedule an already-masked group is not idle.
         self.service.close_admission();
-        state.closed = true;
+        state.stopped = true;
         state.gate.close(&mut LinuxIo);
         for group in 0u8..GROUPS {
             if groups & (1u16 << group) != 0 {
@@ -164,7 +164,7 @@ impl<S: Service> Shared<S> {
                     queued: core::array::from_fn(|_| None),
                     deferred: core::array::from_fn(|_| None),
                     rejected: core::array::from_fn(|_| None),
-                    closed: false,
+                    stopped: false,
                 }, kernel::c_str!("wireless-redox-dp-gate"), kernel::static_lock_class!()),
                 service,
             }),
@@ -255,7 +255,7 @@ impl<S: Service> Worker<S> {
             state.rejected[index] = Some(running);
             return 0;
         };
-        let plan = PollPlan::new(quota, packets, disposition, state.closed);
+        let plan = PollPlan::new(quota, packets, disposition, state.stopped);
         let completed = match plan {
             PollPlan::Complete { returned, .. } => {
                 napi.complete(c_int::try_from(returned).unwrap_or(0))
@@ -305,7 +305,7 @@ impl<S: Service> WorkItem for Worker<S> {
             let Some(ticket) = state.deferred[index].take() else {
                 return;
             };
-            if state.closed {
+            if state.stopped {
                 if let Err(rejected) = state.gate.cancel_process(ticket) {
                     state.deferred[index] = Some(rejected.owner);
                 }
@@ -315,9 +315,12 @@ impl<S: Service> WorkItem for Worker<S> {
         };
         let result = this.shared.service.process(this.group);
         let mut state = this.shared.state.lock();
-        if state.closed {
+        if state.stopped {
             if let Err(rejected) = state.gate.cancel_process(ticket) {
                 state.deferred[index] = Some(rejected.owner);
+            }
+            if result == Process::Fault {
+                this.shared.fail(&mut state, 1u16 << this.index, None);
             }
             return;
         }
@@ -453,6 +456,7 @@ pub(crate) struct Irqs<S: Service> {
     lines: KVVec<Line<S>>,
     groups: [Option<Registration<S>>; COUNT],
     started: bool,
+    pause_joined: bool,
     inventory: Inventory,
 }
 
@@ -493,6 +497,7 @@ impl<S: Service> Irqs<S> {
             lines,
             groups,
             started: false,
+            pause_joined: false,
             inventory,
         })
     }
@@ -506,7 +511,7 @@ impl<S: Service> Irqs<S> {
     }
 
     pub(crate) fn start(&mut self) -> Result {
-        if self.started || self.shared.state.lock().closed {
+        if self.started || self.shared.state.lock().stopped {
             return Err(EINVAL);
         }
         for group in self.groups.iter_mut().flatten() {
@@ -527,7 +532,7 @@ impl<S: Service> Irqs<S> {
 
     pub(crate) fn request(&self, group: u8) -> Result {
         let mut state = self.shared.state.lock();
-        if state.closed || !self.started {
+        if state.stopped || !self.started {
             return Err(ENODEV);
         }
         let batch = state
@@ -541,47 +546,112 @@ impl<S: Service> Irqs<S> {
         Ok(())
     }
 
+    /// Reversibly stop the original scheduling owner for a same-boot
+    /// datapath reset. The caller separately pauses all packet, REO and
+    /// upper-layer producers before invoking this operation.
+    pub(crate) fn pause(&mut self) -> Result {
+        if !self.started || self.pause_joined {
+            return Err(EBUSY);
+        }
+        let mut state = self.shared.state.lock();
+        if state.stopped {
+            return Err(EBUSY);
+        }
+        state.gate.pause(&mut LinuxIo).map_err(|_| EBUSY)?;
+        state.stopped = true;
+        Ok(())
+    }
+
+    /// Join the original IRQ/NAPI and delayed process callbacks while
+    /// retaining registrations, DMA owners and the scheduling serial.
+    /// This is not a join of external producers or a hardware fence.
+    pub(crate) fn join_pause(&mut self) -> Result {
+        self.join_stopped()?;
+        if !self.shared.state.lock().gate.paused_drained() {
+            return Err(EBUSY);
+        }
+        self.pause_joined = true;
+        Ok(())
+    }
+
+    /// Reenable the same registrations and repoll all active groups.
+    ///
+    /// # Safety
+    /// The original recovery owner must have completed the physical
+    /// reset and restored the retained rings, and reopened the original
+    /// packet admission. A terminal fault cannot reopen this gate.
+    pub(crate) unsafe fn resume_pause(&mut self) -> Result {
+        if !self.pause_joined || !self.shared.state.lock().gate.paused_drained() {
+            return Err(EBUSY);
+        }
+        for group in self.groups.iter_mut().flatten() {
+            group.enable();
+        }
+        let mut state = self.shared.state.lock();
+        let batch = state.gate.resume_poll(&mut LinuxIo).map_err(|_| EBUSY)?;
+        state.stopped = false;
+        self.pause_joined = false;
+        if let Err(error) = state.schedule(batch) {
+            let groups = (0u8..GROUPS)
+                .filter(|&group| self.inventory.active(group))
+                .fold(0u16, |mask, group| mask | (1 << group));
+            self.shared.fail(&mut state, groups, None);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(crate) fn close(&self) {
         self.shared.service.close_admission();
         let mut state = self.shared.state.lock();
-        state.closed = true;
+        state.stopped = true;
         state.gate.close(&mut LinuxIo);
     }
 
-    pub(crate) fn join(&mut self) -> Result {
-        if !self.shared.state.lock().closed {
+    fn join_stopped(&mut self) -> Result {
+        if !self.shared.state.lock().stopped {
             return Err(EINVAL);
         }
         for line in self.lines.iter() {
-            // SAFETY: closed gate, still-registered IRQ.
+            // SAFETY: stopped gate, still-registered IRQ.
             unsafe { bindings::synchronize_irq(line.irq.get()) };
         }
         for group in self.groups.iter_mut().flatten() {
             group.join();
         }
         // napi_disable waits for NAPI ownership, not necessarily the
-        // callback return. The final gate critical section and deletion's
-        // synchronize_net join all remaining accesses before freeing.
+        // callback return. The final gate critical section joins remaining
+        // gate accesses; terminal deletion also synchronizes the network.
         let mut state = self.shared.state.lock();
         for index in 0..COUNT {
-            if let Some(ticket) = state.queued[index].take() {
-                if let Err(rejected) = state.gate.cancel_poll(ticket) {
-                    state.queued[index] = Some(rejected.owner);
-                }
+            if let Some(ticket) = state.queued[index].take()
+                && let Err(rejected) = state.gate.cancel_poll(ticket)
+            {
+                state.queued[index] = Some(rejected.owner);
             }
-            if let Some(ticket) = state.deferred[index].take() {
-                if let Err(rejected) = state.gate.cancel_process(ticket) {
-                    state.deferred[index] = Some(rejected.owner);
-                }
+            if let Some(ticket) = state.deferred[index].take()
+                && let Err(rejected) = state.gate.cancel_process(ticket)
+            {
+                state.deferred[index] = Some(rejected.owner);
             }
         }
-        if !state.gate.drained()
-            || state.rejected.iter().any(Option::is_some)
-            || !self.shared.service.admission_drained()
+        if state.rejected.iter().any(Option::is_some)
+            || state.queued.iter().any(Option::is_some)
+            || state.deferred.iter().any(Option::is_some)
         {
             return Err(EBUSY);
         }
+        Ok(())
+    }
+
+    pub(crate) fn join(&mut self) -> Result {
+        self.join_stopped()?;
+        let mut state = self.shared.state.lock();
+        if !state.gate.drained() || !self.shared.service.admission_drained() {
+            return Err(EBUSY);
+        }
         state.napi.fill(None);
+        self.pause_joined = false;
         Ok(())
     }
 }

@@ -695,7 +695,9 @@ fn owned_storage_moves_and_retires_without_reallocating() -> Result<(), String> 
         queues,
         packets,
     ))?);
+    assert!(scheduler.drained());
     let owner = check(scheduler.add_owner(OwnerKind::Peer))?;
+    assert!(!scheduler.drained());
     let legacy = check(scheduler.add_queue(QueueKey {
         owner,
         link: None,
@@ -731,6 +733,7 @@ fn owned_storage_moves_and_retires_without_reallocating() -> Result<(), String> 
     let mut slot = Some(*scheduler);
     assert_eq!(Scheduler::take_empty(&mut slot).err(), Some(Error::Busy));
     let scheduler = slot.as_mut().ok_or("lost live arenas")?;
+    assert!(!scheduler.drained());
     check(scheduler.close_owner(owner))?;
     check(scheduler.return_queue(explicit, 101))?;
     assert_eq!(scheduler.retire_queue(explicit), Err(Error::Busy));
@@ -738,7 +741,9 @@ fn owned_storage_moves_and_retires_without_reallocating() -> Result<(), String> 
     assert_eq!(packet.as_ptr(), address);
     check(scheduler.retire_queue(explicit))?;
     check(scheduler.retire_queue(legacy))?;
+    assert!(!scheduler.drained());
     check(scheduler.retire_owner(owner))?;
+    assert!(scheduler.drained());
     let (owners, queues, packets) = check(Scheduler::take_empty(&mut slot))?;
     assert!(slot.is_none());
     assert_eq!(Scheduler::take_empty(&mut slot).err(), Some(Error::Stale));
@@ -963,6 +968,59 @@ fn batch_arming_is_atomic_and_qualified_per_original_packet() -> Result<(), Stri
         check(scheduler.close_owner(owner))?;
         check(scheduler.retire_queue(q))?;
         check(scheduler.retire_owner(owner))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn same_boot_recovery_joins_zero_airtime_attempts_without_draining_queued_packets()
+-> Result<(), String> {
+    with_scheduler(27, |scheduler| {
+        // Interface owners have no AQL charge, but still have real private
+        // and published packet receipts and an outstanding queue selection.
+        let owner = check(scheduler.add_owner(OwnerKind::Interface))?;
+        let q = check(scheduler.add_queue(QueueKey {
+            owner,
+            link: Some(0),
+            traffic: Traffic::Data(Tid::new(0).ok_or("TID")?),
+        }))?;
+        for packet in [10, 20, 30] {
+            check(scheduler.enqueue(q, packet, 100))?;
+        }
+        assert!(scheduler.recovery_joined());
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q));
+        assert!(!scheduler.recovery_joined());
+        let first = check(scheduler.reserve(q, |_| 32))?;
+        let (first, published) = arm(scheduler, first)?;
+        let private = check(scheduler.reserve(q, |_| 32))?;
+        assert_eq!(first, 10);
+        assert_eq!(scheduler.total_pending_us(), 0);
+        assert!(!scheduler.recovery_joined());
+        check(scheduler.return_queue(q, 101))?;
+        check(scheduler.discard_after_fence(published))?;
+        assert!(!scheduler.recovery_joined());
+        assert!(cancel(scheduler, private, Cancel::Requeue, 102)?.is_none());
+        assert!(scheduler.recovery_joined());
+        // The returned private packet and never-selected queued packet
+        // are still ordered and usable under the original scheduler.
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q));
+        let next = check(scheduler.reserve(q, |_| 32))?;
+        let (packet, receipt) = arm(scheduler, next)?;
+        assert_eq!(packet, 20);
+        assert_eq!(
+            terminal(scheduler, (packet, receipt), Completion::Unmeasured, 103)?,
+            20
+        );
+        let next = check(scheduler.reserve(q, |_| 32))?;
+        let (packet, receipt) = arm(scheduler, next)?;
+        assert_eq!(
+            terminal(scheduler, (packet, receipt), Completion::Unmeasured, 104)?,
+            30
+        );
+        check(scheduler.return_queue(q, 104))?;
+        assert!(scheduler.recovery_joined());
         Ok(())
     })
 }
