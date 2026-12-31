@@ -521,7 +521,7 @@ pub enum Step {
     CompactFilter,
     /// Publish the monitor destination ring after the filter.
     MonitorDestination,
-    /// Enable normal PHY status on the now-advertised monitor destination.
+    /// Select PHY status delivery on the now-advertised monitor destination.
     MonitorStatusFilter,
     /// Every required LMAC publication step completed.
     Complete,
@@ -535,6 +535,25 @@ impl Step {
             Self::CompactFilter => Self::MonitorDestination,
             Self::MonitorDestination => Self::MonitorStatusFilter,
             Self::MonitorStatusFilter | Self::Complete => Self::Complete,
+        }
+    }
+}
+
+/// Initial monitor destination policy, before any capture VDEV exists.
+/// Both policies publish all rings and retain their original DMA owners.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhyStatus {
+    /// Deliver PHY status for a registered consumer.
+    Enabled,
+    /// No PHY status consumer. Leave the separate compact RX filter active.
+    Disabled,
+}
+
+impl PhyStatus {
+    pub(crate) const fn mode(self) -> MonitorMode {
+        match self {
+            Self::Enabled => MonitorMode::Status,
+            Self::Disabled => MonitorMode::Disabled,
         }
     }
 }
@@ -563,15 +582,17 @@ impl MonitorMode {
 #[derive(Debug)]
 pub(crate) struct Program {
     setups: [RingSetup; RING_COUNT],
+    pub(crate) phy_status: PhyStatus,
     pub(crate) step: Step,
     pub(crate) monitor: Option<MonitorMode>,
     pub(crate) monitor_publication: Option<crate::transport::ControlTicket>,
 }
 
 impl Program {
-    pub(crate) fn new(initialized: &Initialized) -> Self {
+    pub(crate) fn new(initialized: &Initialized, phy_status: PhyStatus) -> Self {
         Self {
             setups: initialized.rings.each_ref().map(Ring::setup),
+            phy_status,
             step: Step::Refill,
             monitor: None,
             monitor_publication: None,
@@ -588,7 +609,7 @@ impl Program {
             }
             Step::MonitorDestination => self.setups[2],
             Step::MonitorStatusFilter => {
-                *bytes = self.monitor_payload(MonitorMode::Status)?;
+                *bytes = self.monitor_payload(self.phy_status.mode())?;
                 return Ok(bytes.len());
             }
             Step::Complete => return Ok(0),

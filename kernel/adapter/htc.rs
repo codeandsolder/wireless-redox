@@ -820,11 +820,20 @@ impl<P: Protocol> Controller<P> {
     ) -> core::result::Result<(), PrepareError> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
-        ingress.transport_mut()?.begin_lmac(
+        // Wave7's AP sink consumes the compact RX ring and WMI management
+        // events. It has no consumer for a second DMA record per PPDU.
+        // Still post, own and drain both monitor rings for this entire boot.
+        let status = if cfg!(wireless_redox_wave7_ap) {
+            dp_lmac::PhyStatus::Disabled
+        } else {
+            dp_lmac::PhyStatus::Enabled
+        };
+        ingress.transport_mut()?.begin_lmac_with_status(
             rings,
             cookies.programmed().map_err(|_| {
                 transport::Error::CookieTables(wireless_ath12k::cookie_hw::Error::Inactive)
             })?,
+            status,
         )?;
         Ok(())
     }
