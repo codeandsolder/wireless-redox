@@ -958,9 +958,9 @@ impl Data {
             }
             let header = packet.header().ok_or(dispatch::Error::PROTOCOL)?;
             let (link, queues, wmm) = self.accounting.ethernet(bss, header.destination)?;
-            Ok((expected, link, queues, wmm))
+            Ok((expected, link, queues, wmm, header))
         })();
-        let (expected, link, queues, wmm) = match result {
+        let (expected, link, queues, wmm, header) = match result {
             Ok(value) => value,
             Err(reason) => return Err(Rejected { reason, packet }),
         };
@@ -991,7 +991,7 @@ impl Data {
             queues,
             wmm,
             None,
-            packet,
+            (packet, header),
         )
     }
 
