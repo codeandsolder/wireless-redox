@@ -16,6 +16,9 @@ const CURRENT_COUNTRY: Tag = Tag(607);
 const INIT_COUNTRY: Tag = Tag(647);
 const SCAN_LIST: Tag = Tag(79);
 const CHANNEL: Tag = Tag(80);
+// IPQ5332 and QCN6432 firmware retain the original rule tag for the
+// extended body. The legacy 12-byte body is never valid in this event.
+const RULE_COMPAT: Tag = Tag(608);
 const RULE: Tag = Tag(937);
 const EXT_EVENT: Tag = Tag(938);
 const FIXED_WORDS: usize = 78;
@@ -241,7 +244,11 @@ impl Rule {
             power: value[6],
             antenna_gain: value[7],
             flags: u16::from_le_bytes([value[8], value[9]]),
-            psd_eirp: (value[12] & 4 != 0).then_some(u16::from_le_bytes([value[14], value[15]])),
+            // QSDK sets bit 0, including in the observed Wave7 country
+            // event. The Linux REG_RULE_PSD_INFO definition uses bit 2.
+            // Either indication carries the restriction.
+            psd_eirp: (value[12] & 0b0101 != 0)
+                .then_some(u16::from_le_bytes([value[14], value[15]])),
         };
         (rule.start_mhz < rule.end_mhz && rule.max_bw_mhz != 0).then_some(rule)
     }
@@ -352,9 +359,11 @@ impl<'a> Event<'a> {
         if rules.iter().count() != total {
             return Err(Error::RuleCount);
         }
-        if rules
-            .iter()
-            .any(|record| record.tag != RULE || Rule::decode(record.value).is_none())
+        let tag = rules.iter().next().map_or(RULE, |record| record.tag);
+        if !matches!(tag, RULE | RULE_COMPAT)
+            || rules
+                .iter()
+                .any(|record| record.tag != tag || Rule::decode(record.value).is_none())
         {
             return Err(Error::Rule);
         }
