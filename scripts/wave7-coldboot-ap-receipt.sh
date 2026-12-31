@@ -35,9 +35,19 @@ wave7_ap_receipt_check() (
     printf '%s\n' "$owrt" | cmp -s - "$evidence/openwrt-revision" || return 1
     printf '%s\n' "$wireless" | cmp -s - "$evidence/wireless-revision" || return 1
     printf '%s\n' "$release" | cmp -s - "$evidence/kernel-release" || return 1
+    # The package verifier records FIT, flat Image, ELF, DTB and the
+    # configuration extracted from that Image first. The same receipt
+    # also contains the module-build .config and OpenWrt's top-level
+    # .config. Only the embedded one will match /proc/config.gz.
+    local ram_config
+    ram_config=$(sed -n '5p' "$evidence/inputs.sha256") || return 1
     for file in "$@" "$profile"; do
         [[ -f $file && ! -L $file ]] || return 1
         line=$(sha256sum -- "$file") || return 1
+        if [[ $file == "$4" && $line != "$ram_config" ]]; then
+            echo 'AP observation requires the embedded RAM kernel configuration' >&2
+            return 1
+        fi
         [[ $(grep -Fxc -- "$line" "$evidence/inputs.sha256") == 1 ]] || return 1
     done
     printf '%s\n' "${line%% *}" | cmp -s - "$evidence/wave7-rf.sha256" || return 1

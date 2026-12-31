@@ -237,11 +237,6 @@ impl Owner {
                 let Event::Buffer { record, mut buffer } = event else {
                     return Ok(());
                 };
-                #[cfg(wireless_redox_live_umac_test)]
-                let record = record.with_inclusive_rx_end().map_err(|error| {
-                    pr_err!("Wave7 RX monitor inclusive end: {:?} {:?}\n", record, error);
-                    EIO
-                })?;
                 let bytes = if record.end.has_data() {
                     buffer.owner.sync(buffer.window).map_err(|reason| {
                         pr_err!("Wave7 monitor status DMA sync: record={:?} reason={:?}\n", record, reason);

@@ -88,6 +88,8 @@ regdb_apk="$package_repo/wireless-regdb-$regdb_version.apk"
 installed="$root/lib/modules/$release/$module.ko"
 # Bind the actual original inputs before any expensive acceptance check.
 # A changed file may not inherit a receipt from an earlier validation.
+# The AP observation reader uses the first five entries as the ordered
+# FIT inputs. The fifth is compared with extract-ikconfig by the FIT verifier.
 sha256sum "$fit" "$base/vmlinux-initramfs" "$base/vmlinux-initramfs.debug" "$dtb" "$ram_config" \
     "$config" "$kernel/.config" "$kernel/Module.symvers" "$kernel/.vermagic" \
     "$kernel/include/config/kernel.release" "$pin" "$archive" "$vendor" \

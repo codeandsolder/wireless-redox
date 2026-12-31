@@ -55,7 +55,7 @@ pub struct Record {
     pub id: u32,
     /// Hardware PPDU identifier.
     pub ppdu: u32,
-    /// Byte offset of the end of status data.
+    /// Valid status bytes, zero for flushed or truncated records.
     pub bytes: u16,
     /// Buffer termination reason.
     pub end: End,
@@ -65,23 +65,6 @@ pub struct Record {
     pub ring: u8,
     /// Four-bit hardware loop count.
     pub loops: u8,
-}
-
-impl Record {
-    /// Interpret the RX destination `END_OFFSET` as the last written byte.
-    /// Use only for the Wave7 live qualification. Never extend a flush,
-    /// truncated record or a data window beyond its actual allocation.
-    /// # Errors
-    /// The inclusive end must fall inside the original DMA window.
-    pub const fn with_inclusive_rx_end(mut self) -> Result<Self, Error> {
-        if self.end.has_data() {
-            if self.bytes >= RX_DMA_BYTES {
-                return Err(Error::Extent(self.bytes));
-            }
-            self.bytes += 1;
-        }
-        Ok(self)
-    }
 }
 
 /// Empty descriptors carry no usable ownership cookie.
@@ -135,16 +118,23 @@ pub const fn destination(bytes: [u8; BYTES]) -> Result<Completion, Error> {
         return Ok(Completion::Empty);
     }
     let [lo, hi, middle, high] = *flags;
-    let length = u16::from_le_bytes([lo, hi & 0x0f]);
+    let end_offset = u16::from_le_bytes([lo, hi & 0x0f]);
     let end = match (info >> 16) & 3 {
         0 => End::Full,
         1 => End::Flush,
         2 => End::Ppdu,
         _ => End::Truncated,
     };
-    if end.has_data() && length > RX_DMA_BYTES {
-        return Err(Error::Extent(length));
-    }
+    // Wave7 reports the last byte written. Check it before claiming
+    // the buffer and convert it to a byte count exactly once.
+    let length = if end.has_data() {
+        if end_offset >= RX_DMA_BYTES {
+            return Err(Error::Extent(end_offset));
+        }
+        end_offset + 1
+    } else {
+        0
+    };
     Ok(Completion::Buffer(Record {
         id: u32::from_le_bytes(*cookie) & (ID_COUNT - 1),
         ppdu: u32::from_le_bytes(*ppdu),

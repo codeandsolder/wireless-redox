@@ -53,8 +53,15 @@ Two initial cold trials are important negative controls:
 1. The original module failed during boot on RX monitor TLV end offset 95
    and tag 293, before any UMAC reset. A trial-scoped inclusive-end
    interpretation in `0bb9fb47` allowed the next boot to reach PairReady.
-   The 96-byte regression input is synthetic; broader hardware coverage
-   of this interpretation is still required.
+   The integrated AP image with driver `6012a037` reproduced the same
+   fault on 31 December. Its first RX monitor record reported PPDU 0,
+   loop 1, end offset 95 and a short STATUS_DONE (293) value. This
+   happened before country selection and AP start. The earlier guard
+   enabled inclusive decoding only during the reset experiment.
+   The Wave7 descriptor decoder now checks the last offset against the
+   original 2048-byte DMA window before claiming the owner. It returns
+   a byte count to both consumers. The 96-byte regression input uses
+   synthetic TLV contents and the observed descriptor fields.
 2. The second trial reached PairReady, but published no reset request:
    the discovery frontend advertised zero AP roles. Both reset IRQ counts
    stayed zero. It was not a reset failure or success.
