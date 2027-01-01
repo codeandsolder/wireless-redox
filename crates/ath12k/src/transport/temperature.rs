@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // Wire ABI: ath12k/wmi.h, wmi_get_pdev_temperature_cmd and wmi_pdev_temperature_event.
 //! Passive, boot-scoped PDEV temperature telemetry.
 //!
