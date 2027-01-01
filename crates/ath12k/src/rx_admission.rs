@@ -376,6 +376,72 @@ fn protected<K>(
     })
 }
 
+fn resolve_peer(
+    registry: &Registry<'_>,
+    route: Route,
+    metadata: Metadata,
+) -> Result<Resolved, Error> {
+    if metadata.msdu.multicast() || route.exception.is_some() {
+        Ok(registry.resolve(route.origin, metadata.mpdu.peer_id)?)
+    } else {
+        Ok(registry.resolve_metadata(route.origin, route.peer)?)
+    }
+}
+
+/// Header and route validated before the adapter selects live key tables.
+#[derive(Debug)]
+pub struct CheckedLookup<'a> {
+    route: Route,
+    metadata: &'a Metadata,
+    lookup: Lookup,
+}
+
+impl<'a> CheckedLookup<'a> {
+    /// Resolve the descriptor and parse its captured header once.
+    ///
+    /// # Errors
+    /// Rejects inconsistent routing, unsupported protection or an invalid header.
+    pub fn new(
+        registry: &Registry<'_>,
+        route: Route,
+        metadata: &'a Metadata,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            route,
+            metadata,
+            lookup: lookup(registry, route, *metadata)?,
+        })
+    }
+
+    /// The exact link incarnation needed for table selection.
+    #[must_use]
+    pub const fn peer(&self) -> Resolved {
+        self.lookup.peer
+    }
+
+    /// The compact descriptor paired with the original route.
+    #[must_use]
+    pub const fn metadata(&self) -> &Metadata {
+        self.metadata
+    }
+
+    /// Revalidate the live mapping and capture its key incarnation.
+    ///
+    /// # Errors
+    /// Rejects a missing or changed peer, invalid key scope or inconsistent
+    /// hardware crypto evidence.
+    pub fn capture<K>(
+        &self,
+        registry: &Registry<'_>,
+        tables: &KeyTables<'_, K>,
+    ) -> Result<Binding, Error> {
+        if resolve_peer(registry, self.route, *self.metadata)? != self.lookup.peer {
+            return Err(Error::ChangedBinding);
+        }
+        bind(self.lookup, self.route, *self.metadata, tables)
+    }
+}
+
 /// Resolve the exact station, link, key scope and reorder domain before
 /// the adapter selects its live key tables.
 ///
@@ -386,11 +452,7 @@ fn protected<K>(
 pub fn lookup(registry: &Registry<'_>, route: Route, metadata: Metadata) -> Result<Lookup, Error> {
     // The original Wi-Fi 7 receive path uses the compact software peer
     // ID for MCBC destinations. Normal unicast uses negotiated ring metadata.
-    let peer = if metadata.msdu.multicast() || route.exception.is_some() {
-        registry.resolve(route.origin, metadata.mpdu.peer_id)?
-    } else {
-        registry.resolve_metadata(route.origin, route.peer)?
-    };
+    let peer = resolve_peer(registry, route, metadata)?;
     let (bytes, length) = rx_decap::captured_header(metadata)?;
     let frame = Frame::parse(&bytes[..length]).map_err(|_| Error::InvalidHeader)?;
     let addresses = frame.addresses().ok_or(Error::InvalidHeader)?;
@@ -456,6 +518,15 @@ pub fn capture<K>(
     tables: &KeyTables<'_, K>,
 ) -> Result<Binding, Error> {
     let lookup = lookup(registry, route, metadata)?;
+    bind(lookup, route, metadata, tables)
+}
+
+fn bind<K>(
+    lookup: Lookup,
+    route: Route,
+    metadata: Metadata,
+    tables: &KeyTables<'_, K>,
+) -> Result<Binding, Error> {
     let Lookup {
         peer,
         receiver,

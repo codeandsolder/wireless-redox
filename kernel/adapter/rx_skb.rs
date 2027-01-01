@@ -146,6 +146,33 @@ pub(crate) enum Delivery {
     Netlink(ControlFrame),
 }
 
+/// Keep the common single Ethernet delivery inline and allocate only for
+/// additional deliveries or control notifications.
+pub(crate) struct Deliveries {
+    first: Option<Frame>,
+    rest: KVec<Delivery>,
+}
+
+impl Deliveries {
+    pub(crate) const fn new() -> Self {
+        Self { first: None, rest: KVec::new() }
+    }
+
+    fn push(&mut self, delivery: Delivery) -> Result {
+        match delivery {
+            Delivery::Ethernet(frame) if self.first.is_none() && self.rest.is_empty() => {
+                self.first = Some(frame);
+                Ok(())
+            }
+            other => self.rest.push(other, GFP_ATOMIC).map_err(|_| ENOMEM),
+        }
+    }
+
+    pub(crate) fn into_frames(self) -> impl Iterator<Item = Delivery> {
+        Iterator::chain(self.first.into_iter().map(Delivery::Ethernet), self.rest)
+    }
+}
+
 impl Delivery {
     pub(crate) fn allowed(&self, port: wireless_mac80211::rx_data::Port) -> bool {
         let protocol = match self {
@@ -398,6 +425,49 @@ impl From<dispatch::Error> for DeliveryError {
 impl From<rx_admission::Error> for DeliveryError {
     fn from(error: rx_admission::Error) -> Self {
         Self::Admission(error)
+    }
+}
+
+/// A detached packet and the validated header that belongs to it.
+pub(crate) struct Prepared<'a> {
+    packet: &'a mut Option<Chain<RxPacket, CpuSlots>>,
+    checked: &'a rx_admission::CheckedLookup<'a>,
+}
+
+impl Prepared<'_> {
+    #[inline(never)]
+    pub(crate) fn with_packet<R>(
+        packet: Chain<RxPacket, CpuSlots>,
+        metadata: &Metadata,
+        version: MetadataVersion,
+        registry: &super::peer_group::Group,
+        run: impl FnOnce(Prepared<'_>) -> R,
+    ) -> core::result::Result<R, DeliveryError> {
+        let route = Route::from_packet(&packet, version)?;
+        let checked = registry.with_peers(|peers| {
+            let peers = peers.ok_or(ENODEV)?;
+            rx_admission::CheckedLookup::new(peers, route, metadata).map_err(DeliveryError::from)
+        })?;
+        let mut packet = Some(packet);
+        Ok(run(Prepared { packet: &mut packet, checked: &checked }))
+    }
+
+    pub(crate) fn peer(&self) -> Resolved { self.checked.peer() }
+
+    pub(crate) fn metadata(&self) -> &Metadata { self.checked.metadata() }
+
+    #[inline(never)]
+    pub(crate) fn capture<K>(
+        self,
+        registry: &super::peer_group::Group,
+        tables: &KeyTables<'_, K>,
+    ) -> core::result::Result<Queued, DeliveryError> {
+        let metadata = *self.checked.metadata();
+        let binding = registry.with_peers(|peers| {
+            let peers = peers.ok_or(ENODEV)?;
+            self.checked.capture(peers, tables).map_err(DeliveryError::from)
+        })?;
+        Ok(Queued { packet: self.packet.take().ok_or(EINVAL)?, metadata, binding })
     }
 }
 
@@ -656,6 +726,16 @@ pub(crate) struct Collected {
     pub complete: Option<Complete>,
 }
 
+/// A complete MPDU for synchronous admission. Reuses collector storage and
+/// clears its owned packet buffers on every exit.
+pub(crate) struct Ready<'a>(&'a mut KVec<Queued>);
+
+impl Drop for Ready<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// One collector per hardware receive domain. Boundaries, peer/key epochs,
 /// lengths and negotiated storage limits are checked before buffering.
 /// Allocation or validation failure drops the whole incomplete aggregate.
@@ -680,10 +760,10 @@ impl Collector {
         count
     }
 
-    pub(crate) fn push(
+    fn append(
         &mut self,
         packet: Queued,
-    ) -> core::result::Result<Collected, DeliveryError> {
+    ) -> core::result::Result<(u16, AssemblyProgress), DeliveryError> {
         let discarded = if packet.metadata.msdu.first() {
             self.clear()
         } else {
@@ -703,6 +783,30 @@ impl Collector {
             self.clear();
             return Err(ENOMEM.into());
         }
+        Ok((discarded, progress))
+    }
+
+    /// Immediate delivery can reuse collector storage. Only complete
+    /// aggregates are exposed to admission.
+    pub(crate) fn push_live(
+        &mut self,
+        packet: Queued,
+    ) -> core::result::Result<Option<Ready<'_>>, DeliveryError> {
+        match self.append(packet)?.1 {
+            AssemblyProgress::Pending => Ok(None),
+            AssemblyProgress::Ready => {
+                self.assembly.clear();
+                Ok(Some(Ready(&mut self.packets)))
+            }
+        }
+    }
+
+    /// Deferred reorder needs an independent owner across later pushes.
+    pub(crate) fn push(
+        &mut self,
+        packet: Queued,
+    ) -> core::result::Result<Collected, DeliveryError> {
+        let (discarded, progress) = self.append(packet)?;
         let complete = match progress {
             AssemblyProgress::Pending => None,
             AssemblyProgress::Ready => {
@@ -736,7 +840,7 @@ pub(crate) struct Batch {
     destination: DestinationIdentity,
     policy: Policy,
     pub admitted: Admitted,
-    pub frames: KVec<Delivery>,
+    pub frames: Deliveries,
 }
 
 impl Batch {
@@ -797,7 +901,7 @@ impl Batch {
 /// allocate or call back into the radio. All payload staging follows it.
 #[inline(never)]
 pub(crate) fn prepare_mpdu<K: AsRef<[u8]>>(
-    complete: Complete,
+    complete: Ready<'_>,
     registry: &super::peer_group::Group,
     tables: &mut KeyTables<'_, K>,
     policy: Policy,
@@ -805,9 +909,10 @@ pub(crate) fn prepare_mpdu<K: AsRef<[u8]>>(
     format: AggregateFormat,
     destination: &Destination<'_>,
 ) -> core::result::Result<Batch, DeliveryError> {
-    destination.check(complete.binding.peer(), policy)?;
+    let first = complete.0.first().ok_or(EINVAL)?;
+    destination.check(first.binding.peer(), policy)?;
     let (admitted, frames) = admit_packets(
-        &complete.packets,
+        complete.0,
         registry,
         tables,
         policy,
@@ -815,7 +920,7 @@ pub(crate) fn prepare_mpdu<K: AsRef<[u8]>>(
         format,
         destination,
     )?;
-    let binding = complete.binding;
+    let binding = first.binding;
     drop(complete);
     Ok(Batch {
         binding,
@@ -858,7 +963,7 @@ fn admit_packets<K: AsRef<[u8]>>(
     michael: &mut impl MichaelVerifier<K>,
     format: AggregateFormat,
     destination: &Destination<'_>,
-) -> core::result::Result<(Admitted, KVec<Delivery>), DeliveryError> {
+) -> core::result::Result<(Admitted, Deliveries), DeliveryError> {
     match packets {
         [packet] => admit_single(
             packet,
@@ -891,7 +996,7 @@ fn admit_single<K: AsRef<[u8]>>(
     michael: &mut impl MichaelVerifier<K>,
     format: AggregateFormat,
     destination: &Destination<'_>,
-) -> core::result::Result<(Admitted, KVec<Delivery>), DeliveryError> {
+) -> core::result::Result<(Admitted, Deliveries), DeliveryError> {
     // Ordinary single-MSDU traffic does not allocate admission scratch.
     let mut slices = [&[][..]; WINDOWS];
     let parts = [packet.part(&mut slices)?];
@@ -919,7 +1024,7 @@ fn admit_multiple<K: AsRef<[u8]>>(
     michael: &mut impl MichaelVerifier<K>,
     format: AggregateFormat,
     destination: &Destination<'_>,
-) -> core::result::Result<(Admitted, KVec<Delivery>), DeliveryError> {
+) -> core::result::Result<(Admitted, Deliveries), DeliveryError> {
     let count = packets.len();
     let mut slices = KVec::with_capacity(count, GFP_ATOMIC).map_err(|_| ENOMEM)?;
     let mut parts = KVec::with_capacity(count, GFP_ATOMIC).map_err(|_| ENOMEM)?;
@@ -952,8 +1057,8 @@ fn stage_received<'a>(
     format: AggregateFormat,
     destination: &Destination<'_>,
     protected: bool,
-) -> core::result::Result<KVec<Delivery>, DeliveryError> {
-    let mut frames = KVec::new();
+) -> core::result::Result<Deliveries, DeliveryError> {
+    let mut frames = Deliveries::new();
     for (packet, received) in packets.iter().zip(output) {
         let Some(received) = received.take() else {
             continue;
@@ -976,7 +1081,7 @@ fn stage_received<'a>(
                             Delivery::Netlink(destination.netlink(rx, frame.payload)?)
                         }
                     };
-                    frames.push(frame, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+                    frames.push(frame)?;
                 }
                 DeliveryFrame::Mesh(_) => return Err(DeliveryError::Mesh),
             }

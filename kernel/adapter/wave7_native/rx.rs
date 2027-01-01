@@ -372,10 +372,7 @@ use crate::{
     wave7_control::{Ap, ApPeer},
     wave7_datapath::{ap_owner, receive},
 };
-use wireless_ath12k::{
-    rx_admission::{KeyTables, Policy},
-    rx_wire::MetadataVersion,
-};
+use wireless_ath12k::rx_admission::{KeyTables, Policy};
 use wireless_cfg80211::{dispatch, runtime::control_port::Receive};
 use wireless_mac80211::rx_data::{AggregateFormat, Role};
 
@@ -395,7 +392,6 @@ impl super::Device {
         if raw.boot != self.member.boot() || !self.command_open() {
             return Err(dispatch::Error::STALE);
         }
-        let mutation = self.peer_mutation_interface();
         let version = runtime
             .controller
             .radio_ready()
@@ -404,12 +400,27 @@ impl super::Device {
             .plan()
             .resources()
             .metadata();
-        let lookup = runtime.controller.peers().with_peers(|peers| {
-            let peers = peers.ok_or(dispatch::Error::NO_DEVICE)?;
-            super::super::rx_skb::Queued::lookup_any(&raw.packet, raw.metadata, version, peers)
-                .map_err(|_| dispatch::Error::INVALID)
-        })?;
-        let resolved = lookup.peer();
+        rx_skb::Prepared::with_packet(
+            raw.packet,
+            &raw.metadata,
+            version,
+            runtime.controller.peers(),
+            |prepared| self.receive_checked(runtime, registry, prepared),
+        )
+        .map_err(|_| dispatch::Error::INVALID)?
+    }
+
+    #[inline(never)]
+    fn receive_checked(
+        &mut self,
+        runtime: &super::hif_start::Runtime<'_, super::Protocol>,
+        registry: &mut wireless_cfg80211::inventory::Registry<'_, super::Published>,
+        prepared: rx_skb::Prepared<'_>,
+    ) -> wireless_cfg80211::dispatch::Result<
+        Option<super::super::wave7_datapath::receive::Publication<super::data::HostTx>>,
+    > {
+        let mutation = self.peer_mutation_interface();
+        let resolved = prepared.peer();
         let data = self.data.as_deref_mut().ok_or(dispatch::Error::NO_DEVICE)?;
         let (bsses, peers, rf) = data.management_parts()?;
         let bss = bsses
@@ -479,10 +490,9 @@ impl super::Device {
         };
         // This terminal MSDU can contribute rate metadata only if the
         // collector and the original association admit the whole MPDU.
-        let rate = raw.metadata.msdu.rate_sample();
+        let rate = prepared.metadata().msdu.rate_sample();
         let Some(publication) = deliver(
-            raw,
-            version,
+            prepared,
             collector,
             runtime.controller.peers(),
             &mut tables,
@@ -531,26 +541,20 @@ fn receive_scope(
 }
 
 #[inline(never)]
-fn collect(
-    raw: Raw,
-    version: MetadataVersion,
+fn collect<'a>(
+    prepared: rx_skb::Prepared<'_>,
     peers: &peer_group::Group,
     tables: &KeyTables<'_, Key>,
-    collector: &mut rx_skb::Collector,
-) -> dispatch::Result<Option<rx_skb::Complete>> {
-    let queued = rx_skb::Queued::capture_owned(raw.packet, raw.metadata, version, peers, tables)
-        .map_err(|_| dispatch::Error::PERMISSION)?;
-    let collected = collector
-        .push(queued)
-        .map_err(|_| dispatch::Error::INVALID)?;
-    Ok(collected.complete)
+    collector: &'a mut rx_skb::Collector,
+) -> dispatch::Result<Option<rx_skb::Ready<'a>>> {
+    let queued = prepared.capture(peers, tables).map_err(|_| dispatch::Error::PERMISSION)?;
+    collector.push_live(queued).map_err(|_| dispatch::Error::INVALID)
 }
 
 /// Keep the large assembly result out of the route and replay frames.
 #[inline(never)]
 fn deliver(
-    raw: Raw,
-    version: MetadataVersion,
+    prepared: rx_skb::Prepared<'_>,
     collector: &mut rx_skb::Collector,
     peers: &peer_group::Group,
     tables: &mut KeyTables<'_, Key>,
@@ -559,7 +563,7 @@ fn deliver(
     host: &super::ap::Host,
     publisher: genl::Publisher,
 ) -> dispatch::Result<Option<receive::Publication<super::data::HostTx>>> {
-    match collect(raw, version, peers, tables, collector)? {
+    match collect(prepared, peers, tables, collector)? {
         None => Ok(None),
         Some(complete) => publish(
             complete,
@@ -576,7 +580,7 @@ fn deliver(
 
 #[inline(never)]
 fn publish(
-    complete: rx_skb::Complete,
+    complete: rx_skb::Ready<'_>,
     peers: &peer_group::Group,
     tables: &mut KeyTables<'_, Key>,
     policy: Policy,
