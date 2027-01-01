@@ -59,6 +59,7 @@ const MAX_FRAME: usize = 4096;
 const RX_QUEUE: usize = 64;
 const STATUS_DELAY_MS: u64 = 5_000;
 const BA_COMMAND_RETRY_MS: u64 = 5_000;
+const BA_TX_PUBLICATION_MS: u64 = 5_000;
 
 /// The serial doubles as cookie for acknowledged TX.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -109,7 +110,10 @@ enum BaStage {
     Request(crate::wave7_control::ba::QualifiedAction),
     Pending(Option<crate::wave7_control::ba::Pending>),
     Reply(crate::wave7_control::ba::Reply),
-    Tx(crate::wave7_control::management::Tx),
+    Tx {
+        original: crate::wave7_control::management::Tx,
+        publish_deadline_ms: Option<u64>,
+    },
 }
 
 pub(super) struct State {
@@ -227,7 +231,7 @@ impl State {
 
     fn complete_ba(&mut self, retired: &htc::management::Retired) -> bool {
         let complete = match self.ba.as_mut().map(|flow| &mut flow.stage) {
-            Some(BaStage::Tx(tx)) => tx.complete(retired),
+            Some(BaStage::Tx { original, .. }) => original.complete(retired),
             _ => false,
         };
         if complete {
@@ -960,14 +964,30 @@ impl Device {
                 }
             }
             BaStage::Reply(reply) => {
-                let tx = self.prepare_ba_reply(runtime, registry, identity, *reply)?;
-                flow.stage = BaStage::Tx(tx);
+                let original = self.prepare_ba_reply(runtime, registry, identity, *reply)?;
+                let now = crate::monitor_control::now_ms();
+                flow.stage = BaStage::Tx {
+                    original,
+                    publish_deadline_ms: Some(now.saturating_add(BA_TX_PUBLICATION_MS)),
+                };
             }
-            BaStage::Tx(tx) => {
-                return Ok(matches!(
-                    self.advance_ba_tx(runtime, registry, identity, tx)?,
-                    Progress::Retired
-                ));
+            BaStage::Tx {
+                original,
+                publish_deadline_ms,
+            } => {
+                if publish_deadline_ms
+                    .is_some_and(|deadline| crate::monitor_control::now_ms() >= deadline)
+                {
+                    // Keep the original reply and RX pause for the existing
+                    // failure path. Only actual publication starts the WMI
+                    // response timer held by the management TX owner.
+                    return Err(platform(ETIMEDOUT));
+                }
+                match self.advance_ba_tx(runtime, registry, identity, original)? {
+                    Progress::Retired => return Ok(true),
+                    Progress::Response { .. } => *publish_deadline_ms = None,
+                    Progress::Again | Progress::Wait => (),
+                }
             }
         }
         flow.command_retry_deadline_ms = None;

@@ -101,6 +101,7 @@ pub(super) fn request(work: &Lease<'_>, request: Key<'_>) -> DResult<()> {
         (None, 0..=5, Action::Default(_)) | (None, 4..=5, Action::Install(_) | Action::Delete) => {
             // Software integrity mutation/default selection never holds
             // firmware state. Join prior use of the original IGTK first.
+            work.join_management()?;
             let decision = work.step(|runtime, device, registry| {
                 if device.management_flight_pending(work.target.id()) {
                     return Err(Denied::BUSY);
@@ -138,6 +139,7 @@ pub(super) fn request(work: &Lease<'_>, request: Key<'_>) -> DResult<()> {
             decision.map_or(Ok(()), finished)
         }
         (_, 0..=3, Action::Install(_) | Action::Delete) => {
+            work.join_management()?;
             let pause = begin(work, request, identity)?;
             let result = work.drive(|| advance(work, request, identity, pause))?;
             finished(result)
