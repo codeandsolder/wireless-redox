@@ -3,12 +3,12 @@ use core::num::NonZeroU64;
 use wireless_mac80211::{
     ap::{
         Aid,
-        lifecycle::{AccessPoint, ApLink, Role},
+        lifecycle::{AccessPoint, ApLink, Association, Role},
         port::Port,
     },
     runtime::tx::{Error, PortPolicy, Protection},
     rx_data::Cleartext,
-    rx_security::{Algorithm, Install, Keys, Outcome, Scope},
+    rx_security::{Algorithm, Install, KeyEpoch, Keys, Outcome, Scope},
 };
 
 const POLICY: PortPolicy = PortPolicy {
@@ -107,8 +107,15 @@ fn association_and_key_epochs_control_ap_data_admission() -> Result<(), String> 
         Err(Error::Stale)
     );
 
+    verify_replacement(replacement, foreign, epoch)
+}
+
+fn verify_replacement(
+    replacement: Association,
+    mut new_keys: Keys<[u8; 16]>,
+    previous: KeyEpoch,
+) -> Result<(), String> {
     let mut new_port = check(Port::new(replacement, NonZeroU64::MAX, POLICY))?;
-    let mut new_keys = foreign;
     assert!(!new_port.allows_keyless_authorization());
     assert!(!check(new_port.receive(replacement))?.0.authorized);
     assert_eq!(
@@ -116,7 +123,7 @@ fn association_and_key_epochs_control_ap_data_admission() -> Result<(), String> 
         Ok(Protection::Clear)
     );
     assert_eq!(
-        new_port.authorize(replacement, true, &new_keys, Some(epoch)),
+        new_port.authorize(replacement, true, &new_keys, Some(previous)),
         Err(Error::Protection)
     );
     let mut fresh_material = Some([6u8; 16]);
