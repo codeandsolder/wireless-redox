@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! TPC telemetry uses synthetic wire records matching pinned ath12k structs.
+//! TPC telemetry uses synthetic records for the pinned ath12k and QSDK layouts.
 
 use wireless_ath12k::{
     wmi::Tag,
@@ -76,6 +76,187 @@ fn ctl() -> Vec<u8> {
         Tag::ARRAY_BYTE,
         &[4, 5, 6, 7],
     )
+}
+
+fn record(tag: Tag, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    tlv(&mut out, tag, value);
+    out
+}
+
+fn qsdk_event(index: u32, terminal: u32, slots: [&[u8]; 7]) -> Vec<u8> {
+    let mut out = words(&[0x1600f]);
+    tlv(
+        &mut out,
+        Tag::HALPHY_CTRL_PATH_EVENT_FIXED_PARAM,
+        &words(&[0, terminal, index, PDEV]),
+    );
+    for (tag, value) in [
+        Tag::ARRAY_STRUCT,
+        Tag::ARRAY_STRUCT,
+        Tag::ARRAY_I16,
+        Tag::ARRAY_STRUCT,
+        Tag::ARRAY_I16,
+        Tag::ARRAY_STRUCT,
+        Tag::ARRAY_BYTE,
+    ]
+    .into_iter()
+    .zip(slots)
+    {
+        tlv(&mut out, tag, value);
+    }
+    out
+}
+
+fn qsdk_config() -> Vec<u8> {
+    record(
+        Tag::TPC_STATS_CONFIG_EVENT,
+        &words(&[55, 2412, 7, 0, 40, 4, 56, 588, 2, 1, 0, 0, 0xabcd]),
+    )
+}
+
+fn qsdk_reg() -> Vec<u8> {
+    record(Tag::TPC_STATS_REG_PWR_ALLOWED, &words(&[0, 4, 2, 1, 1, 1]))
+}
+
+#[test]
+fn qsdk_separate_slots_assemble_a_complete_report() -> Result<(), Error> {
+    let mut a = Assembler::new(PDEV, RequestType::Su);
+    let init = qsdk_event(
+        0,
+        0,
+        [
+            &qsdk_config(),
+            &qsdk_reg(),
+            &[56, 0, 52, 0],
+            &[],
+            &[],
+            &[],
+            &[],
+        ],
+    );
+    assert_eq!(a.push(&init), Ok(None));
+    for (index, len) in [(0, 4_u32), (1, 458)] {
+        let rates = record(Tag::TPC_STATS_RATES_ARRAY, &words(&[index, len]));
+        let mut values = vec![
+            0;
+            usize::try_from(len)
+                .map_err(|_| Error::Capacity)?
+                .next_multiple_of(4)
+        ];
+        values[..4].copy_from_slice(&[55, 0, 48, 0]);
+        let event = qsdk_event(index + 1, 0, [&[], &[], &[], &rates, &values, &[], &[]]);
+        assert_eq!(a.push(&event), Ok(None));
+    }
+    let ctl = record(
+        Tag::TPC_STATS_CTL_PWR_TABLE_EVENT,
+        &words(&[0, 4, 1, 1, 1, 1, 1, 4]),
+    );
+    let terminal = qsdk_event(3, 0x100, [&[], &[], &[], &[], &[], &ctl, &[54, 53, 52, 51]]);
+    let report = a.push(&terminal)?.ok_or(Error::Coverage)?;
+    assert_eq!(report.config.channel_mhz, 2412);
+    assert_eq!(report.config.power_limit, 56);
+    assert_eq!(report.config.tx_chains, 2);
+    assert_eq!(&report.reg_power[..report.reg_power_len], &[56, 52]);
+    assert_eq!(&report.rates1[..report.rates1_len], &[55, 48]);
+    assert_eq!(report.rates2_len, 229);
+    assert_eq!(&report.rates2[..2], &[55, 48]);
+    assert_eq!(&report.ctl[..report.ctl_len], &[54, 53, 52, 51]);
+    Ok(())
+}
+
+#[test]
+fn a_qsdk_report_rejects_compact_continuation_and_a_wrong_padding_length() {
+    let mut a = Assembler::new(PDEV, RequestType::Su);
+    let init = qsdk_event(
+        0,
+        0,
+        [
+            &qsdk_config(),
+            &qsdk_reg(),
+            &[56, 0, 52, 0],
+            &[],
+            &[],
+            &[],
+            &[],
+        ],
+    );
+    assert_eq!(a.push(&init), Ok(None));
+    assert_eq!(a.push(&rates(0)), Err(Error::Layout));
+
+    let rates = record(Tag::TPC_STATS_RATES_ARRAY, &words(&[0, 458]));
+    let event = qsdk_event(1, 0, [&[], &[], &[], &rates, &[0; 462], &[], &[]]);
+    assert_eq!(a.push(&event), Err(Error::Coverage));
+}
+
+#[test]
+fn qsdk_rejects_mixed_lengths_and_wrong_or_extra_slots() {
+    let config = qsdk_config();
+    let reg = qsdk_reg();
+    let raw = [56, 0, 52, 0];
+    let mut short_config = config.clone();
+    short_config.truncate(short_config.len() - 4);
+    short_config[..2].copy_from_slice(&48_u16.to_le_bytes());
+    let mut duplicate_config = config.clone();
+    duplicate_config.extend_from_slice(&config);
+
+    for (slots, expected) in [
+        (
+            [&short_config[..], &reg, &raw[..], &[][..], &[], &[], &[]],
+            Error::Record,
+        ),
+        ([&reg, &config, &raw, &[], &[], &[], &[]], Error::Record),
+        (
+            [&duplicate_config, &reg, &raw, &[], &[], &[], &[]],
+            Error::Record,
+        ),
+        ([&config, &reg, &raw, &[], &raw, &[], &[]], Error::Coverage),
+        ([&config, &reg, &[], &[], &raw, &[], &[]], Error::Coverage),
+    ] {
+        let event = qsdk_event(0, 0, slots);
+        assert_eq!(
+            Assembler::new(PDEV, RequestType::Su).push(&event),
+            Err(expected)
+        );
+    }
+
+    let mut event = qsdk_event(0, 0, [&config, &reg, &raw, &[], &[], &[], &[]]);
+    tlv(&mut event, Tag::ARRAY_BYTE, &[]);
+    assert_eq!(
+        Assembler::new(PDEV, RequestType::Su).push(&event),
+        Err(Error::Coverage)
+    );
+}
+
+#[test]
+fn qsdk_checks_request_id_and_pdev_in_their_original_slots() {
+    let response = qsdk_event(
+        0,
+        0,
+        [
+            &qsdk_config(),
+            &qsdk_reg(),
+            &[56, 0, 52, 0],
+            &[],
+            &[],
+            &[],
+            &[],
+        ],
+    );
+    let mut a = Assembler::new(PDEV + 1, RequestType::Su);
+    assert_eq!(
+        a.push(&response),
+        Err(Error::WrongPdev {
+            expected: PDEV + 1,
+            received: PDEV,
+        })
+    );
+    let mut response = response;
+    response[8..12].copy_from_slice(&1_u32.to_le_bytes());
+    assert_eq!(
+        Assembler::new(PDEV, RequestType::Su).push(&response),
+        Err(Error::WrongRequest)
+    );
 }
 
 #[test]

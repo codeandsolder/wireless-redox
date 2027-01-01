@@ -274,6 +274,15 @@ impl Lease<'_> {
         result
     }
 
+    // These two full station intents are needed only before reservation.
+    // Keep them off the firmware and regulatory validation call chains.
+    #[inline(never)]
+    fn validate_new_station(address: [u8; 6], request: Peer<'_>) -> DResult<()> {
+        wireless_cfg80211::dispatch::operations::ap_station::Intent::new(address)?
+            .merge(request)?;
+        Ok(())
+    }
+
     fn update_station(&self, request: Peer<'_>, create: bool) -> DResult<()> {
         const ASSOC: u32 = 1 << uapi::NL80211_STA_FLAG_ASSOCIATED;
         const AUTH: u32 = 1 << uapi::NL80211_STA_FLAG_AUTHENTICATED;
@@ -295,8 +304,7 @@ impl Lease<'_> {
             return Err(Denied::UNSUPPORTED);
         }
         if create {
-            let _ = wireless_cfg80211::dispatch::operations::ap_station::Intent::new(address)?
-                .merge(request)?;
+            Self::validate_new_station(address, request)?;
         }
         let (identity, progress) = self.step(|runtime, device, registry| {
             let data = device.data.as_deref_mut().ok_or(Denied::NO_DEVICE)?;

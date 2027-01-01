@@ -1124,6 +1124,24 @@ impl Owner {
     }
 }
 
+// The PHY capability snapshot is large and is no longer needed during
+// rule resolution. Keep it out of the nested AP and station tuning frames.
+#[inline(never)]
+pub(crate) fn ap_band_profile<P: htc::Protocol>(
+    runtime: &Runtime<'_, P>,
+    band: Band,
+    eht: bool,
+) -> Result<BandProfile> {
+    let capabilities = runtime
+        .controller
+        .phy_capabilities()
+        .map_err(|_| EIO)?
+        .ok_or(ENODEV)?;
+    BandProfile::new(&capabilities, band, eht)
+        .map_err(|_| EINVAL)?
+        .ok_or(ENODEV)
+}
+
 impl Owner {
     /// Translate the original shared, live AP RF grant into
     /// the actual firmware's programmed rule and PHY intersection. The
@@ -1155,14 +1173,7 @@ impl Owner {
             }
         }
         let phy = grant.request.phy;
-        let capabilities = runtime
-            .controller
-            .phy_capabilities()
-            .map_err(|_| EIO)?
-            .ok_or(ENODEV)?;
-        let profile = BandProfile::new(&capabilities, def.primary().band, phy == Phy::Eht)
-            .map_err(|_| EINVAL)?
-            .ok_or(ENODEV)?;
+        let profile = ap_band_profile(runtime, def.primary().band, phy == Phy::Eht)?;
         let conducted = grant.admission.conducted_mbm.ok_or(EINVAL)?;
         let power = grant.request.power.ok_or(EINVAL)?;
         let limits = grant.admission.limits;
