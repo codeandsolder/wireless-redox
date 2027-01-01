@@ -68,7 +68,7 @@ for spec in '2412 1 HT20 2g' '2412 1 HE20 2g' '2472 13 HE20 2g' '5180 36 HT20 5g
     '4910 182 HT20 5g' '5955 1 HE20 6g' '5935 2 HE20 6g'; do
     read -r freq channel mode band <<<"$spec"
     dir="/tmp/ap-$freq-$mode"
-    run "$dir" phy0 "$freq" "$channel" PL "$mode" <"$fixture/credentials.json"
+    rendered=$(run "$dir" phy0 "$freq" "$channel" PL "$mode" <"$fixture/credentials.json")
     [[ -s $dir/wireless ]]
     # Independently parse UCI using the target CLI; never emit the values.
     uci() {
@@ -83,14 +83,37 @@ for spec in '2412 1 HT20 2g' '2412 1 HE20 2g' '2472 13 HE20 2g' '5180 36 HT20 5g
        $(uci get wireless.diag_bss.encryption) == sae+ccmp &&
        $(uci get wireless.diag_bss.ieee80211w) == 2 &&
        $(uci get wireless.diag_bss.bss_load_update_period) == 0 &&
+       $(uci get wireless.diag_bss.wpa_group_rekey 2>/dev/null || :) == '' &&
        $(uci get wireless.diag_bss.ssid) == "$(jq -r .ssid "$fixture/credentials.json")" &&
        $(uci get wireless.diag_bss.key) == "$(jq -r .key "$fixture/credentials.json")" ]]
+    if rg -q '^wpa_group_rekey=' <<<"$rendered"; then
+        echo 'default renderer unexpectedly reports a rekey override' >&2
+        exit 1
+    fi
     if [[ $mode == HE20 ]]; then
         [[ $(uci get wireless.diag_radio.he_bss_color_enabled) == 0 ]]
     elif uci get wireless.diag_radio.he_bss_color_enabled; then
         echo 'HT20 unexpectedly sets HE BSS coloring' >&2
         exit 1
     fi
+done
+printf '%s\n' '{"ssid":"fixture","key":"synthetic-fixture-key","wpa_group_rekey":30}' >/tmp/rekey.json
+dir=/tmp/ap-rekey-30
+run "$dir" phy0 2412 1 PL HT20 </tmp/rekey.json >/tmp/rekey-render.log
+uci() {
+    qemu-aarch64 "$root/lib/ld-musl-aarch64.so.1" --library-path "$root/lib:$root/usr/lib" \
+        "$root/sbin/uci" -c "$dir" -C "" -t "$dir/delta" -q "$@"
+}
+[[ $(uci get wireless.diag_bss.wpa_group_rekey) == 30 ]]
+for seconds in 60 86400; do
+    jq -cn --argjson seconds "$seconds" '{ssid:"fixture",key:"synthetic-fixture-key",wpa_group_rekey:$seconds}' >/tmp/rekey.json
+    dir="/tmp/ap-rekey-$seconds"
+    run "$dir" phy0 2412 1 PL HT20 </tmp/rekey.json >/dev/null
+    uci() {
+        qemu-aarch64 "$root/lib/ld-musl-aarch64.so.1" --library-path "$root/lib:$root/usr/lib" \
+            "$root/sbin/uci" -c "$dir" -C "" -t "$dir/delta" -q "$@"
+    }
+    [[ $(uci get wireless.diag_bss.wpa_group_rekey) == "$seconds" ]]
 done
 reject() {
     local name=$1 freq=$2 channel=$3 mode=$4 value=$5
@@ -106,17 +129,23 @@ reject wrong-6g-mode 5955 1 HT20 "$valid"
 reject width 2412 1 HT40 "$valid"
 reject missing 2412 1 HT20 '{"ssid":"fixture"}'
 reject extra 2412 1 HT20 '{"ssid":"fixture","key":"synthetic-fixture-key","mlo":true}'
+reject rekey-string 2412 1 HT20 '{"ssid":"fixture","key":"synthetic-fixture-key","wpa_group_rekey":"30"}'
+reject rekey-fraction 2412 1 HT20 '{"ssid":"fixture","key":"synthetic-fixture-key","wpa_group_rekey":30.5}'
+reject rekey-bool 2412 1 HT20 '{"ssid":"fixture","key":"synthetic-fixture-key","wpa_group_rekey":true}'
+reject rekey-null 2412 1 HT20 '{"ssid":"fixture","key":"synthetic-fixture-key","wpa_group_rekey":null}'
+reject rekey-low 2412 1 HT20 '{"ssid":"fixture","key":"synthetic-fixture-key","wpa_group_rekey":29}'
+reject rekey-high 2412 1 HT20 '{"ssid":"fixture","key":"synthetic-fixture-key","wpa_group_rekey":86401}'
 reject short 2412 1 HT20 '{"ssid":"fixture","key":"short"}'
 reject newline 2412 1 HT20 '{"ssid":"fixture\noption mlo 1","key":"synthetic-fixture-key"}'
 reject nul 2412 1 HT20 '{"ssid":"fixture\u0000suffix","key":"synthetic-fixture-key"}'
 reject overlong-ssid 2412 1 HT20 "$(jq -cn '{ssid:("å"*17),key:"synthetic-fixture-key"}')"
 reject raw-psk 2412 1 HT20 "$(jq -cn '{ssid:"fixture",key:("a"*64)}')"
 reject malformed 2412 1 HT20 '{"ssid":"fixture"'
-printf 'PASS target UCI render and semantic round trip\n'
+printf 'PASS target UCI render, optional rekey, and semantic round trip\n'
 CASES
 timeout --kill-after=3s 30s "${sandbox[@]}" -- /bin/bash "$tmp/render-cases.sh" \
     "$root" "$here" "$tmp" >"$out/render.log" 2>&1
-rg -Fxq 'PASS target UCI render and semantic round trip' "$out/render.log"
+rg -Fxq 'PASS target UCI render, optional rekey, and semantic round trip' "$out/render.log"
 printf 'PASS real target UCI renderer\n'
 
 # The actual remote transaction; only the hardware and service observations
@@ -231,6 +260,8 @@ ap_credentials() {
         printf 'changed staged replacement\n' >"$replacement_path"
     fi
     if [[ $scenario == wrong-credentials ]]; then printf '%s' '{"ssid":"fixture","key":"short"}'
+    elif [[ $scenario == rekey-success ]]; then
+        jq -c '. + {wpa_group_rekey:30}' "$fixture/credentials.json"
     else cat "$fixture/credentials.json"; fi
 }
 iw() {
@@ -412,6 +443,17 @@ case "$scenario" in
         set -e
         [[ $repeat != 0 && $(cat /tmp/reloads) == reload ]]
         ;;
+    rekey-success)
+        [[ $rc == 0 && $(cat /tmp/reloads) == reload ]]
+        rg -Fxq COLD_BOOT_AP_CONFIGURE_PASS /tmp/transaction.log
+        [[ $(rg -Fxc 'wpa_group_rekey=30' /tmp/transaction.log) == 1 ]]
+        [[ $(uci -q get wireless.diag_bss.wpa_group_rekey) == 30 &&
+           $(uci -q get wireless.diag_bss.key) == "$(jq -r .key "$fixture/credentials.json")" &&
+           $(stat -c %a /etc/config/wireless) == 600 ]]
+        coldboot_ap_active_identity "${args[@]:0:9}" wave7-diag-ap0 phy0 2412 PL >/tmp/active-identity
+        rg -Fxq 'wdev=0x1' /tmp/active-identity
+        [[ $(rg -Fxc 'wpa_group_rekey=30' /tmp/active-identity) == 1 ]]
+        ;;
     reload-fail|held|wrong-channel|wrong-bssid|wrong-parent|wrong-ssid)
         [[ $rc != 0 && $(cat /tmp/reloads) == reload && -s /etc/config/wireless ]]
         if rg -Fxq COLD_BOOT_AP_CONFIGURE_PASS /tmp/transaction.log; then exit 1; fi
@@ -426,7 +468,7 @@ case "$scenario" in
 esac
 printf 'PASS remote AP transaction %s\n' "$scenario"
 TRANSACTION
-for scenario in success reload-fail held wrong-channel wrong-bssid wrong-parent wrong-ssid wrong-credentials \
+for scenario in success rekey-success reload-fail held wrong-channel wrong-bssid wrong-parent wrong-ssid wrong-credentials \
     existing-config existing-interface pending-network prior-attempt prior-config wrong-selection changed-regulatory foreign-service changed-static-payload \
     development-success development-wrong-rf development-wrong-note development-late-bytes development-unpinned development-wrong-radio; do
     # The successful lifecycle includes the complete active-binding mutation suite.

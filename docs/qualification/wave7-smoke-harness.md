@@ -9,6 +9,18 @@ Only #362 may run the native physical lifecycle modes. The harness
 never flashes, reboots, writes bootfail, or manufactures the image's
 preinit/startup/watchdog receipts.
 
+## Diagnostic AP group rekey
+
+The private JSON input to `wave7-cold-boot.sh ap-configure` accepts the
+required `ssid` and `key` fields, plus optional integer
+`wpa_group_rekey` seconds from 30 through 86400. Omitting it preserves the
+existing receipt format and hostapd timer defaults. Use `30` or `60` for
+a controlled test. The ordinary `wifi reload` and netifd path applies the
+UCI option. The harness checks the sealed configuration at setup and on
+both sides of the traffic measurement. Observing a timer setting alone
+does not prove a successful group key handshake. The credentials stay in
+the private JSON input and never appear in receipts.
+
 Use the actual published, #272-qualified native artifacts. Fetch both
 repositories' origin/main and retain the real linked Kbuild ELF(s),
 flat binary/binaries and DTBs until pin preparation finishes. The
