@@ -61,10 +61,13 @@ pub(super) struct Service {
 pub(super) struct RxSink(pub(super) Arc<Service>);
 
 impl super::rx::Sink for RxSink {
-    fn deliver(&self, raw: super::rx::Raw) {
-        if let Ok(Some((Some(publication), permit))) =
-            self.0.receive_raw(raw, |runtime, device, registry, raw| {
-                device.receive_raw(runtime, registry, raw)
+    fn deliver(&self, raw: super::rx::Raw, pending: &mut super::rx::Pending<'_>) {
+        if let Ok(Some((publication, permit))) = self
+            .0
+            .receive_raw(raw, pending, |runtime, device, registry, raw| {
+                Ok(device
+                    .receive_raw(runtime, registry, raw)?
+                    .filter(|publication| publication.needs_notification()))
             })
         {
             // The permit covers the complete out-of-Core transport tail.
@@ -168,21 +171,22 @@ impl Service {
         result.ok_or(Denied::BUSY)??
     }
 
-    /// Process one detached raw MPDU only if no owner transition crossed
-    /// its NAPI capture epoch. The worker already holds the paired group
-    /// runtime; this method takes HIF, then Core, in the established order.
+    /// Share the group, HIF and Core acquisition for a short run of
+    /// Ethernet packets. Check each capture epoch and the asynchronous
+    /// crash gate before every step. A deferred notification always ends
+    /// the run so it reaches its socket before the next FIFO entry.
     #[inline(never)]
     pub(super) fn receive_raw<T>(
         &self,
         raw: super::rx::Raw,
-        step: impl FnOnce(
+        pending: &mut super::rx::Pending<'_>,
+        mut step: impl FnMut(
             &mut Runtime<'_, Protocol>,
             &mut Device,
             &mut Registry<'_, Published>,
             super::rx::Raw,
-        ) -> DResult<T>,
+        ) -> DResult<Option<T>>,
     ) -> DResult<Option<(T, super::rx::InFlight)>> {
-        let epoch = raw.epoch;
         let mut raw = Some(raw);
         let gated = self
             .group
@@ -190,21 +194,27 @@ impl Service {
                 self.hif
                     .with_runtime(|mut runtime| {
                         Ok(self.core.live(self.id, |device, registry| {
-                            if !device.command_open()
-                                || device.id != Some(self.id)
-                                || device.profile.boot() != self.hif.boot()
-                                || !device.member.rx_guard().matches(epoch)
-                            {
-                                return Ok(None);
+                            while let Some(epoch) = raw.as_ref().map(|packet| packet.epoch) {
+                                if !runtime.controller.group_open()
+                                    || !device.command_open()
+                                    || device.id != Some(self.id)
+                                    || device.profile.boot() != self.hif.boot()
+                                    || !device.member.rx_guard().matches(epoch)
+                                {
+                                    break;
+                                }
+                                let packet = raw.take().ok_or(Denied::PROTOCOL)?;
+                                if let Some(result) = step(&mut runtime, device, registry, packet)? {
+                                    let permit = super::rx::Guard::retain(
+                                        &device.member.rx_guard(),
+                                        epoch,
+                                    )
+                                    .map_err(platform)?;
+                                    return Ok(Some((result, permit)));
+                                }
+                                raw = pending.take_next();
                             }
-                            let packet = raw.take().ok_or(Denied::PROTOCOL)?;
-                            let result = step(&mut runtime, device, registry, packet)?;
-                            let publication = super::rx::Guard::retain(
-                                &device.member.rx_guard(),
-                                epoch,
-                            )
-                            .map_err(platform)?;
-                            Ok(Some((result, publication)))
+                            Ok(None)
                         }))
                     })
                     .map_err(platform)
