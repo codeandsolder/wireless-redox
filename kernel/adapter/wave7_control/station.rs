@@ -17,6 +17,7 @@ use wireless_cfg80211::{
 };
 use wireless_mac80211::{
     ap::power_save::StationPolicy,
+    runtime::tx::Error as PortError,
     rx_security::{KeyEpoch, Keys, Scope},
 };
 
@@ -40,6 +41,11 @@ pub(crate) enum Progress {
     Authorization { open: bool },
     /// Retire the original association but retain its firmware peer.
     Disassociate,
+}
+
+pub(crate) enum Authorization {
+    Complete,
+    ProtectionRequired,
 }
 
 impl ApPeer {
@@ -218,7 +224,7 @@ impl ApPeer {
         authority: &mut Authority<'_, '_, '_, I, R>,
         keys: &Keys<K>,
         selected: Option<KeyEpoch>,
-    ) -> Outcome<()> {
+    ) -> Outcome<Authorization> {
         self.check(ap)?;
         if self.closing || self.key_request.is_some() {
             return Err(Failure::State(ApError::Busy));
@@ -236,12 +242,20 @@ impl ApPeer {
             .association
             .as_mut()
             .ok_or(Failure::State(ApError::Stale))?;
-        association
-            .port
-            .authorize(association.station.association(), open, keys, selected)
-            .map_err(|_| Failure::Kernel(EACCES))?;
+        let result = match association.port.authorize(
+            association.station.association(),
+            open,
+            keys,
+            selected,
+        ) {
+            Ok(()) => Authorization::Complete,
+            // A premature or stale key selection is a controlled-port
+            // denial. Retire this request so the later PTK and retry can run.
+            Err(PortError::Protection) if open => Authorization::ProtectionRequired,
+            Err(_) => return Err(Failure::Kernel(EACCES)),
+        };
         self.pending_station = None;
-        Ok(())
+        Ok(result)
     }
 
     /// Close physical lookup admission only after native keys and all old
