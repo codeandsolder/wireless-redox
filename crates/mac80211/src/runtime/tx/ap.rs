@@ -615,7 +615,7 @@ where
         self.scheduler.owner_queues(peer.owner).map_err(Into::into)
     }
 
-    /// Drain one closed AP FIFO, retaining the original packet.
+    /// Drain one stopped or closed AP FIFO, retaining the original packet.
     ///
     /// # Errors
     /// Foreign queue or open admission.

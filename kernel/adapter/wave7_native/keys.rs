@@ -233,8 +233,11 @@ enum Fence {
 fn drain(work: &Lease<'_>, identity: Option<Single>, pause: PeerPause) -> DResult<Next<()>> {
     let fence = work.step(|_, device, _| {
         let data = device.data.as_deref_mut().ok_or(Denied::NO_DEVICE)?;
+        let target = identity.map_or(data::DrainOwner::Group, |peer| {
+            data::DrainOwner::Paused(peer, pause)
+        });
         if let Some(packet) = data
-            .drain_key_owner(work.target.id(), identity)
+            .drain_key_owner(work.target.id(), target)
             .map_err(wave7_datapath::Failure::dispatch)?
         {
             return Ok(Fence::Software(packet));

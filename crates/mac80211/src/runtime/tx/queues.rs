@@ -13,7 +13,7 @@ use crate::{
     ap::{buffer::Storage, lifecycle::ApLink},
     mlme::{RxLink, Station},
     tx_scheduler::{
-        OwnerId, OwnerSlot, PacketSlot, PriorityInput, QosMap, QueueSlot, Traffic, Wmm,
+        OwnerId, OwnerSlot, PacketSlot, PeerPause, PriorityInput, QosMap, QueueSlot, Traffic, Wmm,
     },
 };
 
@@ -263,11 +263,18 @@ impl<S: DerefMut<Target = [Option<Route<L>>]>, L: Copy + Eq> LinkQueues<S, L> {
 
     fn drain_with<P>(
         &self,
-        mut drain: impl FnMut(crate::tx_scheduler::QueueId) -> Result<Option<Packet<P>>, Error>,
+        drain: impl FnMut(crate::tx_scheduler::QueueId) -> Result<Option<Packet<P>>, Error>,
     ) -> Result<Option<Packet<P>>, Error> {
         if !self.closed {
             return Err(Error::Admission);
         }
+        self.drain_stopped_with(drain)
+    }
+
+    fn drain_stopped_with<P>(
+        &self,
+        mut drain: impl FnMut(crate::tx_scheduler::QueueId) -> Result<Option<Packet<P>>, Error>,
+    ) -> Result<Option<Packet<P>>, Error> {
         for route in self.routes.iter().flatten() {
             if let Some(packet) = drain(route.queue())? {
                 return Ok(Some(packet));
@@ -367,6 +374,35 @@ impl<S: DerefMut<Target = [Option<Route<ApSource>>]>> LinkQueues<S, ApSource> {
     {
         self.check_ap(peer)?;
         self.drain_with(|queue| radio.drain_ap(peer, queue))
+    }
+
+    /// Return one queued packet while this station is paused for a key change.
+    /// The original queue receipts remain usable after the exact pause ends.
+    /// An empty FIFO does not establish that physical TX has drained.
+    ///
+    /// # Errors
+    /// Foreign association, incomplete or closed queues, or stale pause.
+    pub fn drain_paused_ap<P, O, Q, A, K: KeyAuthority>(
+        &self,
+        radio: &mut Radio<P, O, Q, A>,
+        peer: &ap::Peer<K>,
+        pause: PeerPause,
+    ) -> Result<Option<Packet<P>>, Error>
+    where
+        O: DerefMut<Target = [OwnerSlot]>,
+        Q: DerefMut<Target = [QueueSlot]>,
+        A: DerefMut<Target = [PacketSlot<Packet<P>>]>,
+    {
+        self.check_ap(peer)?;
+        if !self.ready() {
+            return Err(Error::Admission);
+        }
+        // Validate the scheduler's live transaction, including its serial,
+        // before removing anything, even when a different stop is active.
+        if radio.ap_pause_drained(peer, pause)? {
+            return Ok(None);
+        }
+        self.drain_stopped_with(|queue| radio.drain_ap(peer, queue))
     }
 
     /// Retire closed AP receipts only after original owners have joined.

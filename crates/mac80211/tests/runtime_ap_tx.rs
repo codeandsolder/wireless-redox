@@ -486,6 +486,83 @@ fn firmware_sleep_owner_accepts_original_unicast_but_not_foreign_destinations() 
 }
 
 #[test]
+fn pairwise_install_drains_only_the_current_pause_and_preserves_ap_queues() -> Test {
+    use wireless_mac80211::{
+        runtime::tx::queues::LinkQueues,
+        tx_scheduler::{PriorityInput, Wmm},
+    };
+
+    for (qos, count) in [(true, 16), (false, 2)] {
+        let (mut ap, id) = ap()?;
+        let mut pool = pool()?;
+        let mut radio = radio()?;
+        let (mut peer, ps) = peer(&mut ap, &mut pool, &mut radio, FIRMWARE)?;
+        let mut port = check(Port::new(
+            peer.association(),
+            peer.lifetime(),
+            peer.policy(),
+        ))?;
+        let l = link(&ap, &peer, &ps, &port, id);
+        let mut queues = check(LinkQueues::new_ap(&l, qos, vec![None; count]))?;
+        check(queues.populate_ap(&mut radio, &l))?;
+        let control = check(queues.select(true, PriorityInput::Default, Wmm::default(), None))?;
+        let data = check(queues.select(false, PriorityInput::Default, Wmm::default(), None))?;
+
+        // The usual first PTK install has no packets left to drain.
+        let first = check(radio.pause_ap(&peer))?;
+        assert!(matches!(
+            queues.drain_ap(&mut radio, &peer),
+            Err(Error::Admission)
+        ));
+        assert!(check(queues.drain_paused_ap(&mut radio, &peer, first))?.is_none());
+        check(radio.resume_ap(&peer, first, 1))?;
+
+        let skb = packet(0x888e);
+        let pointer = skb.as_ptr();
+        let cookie = nz(5)?;
+        check(radio.enqueue_ap_control(
+            &l,
+            control,
+            skb,
+            header,
+            ControlOptions {
+                no_encrypt: true,
+                cookie: Some(cookie),
+                now_us: 2,
+            },
+        ))?;
+        let second = check(radio.pause_ap(&peer))?;
+        assert!(!check(radio.ap_pause_drained(&peer, second))?);
+        assert!(queues.drain_paused_ap(&mut radio, &peer, first).is_err());
+        assert!(queues.retire_ap(&mut radio, &peer).is_err());
+        let drained = check(queues.drain_paused_ap(&mut radio, &peer, second))?
+            .ok_or("lost pending control packet")?;
+        let (returned, terminal) = drained.retire();
+        assert_eq!(returned.as_ptr(), pointer);
+        assert_eq!(terminal.status(), Some((control.erase(), cookie, false)));
+        assert!(check(radio.ap_pause_drained(&peer, second))?);
+
+        key(&mut peer)?;
+        check(radio.resume_ap(&peer, second, 3))?;
+        check(port.authorize(peer.association(), true, peer.keys(), peer.selected_key()))?;
+        assert!(queues.contains(control) && queues.contains(data));
+        check(radio.enqueue_ap(
+            &link(&ap, &peer, &ps, &port, id),
+            data,
+            packet(0x800),
+            header,
+            4,
+        ))?;
+        assert!(queues.drain_paused_ap(&mut radio, &peer, second).is_err());
+        check(queues.close(&mut radio))?;
+        assert!(queues.drain_paused_ap(&mut radio, &peer, second).is_err());
+        let drained = check(queues.drain_ap(&mut radio, &peer))?.ok_or("lost post-key data")?;
+        assert_eq!(drained.retire().1.ethernet(), Some((data.erase(), false)));
+    }
+    Ok(())
+}
+
+#[test]
 fn ap_link_queue_index_preserves_classification_and_drains_exact_owners() -> Test {
     use wireless_mac80211::{
         runtime::tx::queues::LinkQueues,
