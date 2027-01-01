@@ -20,9 +20,6 @@ const TX_CHAIN_MASK: u32 = 1;
 const RX_CHAIN_MASK: u32 = 2;
 const TXPOWER_LIMIT2G: u32 = 3;
 const TXPOWER_LIMIT5G: u32 = 4;
-const CHANNEL_36_MHZ: u32 = 5180;
-const MODE_11AX_HE20: u8 = 16;
-const ALLOW_HE: u32 = 1 << 17;
 
 /// A PDEV setting selected by the native AP start owner in this order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,18 +57,7 @@ impl PowerBand {
             Chip::Ipq5332 if channel.primary_mhz >= 2400 && channel.primary_mhz <= 2500 => {
                 Some(Self::Integrated)
             }
-            Chip::Qcn6432
-                if channel.primary_mhz == CHANNEL_36_MHZ
-                    && channel.center_mhz == CHANNEL_36_MHZ
-                    && channel.mode == MODE_11AX_HE20
-                    && channel.flags & !ALLOW_HE == 0
-                    && profile.cac_duration_ms == 0
-                    && profile.punct_bitmap == u32::MAX
-                    && i8::from_le_bytes([channel.max_power]) > 0
-                    && i8::from_le_bytes([channel.max_reg_power]) > 0 =>
-            {
-                Some(Self::Companion)
-            }
+            Chip::Qcn6432 if profile.is_companion_he20() => Some(Self::Companion),
             _ => None,
         }
     }

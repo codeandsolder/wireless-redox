@@ -62,10 +62,10 @@ const fn ba_command(target: VifTarget) -> vdev::Command<'static> {
 fn start_through_up(
     transport: &mut Transport,
     endpoint: Endpoint,
-    target: VifTarget,
     link: &mut Link,
-    mode: u8,
+    start: Start<'static>,
 ) -> Result<Transaction, String> {
+    let target = start.target;
     let shared = check(link.start(Configuration {
         channel: (),
         template: beacon_owner::frame()?,
@@ -74,8 +74,6 @@ fn start_through_up(
         group_owner: GroupOwner::Firmware,
     }))?;
     let mut tx = check(Transaction::new(target, link, shared))?;
-    let mut start = start_2ghz(target)?;
-    start.channel.mode = mode;
     let ready = transport.radio_ready().ok_or("ready")?;
     check(tx.configure_native_start(&ready, start.profile()))?;
     assert_eq!(
@@ -97,8 +95,8 @@ fn start_through_up(
             3,
             0,
             target.radio.firmware_pdev,
-            2,
-            1,
+            u32::from(start.streams.tx),
+            u32::from(start.streams.rx),
             20,
         ],
     )?;
@@ -121,7 +119,7 @@ fn start_through_up(
 }
 
 #[test]
-fn native_he_ba_is_not_available_on_the_external_radio() -> Result<(), String> {
+fn native_companion_he_ba_requires_original_he_service() -> Result<(), String> {
     let (mut transport, _) = vdev_runtime_unprogrammed()?;
     let target = check(transport.allocate_vdev())?;
     assert_eq!(
@@ -147,7 +145,9 @@ fn native_he20_ap_applies_stock_ba_mode_after_up_before_data() -> Result<(), Str
         ))?;
         let id = check(ap.add_link(LinkId::LEGACY))?;
         let link = check(ap.link_mut(id))?;
-        let mut tx = start_through_up(&mut transport, endpoint, target, link, mode)?;
+        let mut start = start_2ghz(target)?;
+        start.channel.mode = mode;
+        let mut tx = start_through_up(&mut transport, endpoint, link, start)?;
 
         if mode == HE20_2G {
             assert_eq!(tx.step(), Step::HeBlockAck);
@@ -191,6 +191,104 @@ fn native_he20_ap_applies_stock_ba_mode_after_up_before_data() -> Result<(), Str
         check(tx.complete(link))?;
         assert!(link.data_allowed());
     }
+    Ok(())
+}
+
+#[test]
+fn companion_he20_ap_applies_stock_ba_mode_after_up_before_data() -> Result<(), String> {
+    let (mut transport, endpoint, target) = inactive_companion_ap()?;
+    let start = start_5ghz(target)?;
+    prepare_companion_power(&mut transport, endpoint, start)?;
+    let mut ap = check(AccessPoint::new(
+        NonZeroU64::MIN,
+        Role::Ap,
+        [None; 1],
+        vec![None],
+    ))?;
+    let id = check(ap.add_link(LinkId::LEGACY))?;
+    let link = check(ap.link_mut(id))?;
+    let mut tx = start_through_up(&mut transport, endpoint, link, start)?;
+
+    assert_eq!(tx.step(), Step::HeBlockAck);
+    assert!(matches!(tx.complete(link), Err(ap_control::Error::Busy)));
+    let command = check(tx.command(link, None, TIM))?;
+    assert_eq!(command, ba_command(target));
+    let mut foreign = target;
+    foreign.radio.firmware_pdev -= 1;
+    assert_eq!(
+        transport.prepare_vdev(ba_command(foreign), None).err(),
+        Some(Error::WrongRadioPlan)
+    );
+    let frame = check(transport.prepare_vdev(command, None))?;
+    assert!(
+        frame.bytes()[8..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .eq([0x5008_u32, 0x005f_000c, target.vdev, 0x7e, 3])
+    );
+    publish_ap_step(&mut transport, endpoint, &mut tx, link, frame)?;
+    assert!(
+        check(transport.vdev_snapshot(target))?
+            .parameters
+            .contains(Parameter::HeBlockAck)
+    );
+    assert_eq!(tx.step(), Step::Complete);
+    check(tx.complete(link))?;
+    assert!(link.data_allowed());
+    Ok(())
+}
+
+#[test]
+fn companion_he_ba_rejects_an_unqualified_active_channel() -> Result<(), String> {
+    let (mut transport, endpoint, target) = inactive_companion_ap()?;
+    program_5ghz(&mut transport, endpoint, target.radio)?;
+    let mut start = start_5ghz(target)?;
+    start.channel.primary_mhz = 5200;
+    start.channel.center_mhz = 5200;
+    let mut ap = check(AccessPoint::new(
+        NonZeroU64::MIN,
+        Role::Ap,
+        [None; 1],
+        vec![None],
+    ))?;
+    let id = check(ap.add_link(LinkId::LEGACY))?;
+    let link = check(ap.link_mut(id))?;
+    let tx = start_through_up(&mut transport, endpoint, link, start)?;
+    assert_eq!(tx.step(), Step::Complete);
+    assert_eq!(
+        transport.prepare_vdev(ba_command(target), None).err(),
+        Some(Error::Vdev(vdev::Error::WrongPhase))
+    );
+    assert!(
+        !check(transport.vdev_snapshot(target))?
+            .parameters
+            .contains(Parameter::HeBlockAck)
+    );
+    Ok(())
+}
+
+#[test]
+fn companion_he_ba_cannot_publish_after_regulatory_revocation() -> Result<(), String> {
+    let (mut transport, _, target) = live_companion_ap()?;
+    let frame = check(transport.prepare_vdev(ba_command(target), None))?;
+    check(transport.revoke_regulatory(None))?;
+    let failure = transport
+        .published(frame.into_reservation(), None)
+        .err()
+        .ok_or("revoked BA publication")?;
+    assert_eq!(
+        failure.reason,
+        Error::RegulatoryState(regulatory::Error::NotProgrammed)
+    );
+    check(transport.cancel(failure.reservation, None))?;
+    assert!(
+        !check(transport.vdev_snapshot(target))?
+            .parameters
+            .contains(Parameter::HeBlockAck)
+    );
     Ok(())
 }
 
@@ -770,15 +868,8 @@ pub fn live_integrated_ap() -> Result<(Transport, Endpoint, VifTarget), String> 
 
 fn live_companion_ap() -> Result<(Transport, Endpoint, VifTarget), String> {
     let (mut transport, endpoint, ap) = inactive_companion_ap()?;
-    program_5ghz(&mut transport, endpoint, ap.radio)?;
     let start = start_5ghz(ap)?;
-    let profile = start.profile();
-    let mut step = Some(ApPowerStep::TxChains);
-    while let Some(current) = step {
-        let frame = check(transport.prepare_ap_power(ap, profile, current))?;
-        check(transport.published(frame.into_reservation(), None))?;
-        step = current.next();
-    }
+    prepare_companion_power(&mut transport, endpoint, start)?;
     let start = check(transport.prepare_vdev(vdev::Command::Start(start), None))?;
     check(transport.published(start.into_reservation(), None))?;
     let started = vdev_response(
@@ -791,6 +882,22 @@ fn live_companion_ap() -> Result<(Transport, Endpoint, VifTarget), String> {
     beacon_owner::publish_fixture(&mut transport, ap)?;
     publish_vdev_up(&mut transport, ap)?;
     Ok((transport, endpoint, ap))
+}
+
+fn prepare_companion_power(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    start: Start<'_>,
+) -> Result<(), String> {
+    program_5ghz(transport, endpoint, start.target.radio)?;
+    let profile = start.profile();
+    let mut step = Some(ApPowerStep::TxChains);
+    while let Some(current) = step {
+        let frame = check(transport.prepare_ap_power(start.target, profile, current))?;
+        check(transport.published(frame.into_reservation(), None))?;
+        step = current.next();
+    }
+    Ok(())
 }
 
 fn receive_tpc(

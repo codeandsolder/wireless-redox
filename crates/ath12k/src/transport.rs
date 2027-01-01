@@ -33,6 +33,7 @@ use core::{
     ops::DerefMut,
 };
 use twt_dialog::owner as twt_owner;
+use wireless_ieee80211::channel::Band;
 use wireless_mac80211::{
     rx_security::Keys,
     service_policy::{
@@ -1261,9 +1262,15 @@ pub struct RadioReady {
 }
 
 impl RadioReady {
-    pub(crate) fn supports_native_he_block_ack(&self) -> bool {
-        self.plan.chip() == crate::ce_hw::Chip::Ipq5332
-            && self.plan.resources().decap() == wmi_init::Decap::NativeWifi
+    pub(crate) const fn native_he_block_ack_band(&self) -> Option<Band> {
+        use crate::ce_hw::Chip;
+        use wmi_init::Decap::NativeWifi;
+
+        match (self.plan.chip(), self.plan.resources().decap()) {
+            (Chip::Ipq5332, NativeWifi) => Some(Band::Ghz2),
+            (Chip::Qcn6432, NativeWifi) => Some(Band::Ghz5),
+            _ => None,
+        }
     }
 
     /// Physical radio acknowledged by firmware.
@@ -3169,6 +3176,40 @@ impl Transport {
         self.prepare_vdev_payload(vdev::Command::Beacon(template), None, scratch)
     }
 
+    fn check_native_he_block_ack(
+        &self,
+        ready: &RadioReady,
+        target: VifTarget,
+    ) -> Result<(), Error> {
+        if target.radio != ready.radio() {
+            return Err(Error::WrongRadioPlan);
+        }
+        let band = ready
+            .native_he_block_ack_band()
+            .ok_or(Error::WrongRadioPlan)?;
+        let companion = if band == Band::Ghz5 {
+            let startup = self.discovery.as_ref().ok_or(Error::WrongRadioPlan)?;
+            Some(
+                ap_power::PowerBand::Companion
+                    .limits(ready.plan(), startup)
+                    .ok_or(Error::WrongRadioPlan)?,
+            )
+        } else {
+            None
+        };
+        let started = self.vdevs.started(target)?.ok_or(vdev::Error::WrongPhase)?;
+        if started.native_he_block_ack_band() != Some(band) {
+            return Err(vdev::Error::WrongPhase.into());
+        }
+        if companion.is_some_and(|limits| {
+            !limits.contains(started.channel.primary_mhz)
+                || limits.streams() != Some(started.streams)
+        }) {
+            return Err(Error::WrongRadioPlan);
+        }
+        Ok(())
+    }
+
     fn prepare_vdev_payload(
         &mut self,
         command: vdev::Command<'_>,
@@ -3207,10 +3248,8 @@ impl Transport {
             Self::check_peer_drain(peers, command.target())?;
         }
         let ready = self.runtime_radio()?;
-        if he_block_ack
-            && (command.target().radio != ready.radio() || !ready.supports_native_he_block_ack())
-        {
-            return Err(Error::WrongRadioPlan);
+        if he_block_ack {
+            self.check_native_he_block_ack(&ready, command.target())?;
         }
         if rf && !self.rf_programmed() {
             return Err(regulatory::Error::NotProgrammed.into());
