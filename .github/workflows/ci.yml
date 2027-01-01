@@ -50,6 +50,17 @@ jobs:
               "scripts/reference/prepare-openwrt-nl80211.sh"
             ],
             "command": "reference=$(scripts/reference/prepare-openwrt-nl80211.sh --cached \"$HOME/.cache/ci-reference-inputs/wireless-redox\")\ncrates/cfg80211/src/nl80211/generate-schema.sh --check \"$reference\" \"$RUNNER_TEMP\" \"$SCCACHE_BIN\" cc"
+          },
+          {
+            "name": "ath12k-scan-wire-parity",
+            "paths": [
+              ".github/workflows/ci.yml",
+              "crates/ath12k/examples/scan_reference.rs",
+              "crates/ath12k/src/scan.rs",
+              "scripts/reference/scan_oracle.c",
+              "scripts/scan-parity.sh"
+            ],
+            "command": "cache=\"$HOME/.cache/ci-reference-inputs/wireless-redox\"\nreference=$(scripts/reference/prepare-openwrt-nl80211.sh --cached \"$cache\")\nscripts/scan-parity.sh \"$cache/backports-6ec76a4cb0988b5382b2fc5053610a56ada90b8ef6a5a4f2807cd433badb9454.tar.zst\" \"$reference\" \"$CARGO_TARGET_DIR\" \"$SCCACHE_BIN\" cc"
           }
         ]
   merge-gate:
