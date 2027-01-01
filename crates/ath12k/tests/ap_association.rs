@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::NonZeroU64;
 use wireless_ath12k::{
+    ap_control::native::companion_vht20,
     radio_profile::BandProfile,
     transport::{BootIdentity, Radio, VifTarget},
     wmi_assoc::{
@@ -191,6 +192,62 @@ fn vht_and_he_use_directional_common_maps_and_width_limits() -> Result<(), Strin
     assert_eq!(a.phy_mode, 10);
     assert_eq!(a.he.mcs, []);
     assert_eq!(a.flags.basic & Flags::HE, 0);
+    Ok(())
+}
+
+#[test]
+fn companion_he20_peer_uses_advertised_vht_and_never_negotiates_a_wider_bss() -> Result<(), String>
+{
+    let caps = inventory(0, true)?;
+    let mut radio = check(BandProfile::new(&caps, Band::Ghz5, false))?.ok_or("5 GHz")?;
+    let mut advertised = companion_vht20(&radio).ok_or("AP VHT")?;
+    advertised.cap = 0x31e0_0082; // The unchanged wpad fixture's beacon.
+    radio.vht = Some(advertised);
+    let streams = Streams { tx: 4, rx: 3 };
+    let rates = [12, 24, 48, 108];
+    let ht = ht();
+    let vht = vht();
+    let he = he();
+    let input = Peer {
+        ht: Some(&ht),
+        vht: Some(&vht),
+        he: Some(&he),
+        operating_mode: Some(0x13), // Two RX streams and a wider STA limit.
+        ..station(&rates)
+    };
+    let wide = Flags::BW40 | Flags::BW80 | Flags::BW160;
+    let params = check(negotiate(TARGET, context(&radio, 16, streams), input))?;
+    let a = params.parameters();
+    assert_eq!(a.phy_mode, 16);
+    assert_eq!(
+        a.flags.basic & (Flags::VHT | Flags::HE),
+        Flags::VHT | Flags::HE
+    );
+    assert_eq!(a.flags.basic & wide, 0);
+    assert_eq!(a.bw_rxnss_override, 0);
+    assert_eq!(
+        a.vht.ok_or("VHT")?.mcs,
+        Mcs {
+            rx: 0xfffe,
+            tx: 0x0100_fffe,
+        }
+    );
+
+    let params = check(negotiate(
+        TARGET,
+        context(&radio, 16, streams),
+        Peer { he: None, ..input },
+    ))?;
+    let a = params.parameters();
+    assert_eq!(a.phy_mode, 8);
+    assert_eq!(a.flags.basic & wide, 0);
+
+    radio.vht = None;
+    let params = check(negotiate(TARGET, context(&radio, 16, streams), input))?;
+    let a = params.parameters();
+    assert_eq!(a.phy_mode, 16);
+    assert!(a.vht.is_none());
+    assert_eq!(a.flags.basic & Flags::VHT, 0);
     Ok(())
 }
 

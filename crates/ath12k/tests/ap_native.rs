@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use wireless_ath12k::ap_control::{Error, native::waveform};
+use wireless_ath12k::{
+    ap_control::{
+        Error,
+        native::{Waveform, companion_vht20, waveform},
+    },
+    radio_profile::BandProfile,
+};
 use wireless_cfg80211::regulatory::{ChannelDef, Phy, Width};
 use wireless_ieee80211::channel::{Band, Channel};
-use wireless_mac80211::ap::BeaconTemplate;
+use wireless_mac80211::ap::{BeaconTemplate, Error as MacError};
+
+#[path = "support/radio_profile.rs"]
+mod fixture;
 
 fn ht() -> (Vec<u8>, Vec<u8>) {
     let mut head = vec![0; 36];
@@ -16,18 +25,126 @@ fn ht() -> (Vec<u8>, Vec<u8>) {
 }
 
 fn check(head: &[u8], tail: &[u8]) -> Result<Phy, Error> {
-    let def = ChannelDef::new(
-        Channel {
-            band: Band::Ghz2,
-            number: 1,
-        },
-        Width::Mhz20,
-        2_412_000,
-        None,
-        0,
-    )
-    .map_err(|_| Error::Unsupported)?;
+    check_at(Band::Ghz2, 1, 2_412_000, head, tail).map(Waveform::phy)
+}
+
+fn check_at(
+    band: Band,
+    number: u16,
+    center_khz: u32,
+    head: &[u8],
+    tail: &[u8],
+) -> Result<Waveform, Error> {
+    let def = ChannelDef::new(Channel { band, number }, Width::Mhz20, center_khz, None, 0)
+        .map_err(|_| Error::Unsupported)?;
     waveform(def, BeaconTemplate::new(head, tail)?)
+}
+
+// Emitted by hostapd 831364bf's VHT IE writers for HE20, channel 36,
+// from the synthetic projected radio and its configured VHT subset.
+const WPAD_VHT: [u8; 21] = [
+    191, 12, 0x82, 0x00, 0xe0, 0x31, 0xfe, 0xff, 0, 0, 0xee, 0xff, 0, 0x20, 192, 5, 0, 0, 0, 0xfc,
+    0xff,
+];
+
+fn companion_beacon() -> (Vec<u8>, Vec<u8>) {
+    let (mut head, mut tail) = ht();
+    head[43] = 36;
+    tail[2] = 36;
+    tail.extend([255, 22, 35]);
+    tail.extend([0; 21]);
+    tail.extend([255, 7, 36, 0, 0, 0, 0x80, 0xfc, 0xff]);
+    (head, tail)
+}
+
+#[test]
+fn stock_companion_vht_pair_is_bounded_by_the_published_radio() -> Result<(), String> {
+    let caps = fixture::inventory(0, true)?;
+    let radio = fixture::check(BandProfile::new(&caps, Band::Ghz5, false))?.ok_or("5 GHz")?;
+    let hardware = radio.vht.ok_or("VHT service")?;
+    let published = companion_vht20(&radio).ok_or("AP VHT")?;
+    assert_eq!(published.cap, 0x31e0_0086);
+    assert_eq!(published.cap, hardware.cap & !(0x3ff << 11));
+    assert_eq!(published.mcs, WPAD_VHT[6..14]);
+
+    let (head, mut tail) = companion_beacon();
+    let he_only = fixture::check(check_at(Band::Ghz5, 36, 5_180_000, &head, &tail))?;
+    assert_eq!(he_only.vht(), None);
+    fixture::check(he_only.validate_vht(None))?;
+    let offset = tail.len();
+    tail.extend(WPAD_VHT);
+
+    let parsed = fixture::check(check_at(Band::Ghz5, 36, 5_180_000, &head, &tail))?;
+    assert_eq!(parsed.phy(), Phy::He);
+    assert_ne!(parsed, he_only);
+    assert_eq!(parsed.validate_vht(None), Err(Error::Unsupported));
+    fixture::check(parsed.validate_vht(Some(published)))?;
+
+    for (field, extra) in [(2, 0x10), (3, 0x08), (6, 0x04)] {
+        let mut wrong = tail.clone();
+        wrong[offset + field] ^= extra;
+        let parsed = fixture::check(check_at(Band::Ghz5, 36, 5_180_000, &head, &wrong))?;
+        assert_eq!(
+            parsed.validate_vht(Some(published)),
+            Err(Error::Unsupported)
+        );
+    }
+    let low = fixture::check(BandProfile::new(&caps, Band::Ghz2, false))?.ok_or("2.4 GHz")?;
+    assert_eq!(companion_vht20(&low), None);
+    Ok(())
+}
+
+#[test]
+fn companion_vht_pair_rejects_another_channel_width_or_inventory() {
+    let (mut head, mut tail) = companion_beacon();
+    let offset = tail.len();
+    for suffix in [&WPAD_VHT[..14], &WPAD_VHT[14..]] {
+        tail.extend(suffix);
+        assert_eq!(
+            check_at(Band::Ghz5, 36, 5_180_000, &head, &tail),
+            Err(Error::Template)
+        );
+        tail.truncate(offset);
+    }
+
+    tail.extend(WPAD_VHT);
+    let mut truncated = tail.clone();
+    let _ = truncated.pop();
+    assert_eq!(
+        check_at(Band::Ghz5, 36, 5_180_000, &head, &truncated),
+        Err(Error::Mac(MacError::Template))
+    );
+    for (field, value) in [(2, 0x83), (16, 1), (17, 42), (18, 50), (19, 0xfd)] {
+        let mut wrong = tail.clone();
+        wrong[offset + field] = value;
+        assert_eq!(
+            check_at(Band::Ghz5, 36, 5_180_000, &head, &wrong),
+            Err(Error::Template)
+        );
+    }
+    tail.extend(WPAD_VHT);
+    assert_eq!(
+        check_at(Band::Ghz5, 36, 5_180_000, &head, &tail),
+        Err(Error::Template)
+    );
+    tail.truncate(offset + WPAD_VHT.len());
+
+    tail[4] = 0x20; // HT Operation's second centre segment is present.
+    assert_eq!(
+        check_at(Band::Ghz5, 36, 5_180_000, &head, &tail),
+        Err(Error::Template)
+    );
+    tail[4] = 0;
+
+    for (band, number, center) in [(Band::Ghz5, 40, 5_200_000), (Band::Ghz2, 1, 2_412_000)] {
+        let n = u8::try_from(number).unwrap_or_default();
+        head[43] = n;
+        tail[2] = n;
+        assert_eq!(
+            check_at(band, number, center, &head, &tail),
+            Err(Error::Unsupported)
+        );
+    }
 }
 
 #[test]

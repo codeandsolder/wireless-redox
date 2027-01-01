@@ -517,7 +517,7 @@ impl Lane {
             && !self.parameters.he_block_ack
             && self
                 .started
-                .is_some_and(|profile| profile.channel.supports_native_he_block_ack())
+                .is_some_and(|profile| profile.native_he_block_ack_band().is_some())
         {
             Ok(())
         } else {

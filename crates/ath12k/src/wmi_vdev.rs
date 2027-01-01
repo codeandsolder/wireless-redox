@@ -8,10 +8,15 @@
 //! regulatory authorization. Commands use caller-owned buffers and include
 //! the four-byte WMI message header. All reserved bytes are zeroed.
 
+use wireless_ieee80211::channel::Band;
+
 use crate::{
     transport::VifTarget,
     wmi::{self, Message, MessageId, Tag},
 };
+
+mod wmm;
+pub use wmm::ApEdca;
 
 const CREATE: MessageId = MessageId::VDEV_CREATE;
 const START: MessageId = MessageId::VDEV_START;
@@ -39,6 +44,7 @@ pub(crate) const fn is_command(id: MessageId) -> bool {
             | MessageId::VDEV_STOP
             | MessageId::VDEV_DOWN
             | MessageId::VDEV_SET_PARAM
+            | MessageId::VDEV_SET_WMM_PARAMS
             | MessageId::BEACON_TEMPLATE
     )
 }
@@ -245,7 +251,7 @@ pub struct Channel {
 }
 
 impl Channel {
-    pub(crate) fn supports_native_he_block_ack(self) -> bool {
+    fn is_integrated_he20(self) -> bool {
         // MODE_11AX_HE20_2G in the stock WMI enum.
         self.mode == 21
             && self.primary_mhz == self.center_mhz
@@ -434,6 +440,33 @@ pub struct StartProfile {
     pub regdomain: u32,
     /// Firmware channel puncturing representation.
     pub punct_bitmap: u32,
+}
+
+impl StartProfile {
+    pub(crate) const fn is_companion_he20(self) -> bool {
+        const CHANNEL_36_MHZ: u32 = 5180;
+        const MODE_11AX_HE20: u8 = 16;
+        const ALLOW_HE: u32 = 1 << 17;
+
+        self.channel.primary_mhz == CHANNEL_36_MHZ
+            && self.channel.center_mhz == CHANNEL_36_MHZ
+            && self.channel.mode == MODE_11AX_HE20
+            && self.channel.flags & !ALLOW_HE == 0
+            && self.cac_duration_ms == 0
+            && self.punct_bitmap == u32::MAX
+            && i8::from_le_bytes([self.channel.max_power]) > 0
+            && i8::from_le_bytes([self.channel.max_reg_power]) > 0
+    }
+
+    pub(crate) fn native_he_block_ack_band(self) -> Option<Band> {
+        if self.channel.is_integrated_he20() {
+            Some(Band::Ghz2)
+        } else if self.is_companion_he20() {
+            Some(Band::Ghz5)
+        } else {
+            None
+        }
+    }
 }
 
 impl Start<'_> {

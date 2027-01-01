@@ -161,3 +161,30 @@ fn released_wireless_regdb_has_valid_complete_domains() -> Test {
     println!("validated {countries} countries, {rules} ordered rule references");
     Ok(())
 }
+
+#[test]
+fn released_pl_channel_36_has_etsi_wmm_and_channel_1_has_no_wmm_rule() -> Test {
+    let bytes = include_bytes!("regdb-fixtures/regulatory-2026.09.03.db");
+    let db = check(Database::parse(bytes))?;
+    let pl = check(db.country(*b"PL"))?.ok_or("PL")?;
+    let mut at_2412 = 0;
+    let mut at_5180 = 0;
+    for record in pl.rules() {
+        let record = check(record)?;
+        let spectrum = record.start_khz..=record.end_khz;
+        if spectrum.contains(&2_412_000) {
+            assert_eq!(record.wmm, None);
+            at_2412 += 1;
+        }
+        if spectrum.contains(&5_180_000) {
+            let wmm = record.wmm.ok_or("ETSI WMM")?;
+            assert_eq!(wmm.ap[0].aifsn, 1);
+            assert_eq!(wmm.ap[0].cot, 2000 / 32);
+            assert_eq!(wmm.ap[2].cw_max, 63);
+            assert_eq!(wmm.client[2].cw_max, 1023);
+            at_5180 += 1;
+        }
+    }
+    assert_eq!((at_2412, at_5180), (1, 1));
+    Ok(())
+}

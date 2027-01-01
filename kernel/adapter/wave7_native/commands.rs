@@ -29,6 +29,7 @@ use wireless_cfg80211::{
         production::Response,
     },
 };
+use wireless_mac80211::ap::BeaconTemplate;
 
 fn platform(error: Error) -> Denied {
     Denied::platform(error.to_errno())
@@ -329,9 +330,15 @@ impl Work {
     fn reserve_start(
         &self,
         command: &dispatch::ap::Start<'_>,
-        phy: wireless_cfg80211::regulatory::Phy,
-    ) -> DResult<()> {
+        frame: BeaconTemplate<'_>,
+    ) -> DResult<Phy> {
+        let channel = command.channel.ok_or(Denied::INVALID)?;
+        let waveform =
+            native::waveform(channel, frame).map_err(|error| rejected(Failure::State(error)))?;
         self.step(|runtime, device, registry| {
+            waveform
+                .validate_vht(device.profile.bands().find_map(native::companion_vht20))
+                .map_err(|error| rejected(Failure::State(error)))?;
             let now = now_ms();
             let authority = device.rf_authority()?.ok_or(Denied::PERMISSION)?;
             NativePolicy::current_policy(
@@ -341,12 +348,7 @@ impl Work {
                 now,
             )?
             .ok_or(Denied::PERMISSION)?
-            .ap_request(
-                runtime.controller,
-                command.channel.ok_or(Denied::INVALID)?,
-                phy,
-                now,
-            )?;
+            .ap_request(runtime.controller, channel, waveform.phy(), now)?;
             if !device.has_bss(command.target.id()) {
                 // Initial wiphy default in net/wireless/core.c. A change to
                 // the RTS threshold requires a separately acknowledged setter.
@@ -360,7 +362,7 @@ impl Work {
                     )
                     .map_err(rejected)?;
             }
-            Ok(())
+            Ok(waveform.phy())
         })
     }
 
@@ -549,9 +551,7 @@ impl Work {
                 native::security(start.crypto).map_err(invalid)?;
                 native::protected(frame).map_err(invalid)?;
                 native::host_ies(start.beacon, frame).map_err(invalid)?;
-                let phy = native::waveform(start.channel.ok_or(Denied::INVALID)?, frame)
-                    .map_err(invalid)?;
-                self.reserve_start(&start, phy)?;
+                let phy = self.reserve_start(&start, frame)?;
                 self.drive(|| self.provision())?;
                 self.step(|runtime, device, registry| {
                     device

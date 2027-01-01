@@ -11,7 +11,7 @@ use wireless_ath12k::{
     htc_ingress,
     transport::{self, ApPowerStep, RetirementError},
     vdev::{Command, Receipt, Ticket},
-    wmi_vdev::{Start, StartProfile},
+    wmi_vdev::{ApEdca, Start, StartProfile},
 };
 use wireless_cfg80211::{
     dispatch,
@@ -124,6 +124,19 @@ fn retry() -> Progress {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Qualified {
+    profile: StartProfile,
+    wmm: Option<ApEdca>,
+}
+
+#[derive(Clone, Copy)]
+enum WmmSetup {
+    Idle,
+    Mapped(ApEdca),
+    Published(ApEdca),
+}
+
 /// Retain until shared operation completion or fenced group recovery.
 #[must_use = "retain through the original AP transaction"]
 pub(crate) struct Owner {
@@ -138,6 +151,7 @@ pub(crate) struct Owner {
     profile: Option<StartProfile>,
     power_next: Option<ApPowerStep>,
     power_profile: Option<StartProfile>,
+    wmm: WmmSetup,
     deadline: Option<u64>,
 }
 
@@ -180,6 +194,7 @@ impl Owner {
                 profile: None,
                 power_next: Some(ApPowerStep::TxChains),
                 power_profile: None,
+                wmm: WmmSetup::Idle,
                 deadline: None,
             } ? Failure))
     }
@@ -200,7 +215,7 @@ impl Owner {
         runtime: &Runtime<'_, P>,
         authority: &mut Authority<'_, '_, '_, I, R>,
         link: &ApLink<C, T>,
-    ) -> core::result::Result<Option<StartProfile>, Failure> {
+    ) -> core::result::Result<Option<Qualified>, Failure> {
         if !matches!(
             self.transaction.step(),
             Step::Start | Step::Beacon | Step::Up | Step::HeBlockAck
@@ -232,6 +247,13 @@ impl Owner {
         if grant.context.id.radio() != self.physical {
             return Err(Failure::Kernel(EINVAL));
         }
+        let wmm = ApEdca::for_admission(&grant.admission, grant.request.phy)
+            .map_err(|_| Failure::State(ap_control::Error::Unsupported))?;
+        if let WmmSetup::Mapped(expected) | WmmSetup::Published(expected) = self.wmm
+            && wmm != Some(expected)
+        {
+            return Err(Failure::State(ap_control::Error::Stale));
+        }
         let profile = authority
             .firmware
             .ap_tuning(runtime, grant)
@@ -246,7 +268,7 @@ impl Owner {
         {
             return Err(Failure::Kernel(EINVAL));
         }
-        Ok(Some(profile))
+        Ok(Some(Qualified { profile, wmm }))
     }
 
     fn cancel_unmapped<P: htc::Protocol>(
@@ -281,9 +303,8 @@ impl Owner {
         let Some(step) = self.power_next else {
             return Ok(None);
         };
-        if !(2400..=2500).contains(&profile.channel.primary_mhz) {
-            return Ok(None);
-        }
+        // The already qualified board profile determines the supported PDEV
+        // sequence; an unsupported band must fail before any VDEV start.
         if let Some(pending) = self.mapped.as_mut() {
             if !runtime
                 .controller
@@ -298,14 +319,66 @@ impl Owner {
             self.power_next = step.next();
             return Ok(Some(Progress::Again));
         }
-        match runtime
+        let pending = runtime
             .controller
-            .prepare_ap_power(self.transaction.target(), profile, step)
-        {
+            .prepare_ap_power(self.transaction.target(), profile, step);
+        let progress = self.retain_setup(pending)?;
+        if self.mapped.is_some() {
+            self.power_profile = Some(profile);
+        }
+        Ok(Some(progress))
+    }
+
+    #[inline(never)]
+    fn advance_wmm<P: htc::Protocol>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        edca: ApEdca,
+    ) -> core::result::Result<Option<Progress>, Failure> {
+        match self.wmm {
+            WmmSetup::Idle => {
+                if self.mapped.is_some() {
+                    return Err(Failure::State(ap_control::Error::Stale));
+                }
+                let pending = runtime
+                    .controller
+                    .prepare_ap_wmm(self.transaction.target(), edca);
+                let progress = self.retain_setup(pending)?;
+                if self.mapped.is_some() {
+                    self.wmm = WmmSetup::Mapped(edca);
+                }
+                Ok(Some(progress))
+            }
+            WmmSetup::Mapped(_) => {
+                let pending = self.mapped.as_mut().ok_or(Failure::Kernel(EINVAL))?;
+                if pending.ticket().is_some() {
+                    return Err(Failure::State(ap_control::Error::Stale));
+                }
+                if !runtime
+                    .controller
+                    .publish(runtime.hif, pending)
+                    .map_err(Failure::Publish)?
+                {
+                    return Ok(Some(retry()));
+                }
+                // Firmware has no WMM reply. Publish before preparing START
+                // on the same WMI endpoint and keep the live grant checks.
+                self.mapped = None;
+                self.wmm = WmmSetup::Published(edca);
+                Ok(Some(Progress::Again))
+            }
+            WmmSetup::Published(_) => Ok(None),
+        }
+    }
+
+    fn retain_setup(
+        &mut self,
+        pending: core::result::Result<htc::Pending, htc::PrepareError>,
+    ) -> core::result::Result<Progress, Failure> {
+        match pending {
             Ok(pending) => {
                 self.mapped = Some(pending);
-                self.power_profile = Some(profile);
-                Ok(Some(Progress::Again))
+                Ok(Progress::Again)
             }
             Err(htc::PrepareError::Mapping {
                 reason, retirement, ..
@@ -315,7 +388,7 @@ impl Owner {
             }
             Err(htc::PrepareError::Ingress(htc_ingress::Error::Transport(
                 transport::Error::NoCredits { .. },
-            ))) => Ok(Some(retry())),
+            ))) => Ok(retry()),
             Err(error) => Err(Failure::Prepare(error)),
         }
     }
@@ -468,13 +541,19 @@ impl Owner {
             Step::Faulted => return Err(Failure::State(ap_control::Error::Firmware)),
             _ => {}
         }
-        let profile = self.qualify(runtime, authority, link)?;
-        if self.transaction.step() == Step::Start
-            && let Some(progress) =
-                self.advance_power(runtime, profile.ok_or(Failure::Kernel(EINVAL))?)?
-        {
-            return Ok(progress);
+        let qualified = self.qualify(runtime, authority, link)?;
+        if self.transaction.step() == Step::Start {
+            let Qualified { profile, wmm } = qualified.ok_or(Failure::Kernel(EINVAL))?;
+            if let Some(progress) = self.advance_power(runtime, profile)? {
+                return Ok(progress);
+            }
+            if let Some(edca) = wmm
+                && let Some(progress) = self.advance_wmm(runtime, edca)?
+            {
+                return Ok(progress);
+            }
         }
+        let profile = qualified.map(|qualified| qualified.profile);
         if self.mapped.is_some() {
             self.publish(runtime, link, profile)
         } else {
@@ -548,7 +627,11 @@ impl Owner {
         if let Some(pending) = self.mapped.as_mut() {
             let ticket = match pending.ticket() {
                 Some(htc::Ticket::Vdev(ticket)) => Some(ticket),
-                None if self.power_profile.is_some() && self.power_next.is_some() => None,
+                None if matches!(self.wmm, WmmSetup::Mapped(_))
+                    || (self.power_profile.is_some() && self.power_next.is_some()) =>
+                {
+                    None
+                }
                 _ => return Err(Failure::Kernel(EINVAL)),
             };
             runtime

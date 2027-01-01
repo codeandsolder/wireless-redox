@@ -16,7 +16,7 @@ use crate::crypto::Key;
 use core::num::NonZeroU8;
 use kernel::prelude::*;
 use wireless_ath12k::{
-    ap_control::{Error as ApError, Network, StartIntent, TemplateSource},
+    ap_control::{Error as ApError, Network, StartIntent, TemplateSource, native},
     transport::VifTarget,
     vdev::Receipt,
     wmi_vdev::StartProfile,
@@ -64,6 +64,12 @@ struct Pending {
     start: Option<StartProfile>,
 }
 
+#[derive(Clone, Copy)]
+struct Intent {
+    start: StartIntent,
+    waveform: native::Waveform,
+}
+
 /// Original single-link AP, including its shared association/TIM authority.
 /// The interface owner must retain the provision and self peer throughout.
 #[must_use = "retain through AP stop and original producer drainage"]
@@ -74,7 +80,7 @@ pub(crate) struct Ap {
     self_peer: ApSelf,
     group: keys::Group,
     identity: LinkIdentity,
-    intent: Option<StartIntent>,
+    intent: Option<Intent>,
     port_policy: Option<PortPolicy>,
     control_port: Option<wireless_cfg80211::runtime::control_port::ap::Binding>,
     pending: Option<Pending>,
@@ -209,7 +215,7 @@ impl Ap {
     }
 
     pub(crate) fn ssid(&self) -> Option<&[u8]> {
-        self.intent.as_ref().map(StartIntent::ssid)
+        self.intent.as_ref().map(|intent| intent.start.ssid())
     }
 
     /// Borrow the original AP group receive key table while no group
@@ -353,8 +359,12 @@ impl Ap {
             return Err(Failure::State(ApError::Unsupported));
         }
         let frame = request.beacon.template(None).map_err(Failure::Dispatch)?;
-        wireless_ath12k::ap_control::native::host_ies(request.beacon, frame)
-            .map_err(Failure::State)?;
+        native::host_ies(request.beacon, frame).map_err(Failure::State)?;
+        let request_rf = &grant.as_deref().ok_or(Failure::Kernel(EINVAL))?.request;
+        let waveform = native::waveform(request_rf.channel, frame).map_err(Failure::State)?;
+        if waveform.phy() != request_rf.phy {
+            return Err(Failure::State(ApError::Template));
+        }
         let dtim = NonZeroU8::new(request.dtim).ok_or(Failure::State(ApError::Template))?;
         let intent = StartIntent::new(
             self.target(),
@@ -391,8 +401,7 @@ impl Ap {
                 .map_err(Failure::State)?,
         )?;
         let template = template(frame)?;
-        wireless_ath12k::ap_control::native::control_wmm(template.wmm())
-            .map_err(Failure::State)?;
+        native::control_wmm(template.wmm()).map_err(Failure::State)?;
         let profile = authority
             .firmware
             .ap_tuning(runtime, grant.as_deref().ok_or(Failure::Kernel(EINVAL))?)
@@ -434,7 +443,10 @@ impl Ap {
                 .map(|config| config.channel);
             return Err(error);
         }
-        self.intent = Some(intent);
+        self.intent = Some(Intent {
+            start: intent,
+            waveform,
+        });
         self.port_policy = Some(port_policy);
         self.control_port = Some(control_port);
         Ok(())
@@ -453,22 +465,20 @@ impl Ap {
             .ok_or(Failure::State(ApError::Stale))?;
         let current = active.template.beacon().map_err(invalid)?;
         let frame = beacon.template(Some(current)).map_err(Failure::Dispatch)?;
-        wireless_ath12k::ap_control::native::host_ies(beacon, frame).map_err(Failure::State)?;
-        let request = &active.channel.request;
-        if wireless_ath12k::ap_control::native::waveform(request.channel, frame)
-            .map_err(Failure::State)?
-            != request.phy
+        native::host_ies(beacon, frame).map_err(Failure::State)?;
+        if native::waveform(active.channel.request.channel, frame).map_err(Failure::State)?
+            != intent.waveform
         {
             return Err(Failure::State(ApError::Template));
         }
         let scratch = scratch(
             intent
+                .start
                 .validate_update(self.target(), self.provision.address(), current, frame)
                 .map_err(Failure::State)?,
         )?;
         let template = template(frame)?;
-        wireless_ath12k::ap_control::native::control_wmm(template.wmm())
-            .map_err(Failure::State)?;
+        native::control_wmm(template.wmm()).map_err(Failure::State)?;
         let ticket = owners::update_ap(
             self.shared.link_mut(self.identity).map_err(invalid)?,
             template,
@@ -516,6 +526,7 @@ impl Ap {
                     &self
                         .intent
                         .ok_or(Failure::State(ApError::Stale))?
+                        .start
                         .initial_tim(),
                 );
                 6
@@ -533,6 +544,7 @@ impl Ap {
                 self.intent
                     .as_ref()
                     .ok_or(Failure::State(ApError::Stale))?
+                    .start
                     .command(target, profile),
             ),
             None => None,
@@ -841,9 +853,10 @@ impl ApPeer {
             .vdev_started(self.target)
             .map_err(Failure::Prepare)?
             .ok_or(Failure::State(ApError::Stale))?;
-        let radio = Self::association_radio(runtime, band, start.channel.mode >= 24)?;
+        let mut radio = Self::association_radio(runtime, band, start.channel.mode >= 24)?;
         let intent = ap.intent.ok_or(Failure::State(ApError::Stale))?;
-        let security = intent.security();
+        radio.vht = intent.waveform.vht();
+        let security = intent.start.security();
         let parameters = wireless_ath12k::wmi_assoc::ap::negotiate(
             wireless_ath12k::wmi_peer::Target {
                 vif: self.target,
@@ -858,7 +871,11 @@ impl ApPeer {
             request,
         )
         .map_err(|_| Failure::Kernel(EINVAL))?;
-        if !intent.management_protection().accepts(parameters.pmf()) {
+        if !intent
+            .start
+            .management_protection()
+            .accepts(parameters.pmf())
+        {
             return Err(Failure::State(ApError::Template));
         }
         // The secured AP has no joined interface sequence owner for

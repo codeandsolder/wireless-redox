@@ -69,6 +69,7 @@ impl Ap {
         let policy = self
             .intent
             .ok_or(Error::Kernel(EBUSY))?
+            .start
             .management_protection();
         if let Some(peer) = peer {
             peer.check(self).map_err(Error::Route)?;

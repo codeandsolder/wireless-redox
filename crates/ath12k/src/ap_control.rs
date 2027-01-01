@@ -9,7 +9,10 @@ use wireless_mac80211::ap::{
     lifecycle::{ApLink, Operation, Outcome, Retained, Ticket},
 };
 
-use wireless_ieee80211::security::rsn::{ManagementProtection, Rsn};
+use wireless_ieee80211::{
+    channel::Band,
+    security::rsn::{ManagementProtection, Rsn},
+};
 
 use crate::{
     transport::{RadioReady, VifTarget},
@@ -117,7 +120,7 @@ pub struct Transaction {
     step: Step,
     flight: Option<Flight>,
     published: bool,
-    he_block_ack: bool,
+    he_block_ack: Option<Band>,
 }
 
 impl Transaction {
@@ -153,7 +156,7 @@ impl Transaction {
             step,
             flight: None,
             published: false,
-            he_block_ack: false,
+            he_block_ack: None,
         })
     }
 
@@ -175,8 +178,9 @@ impl Transaction {
         }
         // Stock OpenWrt patch 749 enables AP BA independently of HEOPS.
         // mac80211 leaves he_oper.params unset for the AP role.
-        self.he_block_ack =
-            ready.supports_native_he_block_ack() && profile.channel.supports_native_he_block_ack();
+        self.he_block_ack = ready
+            .native_he_block_ack_band()
+            .filter(|&band| profile.native_he_block_ack_band() == Some(band));
         Ok(())
     }
 
@@ -265,7 +269,9 @@ impl Transaction {
                     )
                     || start.beacon_interval != u32::from(template.interval())
                     || start.dtim_period != u32::from(template.period().get())
-                    || (self.he_block_ack && !start.channel.supports_native_he_block_ack())
+                    || self.he_block_ack.is_some_and(|band| {
+                        start.profile().native_he_block_ack_band() != Some(band)
+                    })
                 {
                     return Err(Error::Template);
                 }
@@ -345,7 +351,7 @@ impl Transaction {
                     Step::Complete
                 };
             }
-            Step::Up if self.he_block_ack => self.step = Step::HeBlockAck,
+            Step::Up if self.he_block_ack.is_some() => self.step = Step::HeBlockAck,
             Step::Up | Step::HeBlockAck => self.step = Step::Complete,
             Step::Down => self.step = Step::Stop,
             _ => return Err(Error::Stale),

@@ -3,9 +3,8 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 
-use super::{CommandFrame, Error, Purpose, Reservation, Transport, VifTarget};
+use super::{CommandFrame, Error, Purpose, Reservation, Transport, VifTarget, ap_power::PowerBand};
 use crate::{
-    ce_hw::Chip,
     htc::{self, Endpoint},
     regulatory, vdev,
     wmi_tpc::{self, SummaryAssembler},
@@ -32,6 +31,7 @@ pub(super) struct Route {
     pdev: NonZeroU32,
     program: NonZeroU64,
     channel_mhz: u32,
+    expected_tx_chains: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -81,15 +81,27 @@ impl Transport {
             return Err(vdev::Error::WrongPhase.into());
         }
         let profile = self.vdevs.started(target)?.ok_or(vdev::Error::WrongPhase)?;
-        if ready.plan().chip() != Chip::Ipq5332
-            || !(2400..=2500).contains(&profile.channel.primary_mhz)
-        {
+        let plan = ready.plan();
+        let Some(power_band) = PowerBand::select(plan.chip(), profile) else {
             return Ok(None);
-        }
+        };
         let pdev = NonZeroU32::new(target.radio.firmware_pdev).ok_or(Error::InvalidReservation)?;
-        if profile.streams.tx != 2 {
-            return Err(Error::InvalidReservation);
-        }
+        let expected_tx_chains = match power_band {
+            PowerBand::Integrated if profile.streams.tx == 2 => None,
+            PowerBand::Companion
+                if self
+                    .discovery
+                    .as_ref()
+                    .and_then(|startup| power_band.limits(plan, startup))
+                    .is_some_and(|limits| {
+                        limits.contains(profile.channel.center_mhz)
+                            && limits.streams() == Some(profile.streams)
+                    }) =>
+            {
+                Some(u32::from(profile.streams.tx))
+            }
+            _ => return Err(Error::InvalidReservation),
+        };
         let program = self
             .regulatory
             .programmed_ticket()
@@ -101,12 +113,13 @@ impl Transport {
             pdev,
             program: program.serial,
             channel_mhz: profile.channel.center_mhz,
+            expected_tx_chains,
         }))
     }
 
-    /// Reserve a single-user TPC snapshot request for the live integrated AP.
-    /// No sample is prepared if the boot already attempted one or the AP is
-    /// on a different chip or band. It cannot change the hardware power policy.
+    /// Reserve a single-user TPC snapshot for the original live Wave7 AP.
+    /// Each boot can attempt one sample for the integrated AP or the qualified
+    /// companion HE20 channel. The sample cannot change RF authority.
     ///
     /// # Errors
     /// The original AP or regulatory program is stale, or WMI is unavailable.
@@ -163,7 +176,12 @@ impl Transport {
             return Ok(());
         }
         self.tpc = if self.tpc_route(route.target).ok().flatten() == Some(route) {
-            match assembler.push(frame.payload, route.pdev, route.channel_mhz) {
+            match assembler.push(
+                frame.payload,
+                route.pdev,
+                route.channel_mhz,
+                route.expected_tx_chains,
+            ) {
                 Ok(Some(summary)) => Sample::Ready(route, summary),
                 Ok(None) => Sample::Waiting(route, assembler),
                 Err(_) => Sample::Invalid,
