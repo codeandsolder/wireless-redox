@@ -224,6 +224,12 @@ impl<C: netdev::Transmit<Route = inventory::Activation>> Publication<C> {
         &self.report
     }
 
+    /// Ethernet has already been enqueued and accounted for. Only a
+    /// control notification needs to retain an out-of-Core permit.
+    pub(crate) fn needs_notification(&self) -> bool {
+        !self.control.is_empty()
+    }
+
     /// The original shared control lock has ended. The receive activation
     /// is joined with endpoint close, and the original socket incarnation
     /// is checked by the transport. Every message has one attempt only.

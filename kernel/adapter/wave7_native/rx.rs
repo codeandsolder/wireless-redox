@@ -252,19 +252,43 @@ impl Raw {
 }
 
 pub(crate) trait Sink: Send + Sync + 'static {
-    /// Process one detached packet in process context.
-    fn deliver(&self, raw: Raw);
+    /// Process the first detached packet, optionally taking more from
+    /// this invocation's bounded FIFO budget. Never wait for new work.
+    fn deliver(&self, raw: Raw, pending: &mut Pending<'_>);
 }
 
 impl<T: Sink + ?Sized> Sink for Arc<T> {
-    fn deliver(&self, raw: Raw) {
-        (**self).deliver(raw);
+    fn deliver(&self, raw: Raw, pending: &mut Pending<'_>) {
+        (**self).deliver(raw, pending);
     }
 }
 
 struct State {
     queue: Queue<Raw, Arena<Option<Raw>>>,
     armed: bool,
+}
+
+/// Keep control-plane wait bounded even when NAPI refills the FIFO faster
+/// than we consume it. One packet is checked out at a time. The IRQ-save
+/// lock protects only the pop, never the processing or a packet's Drop.
+const MAX_BURST: usize = 4;
+
+pub(crate) struct Pending<'a> {
+    state: &'a Lock<State, IrqSave>,
+    left: usize,
+}
+
+impl Pending<'_> {
+    // Keep the IRQ-save guard and the popped packet off the admission
+    // frame, which already carries the current packet and its result.
+    #[inline(never)]
+    pub(super) fn take_next(&mut self) -> Option<Raw> {
+        let next = self.left.checked_sub(1)?;
+        let mut state = self.state.lock();
+        let packet = state.queue.pop()?;
+        self.left = next;
+        Some(packet)
+    }
 }
 
 /// Bounded NAPI-to-process handoff. Packet destruction and all peer/key
@@ -345,15 +369,18 @@ impl<S: Sink> WorkItem for Worker<S> {
     type Pointer = Arc<Self>;
 
     fn run(this: Arc<Self>) {
-        for _ in 0..this.budget.get() {
-            let raw = {
-                let mut state = this.state.lock();
-                state.queue.pop()
+        let mut remaining = this.budget.get();
+        while remaining != 0 {
+            let limit = remaining.min(MAX_BURST);
+            let mut pending = Pending {
+                state: &this.state,
+                left: limit,
             };
-            let Some(raw) = raw else {
+            let Some(raw) = pending.take_next() else {
                 break;
             };
-            this.sink.deliver(raw);
+            this.sink.deliver(raw, &mut pending);
+            remaining -= limit - pending.left;
         }
         let mut state = this.state.lock();
         if state.queue.closed() || state.queue.is_empty() {
