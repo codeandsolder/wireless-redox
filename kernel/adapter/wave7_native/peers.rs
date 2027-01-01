@@ -595,7 +595,8 @@ impl Lease<'_> {
             Operation::NewStation(target, peer) if target == self.target => {
                 self.station(peer, true)?
             }
-            Operation::SetStation(target, peer) if target == self.target => {
+            Operation::SetStation(target, mut peer) if target == self.target => {
+                peer.confirm_ap_binding(&self.target)?;
                 self.station(peer, false)?
             }
             Operation::DeleteStation(target, peer) if target == self.target => self.delete(peer)?,

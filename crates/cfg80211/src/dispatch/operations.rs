@@ -190,6 +190,27 @@ pub struct Peer<'a> {
 }
 
 impl Peer<'_> {
+    /// Resolve a `SET_STATION` binding for an AP with no separate VLAN ports.
+    /// Hostapd names the BSS interface even for an untagged station. Consume
+    /// only that confirmation, leaving every other station change to its owner.
+    ///
+    /// # Errors
+    /// A different or inactive interface cannot confirm the current binding.
+    pub fn confirm_ap_binding(&mut self, target: &Target) -> Result<()> {
+        let Some(index) = self.vlan else {
+            return Ok(());
+        };
+        let spec = &target.interface.spec;
+        if spec.role != Role::Ap
+            || target.activation.is_none()
+            || spec.ifindex.is_none_or(|live| live.get() != index)
+        {
+            return Err(Error::UNSUPPORTED);
+        }
+        self.vlan = None;
+        Ok(())
+    }
+
     /// Extract a connection-wide controlled-port change, without silently
     /// accepting any unrelated station mutation.
     ///
@@ -252,6 +273,19 @@ fn station_wme<'a>(attrs: &impl Get<'a>) -> Result<Option<StationWme>> {
         delivery,
         max_service,
     }))
+}
+
+fn station_vlan<'a>(attrs: &impl Get<'a>, command: u8) -> Result<Option<u32>> {
+    // No station owner implements VLAN ID offload. A netdev binding
+    // confirmation must never silently discard a simultaneous VID change.
+    if matches!(
+        command,
+        u::NL80211_CMD_NEW_STATION | u::NL80211_CMD_SET_STATION
+    ) && attrs.attr(u::NL80211_ATTR_VLAN_ID).is_some()
+    {
+        return Err(Error::UNSUPPORTED);
+    }
+    attrs.u32(u::NL80211_ATTR_STA_VLAN)
 }
 
 fn peer<'a>(attrs: &Request<'a, '_>, command: u8, role: Role) -> Result<Peer<'a>> {
@@ -346,7 +380,7 @@ fn peer<'a>(attrs: &Request<'a, '_>, command: u8, role: Role) -> Result<Peer<'a>
             .transpose()?,
         operating_mode: attrs.u8(u::NL80211_ATTR_OPMODE_NOTIF)?,
         wme: station_wme(attrs)?,
-        vlan: attrs.u32(u::NL80211_ATTR_STA_VLAN)?,
+        vlan: station_vlan(attrs, command)?,
         reason: attrs.u16(u::NL80211_ATTR_REASON_CODE)?,
     })
 }

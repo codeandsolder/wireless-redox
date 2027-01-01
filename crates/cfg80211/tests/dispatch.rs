@@ -2486,6 +2486,60 @@ fn station_authorization_is_connection_wide_and_exact() -> TestResult {
 }
 
 #[test]
+fn hostapd_confirms_the_untagged_ap_station_port() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Ap)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    for index_value in [0, 1, 2] {
+        let msg = message(u::NL80211_CMD_SET_STATION, |a| {
+            index(a)?;
+            a.push(u::NL80211_ATTR_MAC, &PEER)?;
+            a.u32(u::NL80211_ATTR_STA_VLAN, index_value)
+        })?;
+        let Operation::SetStation(resolved, mut peer) =
+            checked(prepare(context(), &msg, 0, &registry, &frontend))?.operation
+        else {
+            return Err("set station".into());
+        };
+        assert_eq!(resolved, target);
+        assert_eq!(peer.vlan, Some(index_value));
+        if index_value != 1 {
+            assert_eq!(peer.confirm_ap_binding(&resolved), Err(Error::UNSUPPORTED));
+            assert_eq!(peer.vlan, Some(index_value));
+            continue;
+        }
+        let mut down = resolved;
+        down.activation = None;
+        assert_eq!(peer.confirm_ap_binding(&down), Err(Error::UNSUPPORTED));
+        let mut unbound = resolved;
+        unbound.interface.spec.ifindex = None;
+        assert_eq!(peer.confirm_ap_binding(&unbound), Err(Error::UNSUPPORTED));
+        let mut mixed = peer;
+        let authorized = 1u32 << u::NL80211_STA_FLAG_AUTHORIZED;
+        mixed.flags = Some((authorized, authorized));
+        checked(mixed.confirm_ap_binding(&resolved))?;
+        assert_eq!(checked(mixed.authorization())?, (PEER, true));
+
+        checked(peer.confirm_ap_binding(&resolved))?;
+        assert_eq!(peer.vlan, None);
+        assert_eq!(peer.address, Some(PEER));
+        assert_eq!(peer.flags, None);
+    }
+    let offload = message(u::NL80211_CMD_SET_STATION, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_MAC, &PEER)?;
+        a.u32(u::NL80211_ATTR_STA_VLAN, 1)?;
+        a.u16(u::NL80211_ATTR_VLAN_ID, 5)
+    })?;
+    assert_eq!(
+        error(prepare(context(), &offload, 0, &registry, &frontend)),
+        Some(-95)
+    );
+    Ok(())
+}
+
+#[test]
 fn station_mutation_preserves_wme_and_link_capabilities() -> TestResult {
     use wireless_mac80211::ap::{AccessCategories, power_save::MaxService};
     let mut authority = authority()?;
