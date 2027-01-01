@@ -22,6 +22,19 @@ const TARGET: Target = Target {
 };
 
 #[test]
+fn host_receive_hashing_uses_local_mac_zero() -> Result<(), Error> {
+    let command = Command::default_routing(TARGET)?;
+    assert_eq!(
+        command.bytes(),
+        &[
+            4, 0x60, 0, 0, 20, 0, 100, 0, 42, 0, 0, 0, 2, 1, 2, 3, 4, 5, 0, 0, 19, 0, 0, 0, 3, 0,
+            0, 0,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn create_delete_padding_and_mlo_array() -> Result<(), Error> {
     for enabled in [false, true] {
         let create = Command::create(TARGET, Kind::Tdls, enabled)?;
@@ -95,6 +108,7 @@ fn create_delete_padding_and_mlo_array() -> Result<(), Error> {
             Err(Error::InvalidTarget)
         );
         assert_eq!(Command::delete(bad), Err(Error::InvalidTarget));
+        assert_eq!(Command::default_routing(bad), Err(Error::InvalidTarget));
     }
     Ok(())
 }

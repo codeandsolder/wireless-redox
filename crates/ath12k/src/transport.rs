@@ -5321,7 +5321,7 @@ impl Transport {
                     || matches!(id.get(), 0x49001 | 0x49002 | 0x47002)
                     // Peer parameter selectors must be individually typed;
                     // the target's nominal force-mode command is a stub.
-                    || matches!(id.get(), 0x22001 | smps::PARAM | smps::PEER_PARAM)
+                    || matches!(id.get(), 0x22001 | smps::PARAM)
                     || matches!(
                         id,
                         wmi::MessageId::CAL_VERSION_QUERY

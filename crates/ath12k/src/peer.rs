@@ -181,11 +181,22 @@ pub enum Phase {
     Faulted,
 }
 
+/// Default receive routing published for this peer incarnation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReceiveRoute {
+    /// No default receive route has been published by this owner.
+    Unconfigured,
+    /// Host REO hashing with SW1 as the fallback destination.
+    HostHash,
+}
+
 /// Coherent peer state under the group registry lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Snapshot {
     /// Original committed admission phase.
     pub phase: Phase,
+    /// Published routing, independent of queue and association readiness.
+    pub default_routing: ReceiveRoute,
     /// Firmware association has completed.
     pub associated: bool,
     /// A prepared or published operation or station migration retains the lane.
@@ -268,6 +279,7 @@ struct Link {
     map: Option<PeerMap>,
     phase: Phase,
     delete_ack: bool,
+    default_routing: ReceiveRoute,
     associated: bool,
     sawf_latency: u8,
     sawf_queues: u8,
@@ -315,6 +327,20 @@ impl Link {
         })
     }
 
+    const fn publish(&mut self, next: Phase) {
+        self.phase = next;
+        if let Some(pending) = &mut self.pending {
+            if matches!(pending.operation, Operation::DefaultRouting) {
+                // PEER_SET_PARAM has no reply. Subsequent peer commands
+                // use the same ordered WMI endpoint.
+                self.default_routing = ReceiveRoute::HostHash;
+                self.pending = None;
+            } else {
+                pending.published = true;
+            }
+        }
+    }
+
     fn pending(self, ticket: Ticket) -> Result<Pending, Error> {
         if self.id != ticket.link || self.serial != ticket.serial.get() {
             return Err(Error::WrongOperation);
@@ -342,6 +368,8 @@ impl LatencyRelease<'_> {
 pub enum Operation {
     /// Firmware peer creation.
     Create,
+    /// Select the host receive route before REO queue installation.
+    DefaultRouting,
     /// Firmware association parameters.
     Associate,
     /// Firmware peer deletion.
@@ -372,6 +400,8 @@ pub enum Command<'a> {
         /// Firmware peer classification.
         kind: wmi_peer::Kind,
     },
+    /// Enable host receive hashing on a mapped single-MAC peer.
+    DefaultRouting(LinkId),
     /// Configure an existing link and wait for address-qualified confirmation.
     Associate {
         /// Link whose firmware association is being configured.
@@ -388,7 +418,10 @@ impl Command<'_> {
     #[must_use = "route the command through its owning VIF"]
     pub const fn link(self) -> LinkId {
         match self {
-            Self::Create { link, .. } | Self::Associate { link, .. } | Self::Delete(link) => link,
+            Self::Create { link, .. }
+            | Self::Associate { link, .. }
+            | Self::DefaultRouting(link)
+            | Self::Delete(link) => link,
         }
     }
 }
@@ -444,18 +477,13 @@ impl Prepared {
 pub struct Publication<'a> {
     link: &'a mut Link,
     next: Phase,
-    pending: Pending,
 }
 
 impl Publication<'_> {
     /// Install firmware ownership before the descriptor doorbell. The caller
     /// must keep registry serialization through descriptor publication.
     pub const fn commit(self) {
-        self.link.phase = self.next;
-        self.link.pending = Some(Pending {
-            published: true,
-            ..self.pending
-        });
+        self.link.publish(self.next);
     }
 }
 
@@ -1123,6 +1151,7 @@ impl<'a> Registry<'a> {
             map: None,
             phase: Phase::Reserved,
             delete_ack: false,
+            default_routing: ReceiveRoute::Unconfigured,
             associated: false,
             sawf_latency: 0,
             sawf_queues: 0,
@@ -1165,6 +1194,42 @@ impl<'a> Registry<'a> {
             .copy_from_slice(bytes);
         self.link_mut(id)?.prepare(
             Operation::Create,
+            bytes.len(),
+            AssociationDependencies::default(),
+        )
+    }
+
+    fn check_default_routing(&self, id: LinkId) -> Result<&Link, Error> {
+        let link = self.link(id)?;
+        let station = self.station(link.station)?;
+        if station.migration.is_some() {
+            return Err(Error::Busy);
+        }
+        if station.deleting
+            || !matches!(station.mode, Mode::Single)
+            || link.spec.pdev != 0
+            || link.phase != Phase::Mapped
+            || link.map.is_none()
+            || link.associated
+            || link.default_routing != ReceiveRoute::Unconfigured
+        {
+            return Err(Error::WrongPhase);
+        }
+        Ok(link)
+    }
+
+    fn prepare_default_routing(&mut self, id: LinkId, dst: &mut [u8]) -> Result<Prepared, Error> {
+        let link = self.check_default_routing(id)?;
+        if link.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        let command = wmi_peer::Command::default_routing(link.target())?;
+        let bytes = command.bytes();
+        dst.get_mut(..bytes.len())
+            .ok_or(wmi_assoc::Error::Buffer)?
+            .copy_from_slice(bytes);
+        self.link_mut(id)?.prepare(
+            Operation::DefaultRouting,
             bytes.len(),
             AssociationDependencies::default(),
         )
@@ -1355,6 +1420,7 @@ impl<'a> Registry<'a> {
     pub fn prepare(&mut self, command: Command<'_>, dst: &mut [u8]) -> Result<Prepared, Error> {
         match command {
             Command::Create { link, kind } => self.prepare_create(link, kind, dst),
+            Command::DefaultRouting(link) => self.prepare_default_routing(link, dst),
             Command::Associate { link, parameters } => {
                 self.prepare_associate(link, parameters, dst)
             }
@@ -1382,6 +1448,10 @@ impl<'a> Registry<'a> {
                 }
                 Ok(Phase::Creating)
             }
+            (Phase::Mapped, Operation::DefaultRouting) => {
+                self.check_default_routing(ticket.link)?;
+                Ok(Phase::Mapped)
+            }
             (Phase::Mapped | Phase::Live, Operation::Associate) => {
                 self.validate_association_dependencies(link, link.pending(ticket)?)?;
                 Ok(link.phase)
@@ -1397,14 +1467,12 @@ impl<'a> Registry<'a> {
     pub(crate) const fn commit_prevalidated(&mut self, ticket: Ticket, publish: bool) {
         if let Some(link) = self.links[index(ticket.link.slot)].0.as_mut() {
             if publish {
-                link.phase = match ticket.operation {
+                let next = match ticket.operation {
                     Operation::Create => Phase::Creating,
-                    Operation::Associate => link.phase,
+                    Operation::Associate | Operation::DefaultRouting => link.phase,
                     Operation::Delete => Phase::Deleting,
                 };
-                if let Some(pending) = &mut link.pending {
-                    pending.published = true;
-                }
+                link.publish(next);
             } else {
                 link.pending = None;
             }
@@ -1418,11 +1486,9 @@ impl<'a> Registry<'a> {
     /// Stale target, duplicate or wrong-phase publication.
     pub fn publication(&mut self, ticket: Ticket) -> Result<Publication<'_>, Error> {
         let next = self.validate_publication(ticket)?;
-        let pending = self.link(ticket.link)?.pending(ticket)?;
         Ok(Publication {
             link: self.link_mut(ticket.link)?,
             next,
-            pending,
         })
     }
 
@@ -1457,6 +1523,7 @@ impl<'a> Registry<'a> {
         let migrating = self.station(link.station)?.migration.is_some();
         Ok(Snapshot {
             phase: link.phase,
+            default_routing: link.default_routing,
             associated: link.associated,
             busy: migrating || link.pending.is_some(),
             awaiting: link

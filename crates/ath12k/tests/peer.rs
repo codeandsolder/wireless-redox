@@ -400,6 +400,63 @@ fn create_requires_publication_and_exact_reservation() -> Result<(), Error> {
 }
 
 #[test]
+fn default_route_follows_map_and_completes_at_publication() -> Result<(), Error> {
+    use wireless_ath12k::peer::{Command, Operation, ReceiveRoute};
+    with_registry(|table| {
+        let a = spec(0, A);
+        let link = table.reserve_single(a)?.link();
+        let command = Command::DefaultRouting(link);
+        let mut bytes = [0; 28];
+        assert_eq!(
+            table.prepare(command, &mut bytes).err(),
+            Some(Error::WrongPhase)
+        );
+        let create = table
+            .prepare_create(link, Kind::Default, &mut [0; 36])?
+            .ticket();
+        table.publication(create)?.commit();
+        assert_eq!(
+            table.prepare(command, &mut bytes).err(),
+            Some(Error::WrongPhase)
+        );
+        table.map_link(0, boot(0), map(a, 42))?;
+        assert!(table.prepare(command, &mut bytes[..27]).is_err());
+        let first = table.prepare(command, &mut bytes)?;
+        assert_eq!(first.bytes(), 28);
+        assert_eq!(&bytes[12..18], &A);
+        assert_eq!(first.ticket().operation(), Operation::DefaultRouting);
+        assert_eq!(table.prepare(command, &mut bytes).err(), Some(Error::Busy));
+        {
+            let _failed_stage = table.publication(first.ticket())?;
+        }
+        table.cancel(first.ticket())?;
+        assert_eq!(
+            table.snapshot(link)?.default_routing,
+            ReceiveRoute::Unconfigured
+        );
+        let second = table.prepare(command, &mut bytes)?.ticket();
+        assert_eq!(
+            table.publication(first.ticket()).err(),
+            Some(Error::WrongOperation)
+        );
+        table.publication(second)?.commit();
+        let state = table.snapshot(link)?;
+        assert_eq!(state.phase, Phase::Mapped);
+        assert_eq!(state.default_routing, ReceiveRoute::HostHash);
+        assert!(!state.busy && !state.associated);
+        assert_eq!(state.awaiting, None);
+        assert_eq!(table.timeout(second), Err(Error::WrongOperation));
+        assert_eq!(
+            table.prepare(command, &mut bytes).err(),
+            Some(Error::WrongPhase)
+        );
+        assert_eq!(table.resolve(origin(a), 42), Err(Error::WrongPhase));
+        table.begin_delete(link)?;
+        Ok(())
+    })
+}
+
+#[test]
 fn delete_requires_both_events_in_either_order() -> Result<(), Error> {
     for ack_first in [false, true] {
         with_registry(|table| {

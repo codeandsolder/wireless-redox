@@ -62,6 +62,15 @@ fn fixture(peers: &mut Registry<'_>) -> Result<Fixture, String> {
     check(transport.published(reservation, Some(peers)))?;
     regulatory_fixture::credits(&mut transport, endpoint, credits)?;
     check(transport.receive(PIPE.boot, 5, &peer_map(vif, 11, ADDRESS)?, Some(peers)))?;
+    let route =
+        check(transport.prepare_peer(peers, peer::Command::DefaultRouting(link), &mut [0; 28]))?;
+    let reservation = route.into_reservation();
+    let credits = reservation.credits();
+    check(transport.published(reservation, Some(peers)))?;
+    let state = check(peers.snapshot(link))?;
+    assert_eq!(state.default_routing, peer::ReceiveRoute::HostHash);
+    assert!(!state.busy && state.awaiting.is_none());
+    regulatory_fixture::credits(&mut transport, endpoint, credits)?;
     check(peers.activate(link))?;
     Ok(Fixture {
         transport,
