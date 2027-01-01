@@ -7,7 +7,7 @@
 //! Only MPDU-start metadata from the first buffer and MSDU-end metadata
 //! from the completed terminal buffer are valid (Wave 7 patch 737).
 
-use wireless_ieee80211::phy::{Bandwidth, Rate, ShortGi};
+use wireless_ieee80211::phy::{Bandwidth, Guard, Rate, ShortGi};
 
 use crate::{legacy_data_bitrate, rx_msdu::End};
 
@@ -277,13 +277,34 @@ impl RateSample {
         ((self.0 >> 24) & 127).count_ones()
     }
 
+    /// MCS and guard interval from a compact HE20 single-user report.
+    /// `info12` has no DCM or RU indication and only qualifies its spatial
+    /// stream bitmap for downlink MU-MIMO reception.
+    #[must_use = "retain only observed HE receive PHY fields"]
+    pub const fn he20_mcs_gi(self) -> Option<(u8, Guard)> {
+        let mcs = self.mcs();
+        if self.packet_type() != 4 || self.bandwidth() != 0 || self.reception() != 0 || mcs > 11 {
+            return None;
+        }
+        let gi = match self.guard_interval() {
+            0 => Guard::Ns800,
+            2 => Guard::Ns1600,
+            3 => Guard::Ns3200,
+            _ => return None,
+        };
+        Some((mcs, gi))
+    }
+
+    const fn reception(self) -> u8 {
+        ((self.0 >> 21) & 7) as u8
+    }
+
     /// Nominal PHY bitrate in 100-kbit/s units for qualified legacy or
     /// single-user HT/VHT metadata. Compact metadata does not qualify HE
     /// or EHT rates that depend on RU, puncturing or DCM information.
     #[must_use = "omit rates without a qualified PHY format"]
     pub fn bitrate(self) -> Option<u32> {
-        // The RX MSDU-end reception-type selector is zero for SU.
-        if self.0 == 0 || (self.0 >> 21) & 7 != 0 {
+        if self.0 == 0 || self.reception() != 0 {
             return None;
         }
         let mcs = self.mcs();

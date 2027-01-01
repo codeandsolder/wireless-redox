@@ -27,7 +27,7 @@ pub use mlme::{
 };
 
 mod station_rate;
-pub use station_rate::with_observed_rate;
+pub use station_rate::{with_he_mcs_gi, with_observed_rate};
 
 mod regulatory;
 pub use regulatory::{

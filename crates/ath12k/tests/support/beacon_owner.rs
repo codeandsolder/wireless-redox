@@ -17,9 +17,12 @@ const HEAD: [u8; 36] = [
     0, 0, 0, 0, 0, 100, 0, 0, 0,
 ];
 
+pub fn frame() -> Result<BeaconTemplate<'static>, String> {
+    check(BeaconTemplate::new(&HEAD, &[0, 3, 97, 112, 49]))
+}
+
 fn template(target: VifTarget) -> Result<Template<'static>, String> {
-    let frame = check(BeaconTemplate::new(&HEAD, &[0, 3, 97, 112, 49]))?;
-    check(Template::new(target, frame, &[5, 4, 0, 2, 0, 0]))
+    check(Template::new(target, frame()?, &[5, 4, 0, 2, 0, 0]))
 }
 
 pub fn publish_fixture(transport: &mut Transport, target: VifTarget) -> Result<(), String> {

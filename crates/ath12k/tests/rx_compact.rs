@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use wireless_ath12k::rx_compact::{DESCRIPTOR_BYTES, Error, Metadata};
+use wireless_ath12k::rx_compact::{DESCRIPTOR_BYTES, Error, Metadata, RateSample};
+use wireless_ieee80211::phy::Guard;
 
-fn rx_rate(word: u32) -> Result<Option<u32>, Error> {
+fn rate_sample(word: u32) -> Result<RateSample, Error> {
     let first = [0; DESCRIPTOR_BYTES];
     let mut last = first;
     last[24..28].copy_from_slice(&word.to_le_bytes());
     last[47] = 128; // completed MSDU
-    Ok(Metadata::decode(&first, &last)?
-        .msdu
-        .rate_sample()
-        .bitrate())
+    Ok(Metadata::decode(&first, &last)?.msdu.rate_sample())
 }
 
 #[test]
 fn only_qualified_compact_rates_are_reported() {
+    let rx_rate = |word| rate_sample(word).map(RateSample::bitrate);
     assert_eq!(rx_rate(0), Ok(None));
     assert_eq!(rx_rate(0x28 | (3 << 14)), Ok(Some(60))); // OFDM 6 Mbps
     assert_eq!(rx_rate(0x28 | (1 << 8) | (5 << 14)), Ok(Some(55))); // Short CCK 5.5 Mbps
@@ -27,6 +26,33 @@ fn only_qualified_compact_rates_are_reported() {
     assert_eq!(rx_rate(vht), Ok(Some(8667))); // VHT80, MCS 9, 2 NSS, SGI
     let he = (4 << 8) | (7 << 14) | (3 << 24);
     assert_eq!(rx_rate(he), Ok(None)); // Missing RU/DCM information
+}
+
+#[test]
+fn compact_he20_reports_only_observed_single_user_mcs_and_guard() -> Result<(), Error> {
+    let he = 4 << 8;
+    for (sgi, mcs, guard) in [
+        (0u8, 0u8, Guard::Ns800),
+        (2, 7, Guard::Ns1600),
+        (3, 11, Guard::Ns3200),
+    ] {
+        // Even a populated bitmap is unqualified as single-user NSS.
+        let word = he | (u32::from(sgi) << 12) | (u32::from(mcs) << 14) | (3 << 24);
+        let sample = rate_sample(word)?;
+        assert_eq!(sample.he20_mcs_gi(), Some((mcs, guard)));
+        assert_eq!(sample.bitrate(), None);
+    }
+    for word in [
+        0,
+        6 << 8,
+        he | (12 << 14),
+        he | (1 << 12),
+        he | (1 << 18),
+        he | (5 << 21),
+    ] {
+        assert_eq!(rate_sample(word)?.he20_mcs_gi(), None);
+    }
+    Ok(())
 }
 
 #[test]

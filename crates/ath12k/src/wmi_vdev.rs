@@ -245,6 +245,14 @@ pub struct Channel {
 }
 
 impl Channel {
+    pub(crate) fn supports_native_he_block_ack(self) -> bool {
+        // MODE_11AX_HE20_2G in the stock WMI enum.
+        self.mode == 21
+            && self.primary_mhz == self.center_mhz
+            && (2412..=2472).contains(&self.primary_mhz)
+            && (self.primary_mhz - 2412).is_multiple_of(5)
+    }
+
     fn record(self) -> Result<[u32; 7], Error> {
         const FLAGS: u32 = (1 << 6)
             | (1 << 7)
@@ -553,6 +561,8 @@ pub enum Parameter {
     TxEncap(DataFormat),
     /// RX decapsulation format.
     RxDecap(DataFormat),
+    /// Select the firmware's 256 MPDU block-ack mode for HE AP operation.
+    HeBlockAck,
 }
 
 impl Parameter {
@@ -562,6 +572,8 @@ impl Parameter {
             Self::SpatialStreams(value) => (34, value.get() as u32),
             Self::TxEncap(format) => (48, format as u32),
             Self::RxDecap(format) => (91, format as u32),
+            // WMI_VDEV_PARAM_BA_MODE, WMI_BA_MODE_BUFFER_SIZE_256.
+            Self::HeBlockAck => (0x7e, 3),
         }
     }
 }

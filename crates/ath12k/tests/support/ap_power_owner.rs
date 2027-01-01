@@ -5,21 +5,191 @@ use super::{
     radio_initialized_with_plan, regulatory_fixture, vdev_create, vdev_packet, vdev_response,
     vdev_runtime_from, vdev_runtime_unprogrammed, vdev_start, wmi_fixture,
 };
+use core::num::{NonZeroU8, NonZeroU64};
 use wireless_ath12k::{
+    ap_control::{self, Step, Transaction},
     ce_hw::Chip,
     ce_owner::{IoError, OwnerSlot, Tx},
     htc::Endpoint,
     regulatory,
     regulatory_policy::Policy,
-    transport::{ApPowerStep, Error, Radio, TpcSample, Transport, VifTarget},
+    transport::{ApPowerStep, Error, Inbound, Radio, TpcSample, Transport, VdevFrame, VifTarget},
     vdev,
     wmi::{MessageId, Tag},
     wmi_init::{Decap, MemoryProfile},
     wmi_regulatory::{self, ChannelList, ScanChannel},
     wmi_tpc::{self, RequestType},
-    wmi_vdev::Start,
+    wmi_vdev::{Parameter, SetParam, Start},
 };
 use wireless_ieee80211::channel::{Band, Channel};
+use wireless_mac80211::ap::{
+    BeaconOwner, BeaconTemplate, GroupOwner,
+    lifecycle::{AccessPoint, ApLink, Configuration, LinkId, Role},
+};
+
+const HE20_2G: u8 = 21;
+const HT20_2G: u8 = 5;
+const TIM: &[u8] = &[5, 4, 0, 2, 0, 0];
+type Link = ApLink<(), BeaconTemplate<'static>>;
+
+fn publish_ap_step(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    tx: &mut Transaction,
+    link: &mut Link,
+    frame: VdevFrame,
+) -> Result<(), String> {
+    let ticket = frame.ticket();
+    check(tx.prepared(ticket))?;
+    let reservation = frame.into_reservation();
+    let credits = reservation.credits();
+    check(transport.published(reservation, None))?;
+    check(tx.published(link, ticket))?;
+    assert!(!link.data_allowed());
+    regulatory_fixture::credits(transport, endpoint, credits)
+}
+
+const fn ba_command(target: VifTarget) -> vdev::Command<'static> {
+    vdev::Command::SetParam(SetParam {
+        target,
+        parameter: Parameter::HeBlockAck,
+    })
+}
+
+fn start_through_up(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    target: VifTarget,
+    link: &mut Link,
+    mode: u8,
+) -> Result<Transaction, String> {
+    let shared = check(link.start(Configuration {
+        channel: (),
+        template: beacon_owner::frame()?,
+        dtim_period: NonZeroU8::new(2).ok_or("period")?,
+        beacon_owner: BeaconOwner::Firmware,
+        group_owner: GroupOwner::Firmware,
+    }))?;
+    let mut tx = check(Transaction::new(target, link, shared))?;
+    let mut start = start_2ghz(target)?;
+    start.channel.mode = mode;
+    let ready = transport.radio_ready().ok_or("ready")?;
+    check(tx.configure_native_start(&ready, start.profile()))?;
+    assert_eq!(
+        transport.prepare_vdev(ba_command(target), None).err(),
+        Some(Error::Vdev(vdev::Error::WrongPhase))
+    );
+    let command = check(tx.command(link, Some(start), TIM))?;
+    let frame = check(transport.prepare_vdev(command, None))?;
+    publish_ap_step(transport, endpoint, &mut tx, link, frame)?;
+    let started = vdev_response(
+        endpoint,
+        MessageId::VDEV_STARTED,
+        40,
+        &[
+            target.vdev,
+            0,
+            0,
+            0,
+            3,
+            0,
+            target.radio.firmware_pdev,
+            2,
+            1,
+            20,
+        ],
+    )?;
+    let Inbound::Vdev { receipt, .. } = check(transport.receive(PIPE.boot, 2, &started, None))?
+    else {
+        return Err("start receipt".into());
+    };
+    check(tx.receive(receipt))?;
+    let command = check(tx.command(link, None, TIM))?;
+    let frame = check(transport.prepare_vdev(command, None))?;
+    publish_ap_step(transport, endpoint, &mut tx, link, frame)?;
+    assert_eq!(
+        transport.prepare_vdev(ba_command(target), None).err(),
+        Some(Error::Vdev(vdev::Error::WrongPhase))
+    );
+    let command = check(tx.command(link, None, TIM))?;
+    let frame = check(transport.prepare_vdev(command, None))?;
+    publish_ap_step(transport, endpoint, &mut tx, link, frame)?;
+    Ok(tx)
+}
+
+#[test]
+fn native_he_ba_is_not_available_on_the_external_radio() -> Result<(), String> {
+    let (mut transport, _) = vdev_runtime_unprogrammed()?;
+    let target = check(transport.allocate_vdev())?;
+    assert_eq!(
+        transport.prepare_vdev(ba_command(target), None).err(),
+        Some(Error::WrongRadioPlan)
+    );
+    Ok(())
+}
+
+#[test]
+fn native_he20_ap_applies_stock_ba_mode_after_up_before_data() -> Result<(), String> {
+    for mode in [HE20_2G, HT20_2G] {
+        let (mut transport, endpoint) = integrated_runtime()?;
+        let target = check(transport.allocate_vdev())?;
+        program_2ghz(&mut transport, endpoint, target.radio)?;
+        let create = check(transport.prepare_vdev(vdev_create(target), None))?;
+        check(transport.published(create.into_reservation(), None))?;
+        let mut ap = check(AccessPoint::new(
+            NonZeroU64::MIN,
+            Role::Ap,
+            [None; 1],
+            vec![None],
+        ))?;
+        let id = check(ap.add_link(LinkId::LEGACY))?;
+        let link = check(ap.link_mut(id))?;
+        let mut tx = start_through_up(&mut transport, endpoint, target, link, mode)?;
+
+        if mode == HE20_2G {
+            assert_eq!(tx.step(), Step::HeBlockAck);
+            assert!(matches!(tx.complete(link), Err(ap_control::Error::Busy)));
+            let command = check(tx.command(link, None, TIM))?;
+            assert_eq!(command, ba_command(target));
+            let frame = check(transport.prepare_vdev(command, None))?;
+            let expected = [0x5008_u32, 0x005f_000c, target.vdev, 0x7e, 3];
+            assert!(
+                frame.bytes()[8..]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes)
+                    .eq(expected)
+            );
+            assert_eq!(
+                transport.prepare(endpoint, &frame.bytes()[8..]).err(),
+                Some(Error::ControlState)
+            );
+            let ticket = frame.ticket();
+            check(tx.prepared(ticket))?;
+            check(transport.cancel(frame.into_reservation(), None))?;
+            check(tx.cancelled(ticket))?;
+            assert_eq!(tx.step(), Step::HeBlockAck);
+            let frame = check(transport.prepare_vdev(command, None))?;
+            publish_ap_step(&mut transport, endpoint, &mut tx, link, frame)?;
+        }
+        assert_eq!(tx.step(), Step::Complete);
+        assert_eq!(
+            check(transport.vdev_snapshot(target))?
+                .parameters
+                .contains(Parameter::HeBlockAck),
+            mode == HE20_2G
+        );
+        assert_eq!(
+            transport.prepare_vdev(ba_command(target), None).err(),
+            Some(Error::Vdev(vdev::Error::WrongPhase))
+        );
+        check(tx.complete(link))?;
+        assert!(link.data_allowed());
+    }
+    Ok(())
+}
 
 #[test]
 fn native_ap_power_uses_original_wmi_credits_and_program() -> Result<(), String> {

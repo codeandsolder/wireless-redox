@@ -4,11 +4,39 @@
 
 use super::{Capability, LinkRate};
 use crate::nl80211::uapi as u;
-use wireless_ieee80211::phy::{Bandwidth, Ru};
+use wireless_ieee80211::phy::{Bandwidth, Guard, Ru};
 use wireless_mac80211::rate_quality::{Allocation, Format, Index, Mode, Phy, Rate};
 
 type Field = (u16, Option<u8>);
 const ABSENT: Field = (0, None);
+
+/// Report the individually observed HE MCS and guard interval when the
+/// hardware provides insufficient evidence for a complete rate.
+pub fn with_he_mcs_gi<R>(mcs: u8, gi: Guard, consume: impl FnOnce(Option<LinkRate<'_>>) -> R) -> R {
+    if mcs > 11 {
+        return consume(None);
+    }
+    let mcs = [mcs];
+    let guard = [match gi {
+        Guard::Ns800 => 0,
+        Guard::Ns1600 => 1,
+        Guard::Ns3200 => 2,
+    }];
+    let fields = [
+        Capability {
+            kind: u::NL80211_RATE_INFO_HE_MCS,
+            bytes: &mcs,
+        },
+        Capability {
+            kind: u::NL80211_RATE_INFO_HE_GI,
+            bytes: &guard,
+        },
+    ];
+    consume(Some(LinkRate {
+        bitrate: None,
+        fields: &fields,
+    }))
+}
 
 /// Project an original normalized rate into the station report without
 /// inventing a bitrate, guard interval, or allocation.
