@@ -518,6 +518,17 @@ pub enum BindingPhase {
     Quarantined,
 }
 
+/// Result of inspecting one original Linux platform device under its own lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeState {
+    /// Linux may still be completing a probe or removal.
+    Busy,
+    /// The driver core committed this member and installed its private data.
+    Bound,
+    /// The original driver or its private data is absent.
+    Detached,
+}
+
 /// The exact callback inventory remains valid even after assembly is consumed.
 #[derive(Clone, Debug)]
 pub struct Bindings {
@@ -593,6 +604,32 @@ impl Bindings {
         self.topology
             .slot(binding.node)
             .is_some_and(|slot| self.slots[slot] == Some(binding))
+    }
+
+    /// Check every original device before exposing a collected group.
+    /// A busy driver core defers the whole group. Recheck all slots on
+    /// the next pass, even those which were previously bound.
+    ///
+    /// # Errors
+    /// Startup is no longer pending or a device lost its original binding.
+    pub fn probes_complete(
+        &self,
+        mut inspect: impl FnMut(usize) -> ProbeState,
+    ) -> Result<bool, Error> {
+        if self.phase != BindingPhase::Starting {
+            return Err(Error::Closed);
+        }
+        let mut complete = true;
+        for (slot, binding) in self.slots.iter().enumerate() {
+            if binding.is_some() {
+                match inspect(slot) {
+                    ProbeState::Busy => complete = false,
+                    ProbeState::Bound => (),
+                    ProbeState::Detached => return Err(Error::MissingOwner),
+                }
+            }
+        }
+        Ok(complete)
     }
 
     /// Complete startup, only if not already invalidated.
