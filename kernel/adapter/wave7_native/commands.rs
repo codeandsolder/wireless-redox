@@ -279,6 +279,12 @@ pub(crate) struct Work {
     staged: Option<ChannelDef>,
 }
 
+enum Prepared {
+    Start,
+    Update,
+    Stop,
+}
+
 impl Work {
     pub(super) fn reserve(device: &mut Device, request: Request<RequestBuffer>) -> DResult<Self> {
         if device.ap_pending.is_some() {
@@ -533,7 +539,7 @@ impl Work {
     }
 
     #[inline(never)]
-    fn prepare(&self, command: Command<'_>) -> DResult<Response> {
+    fn prepare(&self, command: Command<'_>) -> DResult<Prepared> {
         match command {
             Command::Start(start) => {
                 let mut start = *start;
@@ -568,6 +574,7 @@ impl Work {
                         )
                         .map_err(rejected)
                 })?;
+                Ok(Prepared::Start)
             }
             Command::Update(beacon) => {
                 self.step(|_, device, _| {
@@ -585,31 +592,40 @@ impl Work {
                         .update(*beacon)
                         .map_err(rejected)
                 })?;
+                Ok(Prepared::Update)
             }
-            Command::Stop => {
-                if let Err(error) = self.stop() {
-                    // Never reopen a partially closed or unconfirmed BSS.
-                    self.member.fail();
-                    return Err(error);
-                }
-            }
+            Command::Stop => Ok(Prepared::Stop),
         }
-        let started = matches!(command, Command::Start(_));
-        self.drive(|| self.advance(started))?;
-        if started {
-            self.sample_tpc();
-        }
-        Ok(Response::Ack)
+    }
+
+    // Drop the parser and the decoded beacon frame before a peer/key
+    // drain on STOP, WMI mapping or a synchronous cancellation.
+    #[inline(never)]
+    fn prepare_request(&self) -> DResult<Prepared> {
+        let mut scratch = Scratch::new().map_err(platform)?;
+        let mut decode = Decode {
+            limits: Device::ap_limits(),
+            index: scratch.index_mut(),
+        };
+        self.request
+            .with_command(&mut decode, |command| self.prepare(command))
     }
 
     pub(super) fn execute(self) -> Completion {
-        let result = Scratch::new().map_err(platform).and_then(|mut scratch| {
-            let mut decode = Decode {
-                limits: Device::ap_limits(),
-                index: scratch.index_mut(),
-            };
-            self.request
-                .with_command(&mut decode, |command| self.prepare(command))
+        let result = self.prepare_request().and_then(|prepared| {
+            if matches!(prepared, Prepared::Stop)
+                && let Err(error) = self.stop()
+            {
+                // Never reopen a partially closed or unconfirmed BSS.
+                self.member.fail();
+                return Err(error);
+            }
+            let started = matches!(prepared, Prepared::Start);
+            self.drive(|| self.advance(started))?;
+            if started {
+                self.sample_tpc();
+            }
+            Ok(Response::Ack)
         });
         Completion::Ap(self.request.target(), result)
     }

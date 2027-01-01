@@ -8,7 +8,11 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
-    ce_hw::Chip, ce_irq::Io, dp_hw::MsiVectors, dp_service::GROUPS, transport::BootIdentity,
+    ce_hw::Chip,
+    ce_irq::Io,
+    dp_hw::MsiVectors,
+    dp_service::{GROUPS, Group, Work},
+    transport::BootIdentity,
 };
 
 const COUNT: usize = GROUPS as usize;
@@ -151,6 +155,26 @@ impl Inventory {
     /// Iterate each physical registered line once.
     pub fn lines(&self) -> impl Iterator<Item = NonZeroU32> + '_ {
         self.lines.iter().flatten().map(|line| line.irq)
+    }
+
+    /// Dedicated IPQ5332 transmit or receive ring served by this IRQ.
+    /// A refill follows its receive ring. Mixed service groups, monitor
+    /// lines and the QCN6432 MSI domain have no dedicated direct role.
+    #[must_use = "route the dedicated TX or REO destination ring served by this IRQ"]
+    pub fn dedicated_direct_ring(&self, irq: NonZeroU32) -> Option<Work> {
+        let groups = self.groups(irq)?;
+        if self.chip != Chip::Ipq5332 || !groups.is_power_of_two() {
+            return None;
+        }
+        let index = u8::try_from(groups.trailing_zeros()).ok()?;
+        let mut work = Group::new(self.chip, index)
+            .ok()?
+            .work()
+            .filter(|item| *item != Work::Refill);
+        match (work.next(), work.next()) {
+            (Some(ring @ (Work::Tx(_) | Work::ReoDestination(_))), None) => Some(ring),
+            _ => None,
+        }
     }
 
     /// Bit mask of logical groups attached to the supplied physical IRQ.

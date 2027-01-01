@@ -6,7 +6,7 @@ use wireless_ath12k::{
     ce_irq::Io,
     dp_hw::MsiVectors,
     dp_irq::{Batch, Direct, Disposition, Error, Gate, Inventory, Next, Queued, Running},
-    dp_service::GROUPS,
+    dp_service::{GROUPS, Work},
     srng_hw::Msi,
     transport::BootIdentity,
 };
@@ -88,6 +88,34 @@ fn begin(gate: &mut Gate, batch: &mut Batch, group: u8) -> Result<Running, Strin
 }
 
 #[test]
+fn dedicated_direct_rings_follow_resources_across_irq_renumbering() -> Result<(), String> {
+    let mut lines = direct()?;
+    lines.tx.swap(0, 3);
+    lines.reo.reverse();
+    let inventory = check(Inventory::direct(lines))?;
+    for (index, irq) in (0u8..3).zip(lines.tx) {
+        assert_eq!(inventory.dedicated_direct_ring(irq), Some(Work::Tx(index)));
+    }
+    for (index, irq) in (0u8..4).zip(lines.reo) {
+        assert_eq!(
+            inventory.dedicated_direct_ring(irq),
+            Some(Work::ReoDestination(index))
+        );
+    }
+    for irq in [
+        lines.tx[3],
+        lines.exception,
+        lines.status,
+        lines.rx_release,
+        lines.monitor,
+        nz(991)?,
+    ] {
+        assert_eq!(inventory.dedicated_direct_ring(irq), None);
+    }
+    Ok(())
+}
+
+#[test]
 fn direct_group_masks_all_four_lines_exactly_once_and_coalesces_irqs() -> Result<(), String> {
     let lines = direct()?;
     let inventory = check(Inventory::direct(lines))?;
@@ -151,6 +179,11 @@ fn every_msi_vector_count_matches_hardware_modulo_group_mapping() -> Result<(), 
         let vectors = (100..100 + count).map(nz).collect::<Result<Vec<_>, _>>()?;
         let msi = messages(count)?;
         let inventory = check(Inventory::hybrid(&msi, &vectors))?;
+        assert!(
+            inventory
+                .lines()
+                .all(|irq| inventory.dedicated_direct_ring(irq).is_none())
+        );
         assert_eq!(
             inventory.lines().count(),
             usize::try_from(count.min(u32::from(GROUPS))).map_err(|error| error.to_string())?

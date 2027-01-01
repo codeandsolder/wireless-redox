@@ -165,9 +165,9 @@ impl Bss {
         registry: &Registry<'_, I>,
         associations: usize,
     ) -> Outcome<Progress> {
-        let binding = self.vdev.binding();
         if self.ap.is_some() {
-            binding
+            self.vdev
+                .binding()
                 .configured(runtime, registry)
                 .map_err(Failure::Kernel)?;
             return Ok(Progress::Ready);
@@ -177,14 +177,26 @@ impl Bss {
             .advance(runtime, registry)
             .map_err(Failure::Kernel)?
         {
-            data_vdev::Progress::Again => return Ok(Progress::Again),
-            data_vdev::Progress::Wait { retry_ms } => return Ok(Progress::Wait { retry_ms }),
+            data_vdev::Progress::Again => Ok(Progress::Again),
+            data_vdev::Progress::Wait { retry_ms } => Ok(Progress::Wait { retry_ms }),
             data_vdev::Progress::Response { deadline_ms } => {
-                return Ok(Progress::Response { deadline_ms });
+                Ok(Progress::Response { deadline_ms })
             }
-            data_vdev::Progress::Configured => (),
-            _ => return Err(Failure::Kernel(EBUSY)),
+            data_vdev::Progress::Configured => self.provision_local(runtime, registry, associations),
+            _ => Err(Failure::Kernel(EBUSY)),
         }
+    }
+
+    // Keep the self-peer allocation and AP construction frames off every
+    // VDEV setup, publication and mapping rollback path.
+    #[inline(never)]
+    fn provision_local<P: htc::Protocol, I: ProfileSource>(
+        &mut self,
+        runtime: &mut Runtime<'_, P>,
+        registry: &Registry<'_, I>,
+        associations: usize,
+    ) -> Outcome<Progress> {
+        let binding = self.vdev.binding();
         let Some(local) = self.local.as_deref_mut() else {
             self.local = Some(
                 data_peer::Owner::reserve(
