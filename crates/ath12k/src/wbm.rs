@@ -7,8 +7,11 @@
 //! classification follows Wave 7 patch 752. Hardware-returned virtual
 //! addresses are numeric identities, never dereferenced here.
 
+use core::num::NonZeroU16;
+
 use crate::{
     cookie::{self, Cookie, Directory, Reference},
+    legacy_data_bitrate,
     transport::BootIdentity,
 };
 
@@ -252,6 +255,24 @@ impl Completion {
     #[must_use = "expose hardware error separately from release classification"]
     pub const fn internal_error(self) -> bool {
         self.words[2] & (1 << 31) != 0
+    }
+
+    /// Nominal rate in 100-kbit/s units from an acknowledged legacy frame.
+    /// TQM completion has no spatial-stream count for HT and newer modes.
+    #[must_use = "use only a validated legacy rate from a real completion"]
+    pub fn legacy_ack_bitrate(self) -> Option<NonZeroU16> {
+        if self.internal_error() || self.release() != Some(Release::Tqm { reason: 0 }) {
+            return None;
+        }
+        let status = self.tqm()?;
+        if !status.details_valid {
+            return None;
+        }
+        let rate = status.rate?;
+        if rate.bandwidth != 0 || rate.ofdma {
+            return None;
+        }
+        legacy_data_bitrate(rate.packet_type, rate.mcs)
     }
 
     /// Decode the TQM-specific overlay when applicable.

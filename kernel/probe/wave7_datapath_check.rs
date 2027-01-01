@@ -165,10 +165,7 @@ static WAVE_COMPLETE: fn(
     &mut wireless_core::Radio<HostSkb>,
     &wave::status::Queue,
     u64,
-) -> core::result::Result<
-    (HostSkb, wireless_mac80211::runtime::tx::Terminal, bool),
-    wave::Failure,
-> = wave::Terminal::join;
+) -> core::result::Result<wave::status::Joined, wave::Failure> = wave::Terminal::join;
 
 // Retained only to monomorphize the real process-context RX handoff.
 struct WaveEndpoint;
@@ -287,11 +284,8 @@ static WAVE_STATUS_COMPLETE: fn(
     &dyn wave::status::Accounting,
     HostSkb,
     wireless_mac80211::runtime::tx::Terminal,
-    bool,
-) -> core::result::Result<
-    Option<HostSkb>,
-    (HostSkb, wireless_mac80211::runtime::tx::Terminal, bool),
-> = wave::status::complete;
+    wave::status::TxOutcome,
+) -> core::result::Result<Option<HostSkb>, wave::status::Joined> = wave::status::complete;
 
 #[used]
 static WAVE_CLOSE: fn(
@@ -341,7 +335,7 @@ impl wave::status::Accounting for ProbeAccounting {
         route: wireless_mac80211::runtime::tx::Route<wireless_mac80211::runtime::tx::Source>,
         bytes: u32,
         published: bool,
-        _acked: bool,
+        _outcome: wave::status::TxOutcome,
     ) -> bool {
         if route != self.route {
             return false;

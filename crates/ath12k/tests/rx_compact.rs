@@ -1,6 +1,34 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use wireless_ath12k::rx_compact::{DESCRIPTOR_BYTES, Error, Metadata};
 
+fn rx_rate(word: u32) -> Result<Option<u32>, Error> {
+    let first = [0; DESCRIPTOR_BYTES];
+    let mut last = first;
+    last[24..28].copy_from_slice(&word.to_le_bytes());
+    last[47] = 128; // completed MSDU
+    Ok(Metadata::decode(&first, &last)?
+        .msdu
+        .rate_sample()
+        .bitrate())
+}
+
+#[test]
+fn only_qualified_compact_rates_are_reported() {
+    assert_eq!(rx_rate(0), Ok(None));
+    assert_eq!(rx_rate(0x28 | (3 << 14)), Ok(Some(60))); // OFDM 6 Mbps
+    assert_eq!(rx_rate(0x28 | (1 << 8) | (5 << 14)), Ok(Some(55))); // Short CCK 5.5 Mbps
+    assert_eq!(rx_rate(0x28 | (1 << 8) | (7 << 14)), Ok(None)); // Reserved CCK rate
+    let ht = (2 << 8) | (1 << 12) | (7 << 14) | (3 << 24); // HT20, MCS 15, SGI
+    assert_eq!(rx_rate(ht), Ok(Some(1444)));
+    assert_eq!(rx_rate(ht | (2 << 18)), Ok(None)); // HT80 is invalid
+    assert_eq!(rx_rate(ht & !(3 << 24)), Ok(None)); // Missing stream bitmap
+    assert_eq!(rx_rate(ht | (2 << 21)), Ok(None)); // Multiple users
+    let vht = (3 << 8) | (1 << 12) | (9 << 14) | (2 << 18) | (3 << 24);
+    assert_eq!(rx_rate(vht), Ok(Some(8667))); // VHT80, MCS 9, 2 NSS, SGI
+    let he = (4 << 8) | (7 << 14) | (3 << 24);
+    assert_eq!(rx_rate(he), Ok(None)); // Missing RU/DCM information
+}
+
 #[test]
 fn every_prefix_truncation_and_missing_done_are_rejected() -> Result<(), String> {
     let first = [0; DESCRIPTOR_BYTES];

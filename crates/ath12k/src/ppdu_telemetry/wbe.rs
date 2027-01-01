@@ -264,35 +264,14 @@ use core::num::NonZeroU32;
 use wireless_ieee80211::phy::Ru as PhyRu;
 use wireless_mac80211::rate_quality::{Allocation, Format, Index, Mode, Phy, Rate};
 
-fn legacy(code: u8, phy: Phy) -> Result<(Index, Option<Format>), RateError> {
-    // Original ath12k hardware rate-code order, not an ordered bitrate index.
-    let (bitrate, format) = match phy {
-        Phy::Ofdm => (
-            [480, 240, 120, 60, 540, 360, 180, 90]
-                .get(usize::from(code))
-                .copied(),
-            None,
-        ),
-        Phy::Dsss => (
-            [110, 55, 20, 10, 110, 55, 20]
-                .get(usize::from(code))
-                .copied(),
-            Some(if code < 4 {
-                Format::LegacyLong
-            } else {
-                Format::LegacyShort
-            }),
-        ),
-        _ => return Err(RateError::Encoding),
-    };
-    Ok((
-        Index::Legacy(
-            bitrate
-                .and_then(NonZeroU32::new)
-                .ok_or(RateError::Encoding)?,
-        ),
-        format,
-    ))
+fn legacy(code: u8, packet_type: u8) -> Result<(Index, Option<Format>), RateError> {
+    let bitrate = crate::legacy_data_bitrate(packet_type, code).ok_or(RateError::Encoding)?;
+    let format = (packet_type == 1).then_some(if code < 4 {
+        Format::LegacyLong
+    } else {
+        Format::LegacyShort
+    });
+    Ok((Index::Legacy(NonZeroU32::from(bitrate)), format))
 }
 
 fn indexed_ru(size: u16) -> Option<PhyRu> {
@@ -360,7 +339,7 @@ impl super::UserRate {
             _ => None,
         };
         let (index, format) = if legacy_phy {
-            legacy(raw.mcs(), phy)?
+            legacy(raw.mcs(), raw.preamble())?
         } else {
             let format = match (phy, mode) {
                 (Phy::Vht, _) => Some(Format::Vht),

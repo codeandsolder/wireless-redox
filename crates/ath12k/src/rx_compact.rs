@@ -7,7 +7,9 @@
 //! Only MPDU-start metadata from the first buffer and MSDU-end metadata
 //! from the completed terminal buffer are valid (Wave 7 patch 737).
 
-use crate::rx_msdu::End;
+use wireless_ieee80211::phy::{Bandwidth, Rate, ShortGi};
+
+use crate::{legacy_data_bitrate, rx_msdu::End};
 
 /// Byte length of the compact terminal MSDU-end metadata block.
 pub const MSDU_END_BYTES: usize = 48;
@@ -57,7 +59,7 @@ pub struct Msdu {
     flags: u16,
     length_offsets: u32,
     protocol: u32,
-    rate: u32,
+    rate: RateSample,
     /// Raw physical-layer metadata word from the terminal descriptor.
     pub phy_metadata: u32,
     status: u32,
@@ -113,6 +115,12 @@ impl Msdu {
     /// Original receive rate and spatial-stream bitmap word.
     #[must_use = "retain final RSSI, modulation and spatial-stream bitmap"]
     pub const fn rate(self) -> u32 {
+        self.rate.0
+    }
+
+    /// Compact rate sample from the completed MSDU descriptor.
+    #[must_use = "retain a rate only for an accepted frame"]
+    pub const fn rate_sample(self) -> RateSample {
         self.rate
     }
 
@@ -179,31 +187,31 @@ impl Msdu {
     /// Hardware PHY packet-type selector.
     #[must_use = "classify the received PHY packet"]
     pub const fn packet_type(self) -> u8 {
-        ((self.rate >> 8) & 15) as u8
+        self.rate.packet_type()
     }
 
     /// Hardware guard-interval selector.
     #[must_use = "decode the guard interval"]
     pub const fn guard_interval(self) -> u8 {
-        ((self.rate >> 12) & 3) as u8
+        self.rate.guard_interval()
     }
 
     /// Modulation and coding scheme index.
     #[must_use = "decode the modulation and coding index"]
     pub const fn mcs(self) -> u8 {
-        ((self.rate >> 14) & 15) as u8
+        self.rate.mcs()
     }
 
     /// Hardware channel-bandwidth selector.
     #[must_use = "decode the hardware bandwidth index"]
     pub const fn bandwidth(self) -> u8 {
-        ((self.rate >> 18) & 7) as u8
+        self.rate.bandwidth()
     }
 
     /// Number of set spatial-stream bits in the captured bitmap.
     #[must_use = "count the spatial streams in the hardware bitmap"]
     pub const fn spatial_streams(self) -> u32 {
-        ((self.rate >> 24) & 127).count_ones()
+        self.rate.spatial_streams()
     }
 
     /// Whether hardware reports a failed IP checksum.
@@ -240,6 +248,85 @@ impl Msdu {
             | ((self.status >> 12) & 16)
             | ((self.status >> 12) & 32)
             | ((self.status >> 21) & 64)
+    }
+}
+
+/// Original rate word retained for one successfully delivered MSDU.
+/// The default value carries no usable measurement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RateSample(u32);
+
+impl RateSample {
+    const fn packet_type(self) -> u8 {
+        ((self.0 >> 8) & 15) as u8
+    }
+
+    const fn guard_interval(self) -> u8 {
+        ((self.0 >> 12) & 3) as u8
+    }
+
+    const fn mcs(self) -> u8 {
+        ((self.0 >> 14) & 15) as u8
+    }
+
+    const fn bandwidth(self) -> u8 {
+        ((self.0 >> 18) & 7) as u8
+    }
+
+    const fn spatial_streams(self) -> u32 {
+        ((self.0 >> 24) & 127).count_ones()
+    }
+
+    /// Nominal PHY bitrate in 100-kbit/s units for qualified legacy or
+    /// single-user HT/VHT metadata. Compact metadata does not qualify HE
+    /// or EHT rates that depend on RU, puncturing or DCM information.
+    #[must_use = "omit rates without a qualified PHY format"]
+    pub fn bitrate(self) -> Option<u32> {
+        // The RX MSDU-end reception-type selector is zero for SU.
+        if self.0 == 0 || (self.0 >> 21) & 7 != 0 {
+            return None;
+        }
+        let mcs = self.mcs();
+        let bandwidth = match self.bandwidth() {
+            0 => Bandwidth::M20,
+            1 => Bandwidth::M40,
+            2 => Bandwidth::M80,
+            3 => Bandwidth::M160,
+            _ => return None,
+        };
+        let packet_type = self.packet_type();
+        if packet_type <= 1 {
+            if bandwidth != Bandwidth::M20 {
+                return None;
+            }
+            return legacy_data_bitrate(packet_type, mcs).map(|rate| u32::from(rate.get()));
+        }
+        let nss = u8::try_from(self.spatial_streams()).ok()?;
+        if nss == 0 {
+            return None;
+        }
+        let gi = match self.guard_interval() {
+            0 => ShortGi::Normal,
+            1 => ShortGi::Short,
+            _ => return None,
+        };
+        let rate = match packet_type {
+            2 if mcs <= 7 && nss <= 4 => Rate::Ht {
+                mcs: mcs + 8 * (nss - 1),
+                bandwidth,
+                gi,
+            },
+            3 => Rate::Vht {
+                mcs,
+                nss,
+                bandwidth,
+                gi,
+            },
+            _ => return None,
+        };
+        let kbps = rate.kbps().ok()?;
+        let divisor = 100 * kbps.denominator();
+        Some((kbps.numerator() + divisor / 2) / divisor)
     }
 }
 
@@ -387,7 +474,7 @@ impl Metadata {
             flags: le16(last, 10)?,
             length_offsets: le32(last, 16)?,
             protocol: le32(last, 20)?,
-            rate: le32(last, 24)?,
+            rate: RateSample(le32(last, 24)?),
             phy_metadata: le32(last, 36)?,
             status: le32(last, 40)?,
             completion,

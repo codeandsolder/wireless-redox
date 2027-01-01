@@ -470,11 +470,6 @@ impl Remote {
         }))
     }
 
-    /// One actual admitted ordinary Ethernet delivery on this exact peer.
-    pub(super) fn record_receive(&self, bytes: u32) {
-        self.measurements.receive(bytes);
-    }
-
     pub(super) fn clear_rx(&mut self) {
         self.rx.clear();
     }

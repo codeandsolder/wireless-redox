@@ -2,7 +2,7 @@
 //! Shared bounded control-port credits with original Wave7 skb ownership.
 
 use super::super::{genl, host_skb::HostSkb, tx_skb, wireless_core::Arena};
-use core::num::NonZeroU64;
+use core::num::{NonZeroU16, NonZeroU64};
 use kernel::prelude::*;
 use wireless_cfg80211::{
     dispatch::{
@@ -23,6 +23,16 @@ pub(crate) fn allocate(count: usize, cookies: Cookies) -> Result<Queue> {
         .map_err(|error| Error::from_errno(error.linux()))
 }
 
+/// ACK status and the independently valid legacy bitrate from the same
+/// original TX completion. Software retirement has neither.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TxOutcome {
+    pub(crate) acked: bool,
+    pub(crate) legacy_bitrate: Option<NonZeroU16>,
+}
+
+pub(crate) type Joined = (HostSkb, mac::Terminal, TxOutcome);
+
 /// Join the original netdev and association counters. Resolve the exact
 /// role-qualified route before recording any part of the terminal.
 pub(crate) trait Accounting {
@@ -31,7 +41,7 @@ pub(crate) trait Accounting {
         route: mac::Route<mac::Source>,
         bytes: u32,
         published: bool,
-        acked: bool,
+        outcome: TxOutcome,
     ) -> bool;
 }
 
@@ -42,13 +52,13 @@ pub(crate) fn complete(
     accounting: &dyn Accounting,
     packet: HostSkb,
     terminal: mac::Terminal,
-    acked: bool,
-) -> core::result::Result<Option<HostSkb>, (HostSkb, mac::Terminal, bool)> {
+    outcome: TxOutcome,
+) -> core::result::Result<Option<HostSkb>, Joined> {
     if let Some((route, published)) = terminal.ethernet() {
         // This is the last fallible step. Host Ethernet has no status
         // cookie, so transport retry cannot repeat this accounting.
-        if !accounting.record_ethernet(route, packet.len(), published, acked) {
-            return Err((packet, terminal, acked));
+        if !accounting.record_ethernet(route, packet.len(), published, outcome) {
+            return Err((packet, terminal, outcome));
         }
         return Ok(Some(packet));
     }
@@ -57,15 +67,15 @@ pub(crate) fn complete(
     }
     let packet = match tx_skb::Linear::new(packet) {
         Ok(packet) => packet,
-        Err(packet) => return Err((packet, terminal, acked)),
+        Err(packet) => return Err((packet, terminal, outcome)),
     };
     match queue.complete(status::Completed {
         packet,
         terminal,
-        acked,
+        acked: outcome.acked,
     }) {
         Ok(completed) => Ok(completed.map(|item| item.packet.into_packet())),
-        Err(item) => Err((item.packet.into_packet(), item.terminal, item.acked)),
+        Err(item) => Err((item.packet.into_packet(), item.terminal, outcome)),
     }
 }
 
@@ -90,7 +100,7 @@ pub(crate) fn prepare<I: ProfileSource>(
 /// ordered interface drain use this same transition, with no second FIFO.
 pub(crate) struct SoftwareTerminal {
     packet: Option<mac::Packet<HostSkb>>,
-    joined: Option<(HostSkb, mac::Terminal, bool)>,
+    joined: Option<Joined>,
 }
 
 impl SoftwareTerminal {
@@ -128,13 +138,13 @@ impl SoftwareTerminal {
             }
             if let Some(packet) = self.packet.take() {
                 let (skb, terminal) = packet.retire();
-                self.joined = Some((skb, terminal, false));
+                self.joined = Some((skb, terminal, TxOutcome::default()));
             }
         }
-        let Some((skb, terminal, acked)) = self.joined.take() else {
+        let Some((skb, terminal, outcome)) = self.joined.take() else {
             return Ok(None);
         };
-        match complete(statuses, accounting, skb, terminal, acked) {
+        match complete(statuses, accounting, skb, terminal, outcome) {
             Ok(returned) => Ok(returned),
             Err(retained) => {
                 self.joined = Some(retained);

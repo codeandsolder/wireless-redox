@@ -305,7 +305,7 @@ impl status::Accounting for Accounting {
         route: mac::Route<mac::Source>,
         bytes: u32,
         published: bool,
-        acked: bool,
+        outcome: status::TxOutcome,
     ) -> bool {
         if let Some(stats) = self
             .bsses
@@ -325,7 +325,7 @@ impl status::Accounting for Accounting {
         };
         stats.record(bytes, published);
         if published {
-            peer.measurements.transmit(bytes, acked);
+            peer.measurements.transmit(bytes, outcome);
         }
         true
     }
