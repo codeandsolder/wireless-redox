@@ -12,10 +12,10 @@ use wireless_mac80211::ap::{
 use wireless_ieee80211::security::rsn::{ManagementProtection, Rsn};
 
 use crate::{
-    transport::VifTarget,
+    transport::{RadioReady, VifTarget},
     vdev::{self, Command, Completion, Receipt},
     wmi_beacon::Template,
-    wmi_vdev::{Start, StartKind, Up},
+    wmi_vdev::{Parameter, SetParam, Start, StartKind, StartProfile, Up},
 };
 
 pub mod native;
@@ -75,6 +75,8 @@ pub enum Step {
     Beacon,
     /// Publish `VDEV_UP` only after template installation.
     Up,
+    /// Publish the HE block-ack mode after UP and before opening the data gate.
+    HeBlockAck,
     /// Close RF on the original VDEV.
     Down,
     /// Stop and await firmware acknowledgement.
@@ -93,6 +95,7 @@ impl Step {
             Self::Start => Some(vdev::Operation::Start),
             Self::Beacon => Some(vdev::Operation::Beacon),
             Self::Up => Some(vdev::Operation::Up),
+            Self::HeBlockAck => Some(vdev::Operation::HeBlockAck),
             Self::Down => Some(vdev::Operation::Down),
             Self::Stop => Some(vdev::Operation::Stop),
             Self::Drain | Self::Complete | Self::Faulted => None,
@@ -114,6 +117,7 @@ pub struct Transaction {
     step: Step,
     flight: Option<Flight>,
     published: bool,
+    he_block_ack: bool,
 }
 
 impl Transaction {
@@ -149,7 +153,31 @@ impl Transaction {
             step,
             flight: None,
             published: false,
+            he_block_ack: false,
         })
+    }
+
+    /// Select the stock AP block-ack mode from the original native radio and
+    /// qualified startup channel. Call before reserving `VDEV_START`.
+    ///
+    /// # Errors
+    /// Start is already in flight or the resource plan belongs to another radio.
+    pub fn configure_native_start(
+        &mut self,
+        ready: &RadioReady,
+        profile: StartProfile,
+    ) -> Result<(), Error> {
+        if self.step != Step::Start || self.flight.is_some() {
+            return Err(Error::Busy);
+        }
+        if self.target.radio != ready.radio() {
+            return Err(Error::Stale);
+        }
+        // Stock OpenWrt patch 749 enables AP BA independently of HEOPS.
+        // mac80211 leaves he_oper.params unset for the AP role.
+        self.he_block_ack =
+            ready.supports_native_he_block_ack() && profile.channel.supports_native_he_block_ack();
+        Ok(())
     }
 
     /// Exact physical VDEV incarnation.
@@ -237,6 +265,7 @@ impl Transaction {
                     )
                     || start.beacon_interval != u32::from(template.interval())
                     || start.dtim_period != u32::from(template.period().get())
+                    || (self.he_block_ack && !start.channel.supports_native_he_block_ack())
                 {
                     return Err(Error::Template);
                 }
@@ -248,6 +277,10 @@ impl Transaction {
                 aid: 0,
                 bssid: self.template(link, tim)?.bssid(),
                 non_transmitting: None,
+            })),
+            Step::HeBlockAck => Ok(Command::SetParam(SetParam {
+                target: self.target,
+                parameter: Parameter::HeBlockAck,
             })),
             Step::Down => Ok(Command::Down(self.target)),
             Step::Stop => Ok(Command::Stop(self.target)),
@@ -312,7 +345,8 @@ impl Transaction {
                     Step::Complete
                 };
             }
-            Step::Up => self.step = Step::Complete,
+            Step::Up if self.he_block_ack => self.step = Step::HeBlockAck,
+            Step::Up | Step::HeBlockAck => self.step = Step::Complete,
             Step::Down => self.step = Step::Stop,
             _ => return Err(Error::Stale),
         }

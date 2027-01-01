@@ -203,7 +203,7 @@ impl Owner {
     ) -> core::result::Result<Option<StartProfile>, Failure> {
         if !matches!(
             self.transaction.step(),
-            Step::Start | Step::Beacon | Step::Up
+            Step::Start | Step::Beacon | Step::Up | Step::HeBlockAck
         ) && !(self.transaction.step() == Step::Complete
             && self.transaction.operation() != wireless_mac80211::ap::lifecycle::Operation::Stop)
         {
@@ -333,6 +333,14 @@ impl Owner {
         if self.transaction.step() == Step::Start {
             let start = start.as_mut().ok_or(Failure::Kernel(EINVAL))?;
             let profile = profile.ok_or(Failure::Kernel(EINVAL))?;
+            let ready = runtime
+                .controller
+                .radio_ready()
+                .map_err(Failure::Ingress)?
+                .ok_or(Failure::Kernel(EINVAL))?;
+            self.transaction
+                .configure_native_start(&ready, profile)
+                .map_err(Failure::State)?;
             start.channel = profile.channel;
             start.streams = profile.streams;
             start.he_ops = profile.he_ops;

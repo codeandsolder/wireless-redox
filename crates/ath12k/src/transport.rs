@@ -1261,6 +1261,11 @@ pub struct RadioReady {
 }
 
 impl RadioReady {
+    pub(crate) fn supports_native_he_block_ack(&self) -> bool {
+        self.plan.chip() == crate::ce_hw::Chip::Ipq5332
+            && self.plan.resources().decap() == wmi_init::Decap::NativeWifi
+    }
+
     /// Physical radio acknowledged by firmware.
     #[must_use = "bind radio operations to the acknowledged boot and pdev"]
     pub const fn radio(&self) -> Radio {
@@ -3170,10 +3175,11 @@ impl Transport {
         peers: Option<&peer::Registry<'_>>,
         scratch: &mut [u8],
     ) -> Result<BeaconFrame, Error> {
+        let he_block_ack = command.operation() == vdev::Operation::HeBlockAck;
         let rf = matches!(
             command,
             vdev::Command::Start(_) | vdev::Command::Up(_) | vdev::Command::Beacon(_)
-        );
+        ) || he_block_ack;
         let delete = matches!(command, vdev::Command::Delete(_));
         if rf && self.ap_removals.published(command.target()) {
             return Err(Error::DynamicLink(dynamic_link::Error::Busy));
@@ -3201,6 +3207,11 @@ impl Transport {
             Self::check_peer_drain(peers, command.target())?;
         }
         let ready = self.runtime_radio()?;
+        if he_block_ack
+            && (command.target().radio != ready.radio() || !ready.supports_native_he_block_ack())
+        {
+            return Err(Error::WrongRadioPlan);
+        }
         if rf && !self.rf_programmed() {
             return Err(regulatory::Error::NotProgrammed.into());
         }

@@ -115,6 +115,8 @@ pub enum Operation {
     Up,
     /// Program a VDEV parameter.
     SetParam,
+    /// Program the HE AP block-ack mode after `VDEV_UP`.
+    HeBlockAck,
     /// Bring the device down.
     Down,
     /// Stop the device.
@@ -140,6 +142,10 @@ impl Command<'_> {
             Self::Start(_) => Operation::Start,
             Self::Beacon(_) => Operation::Beacon,
             Self::Up(_) => Operation::Up,
+            Self::SetParam(SetParam {
+                parameter: Parameter::HeBlockAck,
+                ..
+            }) => Operation::HeBlockAck,
             Self::SetParam(_) => Operation::SetParam,
             Self::Down(_) => Operation::Down,
             Self::Stop(_) => Operation::Stop,
@@ -282,6 +288,7 @@ pub struct Parameters {
     rx: Option<DataFormat>,
     nss: Option<core::num::NonZeroU8>,
     rts: Option<u32>,
+    he_block_ack: bool,
 }
 
 impl Parameters {
@@ -291,6 +298,7 @@ impl Parameters {
             rx: None,
             nss: None,
             rts: None,
+            he_block_ack: false,
         }
     }
 
@@ -302,6 +310,7 @@ impl Parameters {
             Parameter::RxDecap(value) => self.rx == Some(value),
             Parameter::SpatialStreams(value) => self.nss == Some(value),
             Parameter::RtsThreshold(value) => self.rts == Some(value),
+            Parameter::HeBlockAck => self.he_block_ack,
         }
     }
 
@@ -311,6 +320,7 @@ impl Parameters {
             Parameter::RxDecap(value) => self.rx = Some(value),
             Parameter::SpatialStreams(value) => self.nss = Some(value),
             Parameter::RtsThreshold(value) => self.rts = Some(value),
+            Parameter::HeBlockAck => self.he_block_ack = true,
         }
     }
 }
@@ -496,6 +506,25 @@ impl Lane {
         })
     }
 
+    fn check_he_block_ack(&self, command: Command<'_>) -> Result<(), Error> {
+        if command.operation() != Operation::HeBlockAck {
+            return Ok(());
+        }
+        if self.phase == Phase::Up
+            && self.kind == Some(wmi_vdev::Kind::Ap)
+            && self.mld.is_none()
+            && !self.multi_link_started
+            && !self.parameters.he_block_ack
+            && self
+                .started
+                .is_some_and(|profile| profile.channel.supports_native_he_block_ack())
+        {
+            Ok(())
+        } else {
+            Err(Error::WrongPhase)
+        }
+    }
+
     /// Encode a command and reserve its exact lifecycle transition.
     /// # Errors
     /// Wrong target/phase, pending command, exhausted serial or invalid wire data.
@@ -535,6 +564,7 @@ impl Lane {
             }
             _ => {}
         }
+        self.check_he_block_ack(command)?;
         let (next, expected) = command.transition(self.phase)?;
         let serial = self
             .serial
@@ -644,6 +674,7 @@ impl Lane {
                 self.bssid = Some(bssid);
             } else if pending.operation == Operation::Down {
                 self.bssid = None;
+                self.parameters.he_block_ack = false;
             }
             if let Some(beacon) = pending.beacon {
                 self.beacon = beacon;
@@ -708,6 +739,7 @@ impl Lane {
         self.pending = None;
         self.started = None;
         self.multi_link_started = false;
+        self.parameters.he_block_ack = false;
         self.bssid = None;
         self.timing = None;
         self.beacon = false;
@@ -757,6 +789,9 @@ impl Lane {
             Completion::Started(_) => pending.start,
             Completion::Stopped | Completion::Deleted | Completion::StartFailed(_) => None,
         };
+        if self.started.is_none() {
+            self.parameters.he_block_ack = false;
+        }
         self.multi_link_started = match completion {
             Completion::Started(_) => pending.multi_link_start.unwrap_or(self.multi_link_started),
             _ => false,
