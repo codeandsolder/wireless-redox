@@ -98,12 +98,14 @@ pub(crate) enum Received {
     Complete,
     Reply(Reply),
     Pending(Pending),
+    Retry,
 }
 
 pub(crate) enum Completion {
     Wait,
     Complete,
     Reply(Reply),
+    Retry,
 }
 
 #[derive(Clone, Copy)]
@@ -374,6 +376,7 @@ impl ApPeer {
                         witness: qualified.witness,
                         add: true,
                     })),
+                    Ok(PhysicalProgress::Retry) => Ok(Received::Retry),
                     Err(Error::Rejected(reason)) => self
                         .ba_reply(
                             qualified.witness,
@@ -399,6 +402,7 @@ impl ApPeer {
                         witness: qualified.witness,
                         add: false,
                     })),
+                    PhysicalProgress::Retry => Ok(Received::Retry),
                     PhysicalProgress::Complete(Some(_)) => Err(Failure::State(ApError::Stale)),
                 }
             }
@@ -515,6 +519,7 @@ impl ApPeer {
             return Err(Failure::State(ApError::Stale));
         }
         match self.physical.finish_ba(runtime, request.ticket) {
+            Ok(PhysicalProgress::Retry) => Ok(Completion::Retry),
             Ok(PhysicalProgress::Pending(_)) => Ok(Completion::Wait),
             Ok(PhysicalProgress::Complete(agreement)) => {
                 let request = pending.take().ok_or(Failure::State(ApError::Stale))?;

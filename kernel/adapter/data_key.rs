@@ -224,7 +224,7 @@ impl Owner {
         if queue.allocation() != allocation {
             return Err(EINVAL);
         }
-        runtime.radio.command(|command| {
+        let progress = runtime.radio.try_command(|command| {
             let ring = command.ring()?;
             ring.refresh().map_err(|_| EIO)?;
             match self.tx.stage_reo(
@@ -247,7 +247,8 @@ impl Owner {
                 }
                 Err(_) => Err(EIO),
             }
-        })
+        })?;
+        Ok(progress.unwrap_or(Progress::Wait))
     }
 
     #[inline(never)]
@@ -311,7 +312,9 @@ impl Owner {
             }
             return Ok(Progress::Wait);
         }
-        runtime.check_reo_deadline(arena, now_ms())?;
+        if !runtime.check_reo_deadline(arena, now_ms())? {
+            return Ok(Progress::Wait);
+        }
         match self.tx.progress() {
             key_program::Progress::Wmi(link) if link == self.single.link() => {
                 self.prepare(runtime, keys)

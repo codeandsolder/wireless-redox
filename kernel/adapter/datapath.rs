@@ -97,13 +97,18 @@ fn slot<T>() -> Result<Slot<T>> {
 }
 
 fn with<T, R>(slot: &Slot<T>, action: impl FnOnce(&mut T) -> Result<R>) -> Result<R> {
-    let owner = slot.lock().take();
-    let mut owner = owner.ok_or(EBUSY)?;
+    try_with(slot, action)?.ok_or(EBUSY)
+}
+
+fn try_with<T, R>(slot: &Slot<T>, action: impl FnOnce(&mut T) -> Result<R>) -> Result<Option<R>> {
+    let Some(mut owner) = slot.lock().take() else {
+        return Ok(None);
+    };
     let result = action(&mut owner);
     // Kernel Rust does not unwind. The unique worker is restored on every
     // normal return, including errors; no allocation or callback ran locked.
     *slot.lock() = Some(owner);
-    result
+    result.map(Some)
 }
 
 fn four<T>() -> Result<[Slot<T>; 4]> {
@@ -988,10 +993,15 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
     }
 
     /// Run control publication against the original REO command owner.
-    pub(crate) fn command<R>(&self, action: impl FnOnce(&mut Command) -> Result<R>) -> Result<R> {
+    /// With both admissions held, an absent owner is checked out by
+    /// another worker. Leave admission and command failures intact.
+    pub(crate) fn try_command<R>(
+        &self,
+        action: impl FnOnce(&mut Command) -> Result<R>,
+    ) -> Result<Option<R>> {
         let _group = self.pools.enter().map_err(|_| EBUSY)?;
         let _activity = self.admission.enter().map_err(|_| EBUSY)?;
-        with(&self.command, action)
+        try_with(&self.command, action)
     }
 
     /// Publish on the retained origin entrance, under the same coherent

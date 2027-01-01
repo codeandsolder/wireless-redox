@@ -58,6 +58,7 @@ const MAX_MATCH: usize = 256;
 const MAX_FRAME: usize = 4096;
 const RX_QUEUE: usize = 64;
 const STATUS_DELAY_MS: u64 = 5_000;
+const BA_COMMAND_RETRY_MS: u64 = 5_000;
 
 /// The serial doubles as cookie for acknowledged TX.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -87,6 +88,21 @@ struct BaFlow {
     /// Dropped only after REO completion and any terminal reply receipt.
     _pause: super::rx::Pause,
     stage: BaStage,
+    // Bound a stalled command worker or full ring while RX remains paused.
+    command_retry_deadline_ms: Option<u64>,
+}
+
+impl BaFlow {
+    fn retry_command(&mut self) -> DResult<bool> {
+        let now = crate::monitor_control::now_ms();
+        let deadline = self
+            .command_retry_deadline_ms
+            .get_or_insert_with(|| now.saturating_add(BA_COMMAND_RETRY_MS));
+        if now >= *deadline {
+            return Err(platform(ETIMEDOUT));
+        }
+        Ok(false)
+    }
 }
 
 enum BaStage {
@@ -200,6 +216,7 @@ impl State {
             peer: action.peer(),
             _pause: pause,
             stage: BaStage::Request(action),
+            command_retry_deadline_ms: None,
         });
         Ok(())
     }
@@ -924,6 +941,7 @@ impl Device {
                     Received::Ignored | Received::Complete => return Ok(true),
                     Received::Pending(pending) => BaStage::Pending(Some(pending)),
                     Received::Reply(reply) => BaStage::Reply(reply),
+                    Received::Retry => return flow.retry_command(),
                 };
             }
             BaStage::Pending(owner) => {
@@ -934,6 +952,7 @@ impl Device {
                         .map_err(super::commands::rejected)
                 })?;
                 match result {
+                    Completion::Retry => return flow.retry_command(),
                     Completion::Wait if owner.is_some() => (),
                     Completion::Wait => return Err(dispatch::Error::PROTOCOL),
                     Completion::Complete => return Ok(true),
@@ -951,6 +970,7 @@ impl Device {
                 ));
             }
         }
+        flow.command_retry_deadline_ms = None;
         Ok(false)
     }
 
