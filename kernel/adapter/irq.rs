@@ -17,6 +17,7 @@ use wireless_ath12k::{
     ce_hw::PIPE_COUNT,
     ce_irq::{self, Closed, Disposition, Gate, Lines, Queued, Running, Schedule},
     ce_owner::Identity,
+    platform_lifecycle::Admission,
     transport::BootIdentity,
 };
 
@@ -44,10 +45,18 @@ impl ce_irq::Io for LinuxIo {
 struct CeIo {
     lines: Lines,
     direct: Option<super::ce::DirectHostInterrupts>,
+    admission: Arc<Admission>,
 }
 
 impl CeIo {
-    fn new(lines: Lines, direct: Option<super::ce::DirectHostInterrupts>) -> Result<Self> {
+    fn new(
+        lines: Lines,
+        direct: Option<super::ce::DirectHostInterrupts>,
+        admission: Arc<Admission>,
+    ) -> Result<Self> {
+        if admission.crashed() {
+            return Err(ENODEV);
+        }
         if let Some(host) = &direct {
             let before = host.read();
             let mask = ce_irq::direct::Mask::all();
@@ -62,11 +71,19 @@ impl CeIo {
                 return Err(EIO);
             }
         }
-        Ok(Self { lines, direct })
+        Ok(Self {
+            lines,
+            direct,
+            admission,
+        })
     }
 
     fn set_direct(&self, line: NonZeroU32, enabled: bool) {
-        if let Some(host) = &self.direct {
+        // Mask Linux delivery after a crash without touching the suspect
+        // direct CE registers. This provides no hardware isolation proof.
+        if let Some(host) = &self.direct
+            && !self.admission.crashed()
+        {
             let mask = self
                 .lines
                 .pipes(line)
@@ -188,6 +205,9 @@ impl<S: Service> Worker<S> {
         schedule: Schedule,
     ) -> core::result::Result<(), ce_irq::Error> {
         let mut state = this.shared.state.lock();
+        if state.io.admission.crashed() {
+            return Ok(());
+        }
         if let Some(ticket) = state.gate.request_poll(this.identity, schedule)? {
             Self::queue(this, &mut state, ticket);
         }
@@ -235,6 +255,9 @@ impl<S: Service> WorkItem for Worker<S> {
         });
         let mut state = this.shared.state.lock();
         let State { gate, io, .. } = &mut *state;
+        if io.admission.crashed() {
+            gate.close(io);
+        }
         match gate.finish(running, disposition, io) {
             Ok(Some(ticket)) => Self::queue(&this, &mut state, ticket),
             Ok(None) => {
@@ -355,6 +378,10 @@ impl<S: Service> InterruptWorkers<S> {
     fn interrupt(&self, line: NonZeroU32) -> bool {
         let mut state = self.shared.state.lock();
         let State { gate, io, .. } = &mut *state;
+        if io.admission.crashed() {
+            gate.close(io);
+            return true;
+        }
         match gate.interrupt(self.boot, line, io) {
             Ok(batch) => {
                 let mut claimed = false;
@@ -463,9 +490,10 @@ impl<S: Service> Irqs<S> {
         boot: BootIdentity,
         lines: Lines,
         direct: Option<super::ce::DirectHostInterrupts>,
+        admission: Arc<Admission>,
         service: S,
     ) -> Result<Self> {
-        let shared = Shared::new(boot, lines, CeIo::new(lines, direct)?, service)?;
+        let shared = Shared::new(boot, lines, CeIo::new(lines, direct, admission)?, service)?;
         let pollers = Pollers::new(boot, &shared)?;
         let workers = InterruptWorkers::new(boot, lines, &shared, &pollers)?;
         let mut registrations = core::array::from_fn(|_| None);
@@ -490,7 +518,13 @@ impl<S: Service> Irqs<S> {
     pub(crate) fn start(&self) -> Result {
         let mut state = self.shared.state.lock();
         let State { gate, io, .. } = &mut *state;
+        if io.admission.crashed() {
+            return Err(ENODEV);
+        }
         gate.start(io).map_err(|_| EINVAL)?;
+        if io.admission.crashed() {
+            return Err(ENODEV);
+        }
         // The same IRQ-save lock prevents a handler from masking its bits
         // until this initial verification has completed.
         if let Some(host) = &io.direct {

@@ -203,6 +203,50 @@ fn intentional_root_shutdown_is_disarmed_and_late_shutdown_is_detected() {
 }
 
 #[test]
+fn retained_processor_crash_marks_terminal_ce_paths_and_takes_priority_over_ssr()
+-> Result<(), wireless_ath12k::platform_lifecycle::AdmissionError> {
+    use core::num::NonZeroU64;
+    use wireless_ath12k::{
+        platform_lifecycle::{Admission, AdmissionError},
+        remoteproc_power::{RootEvent, RootWatch},
+        transport::BootIdentity,
+    };
+    let boot = BootIdentity {
+        device: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    };
+    let admission = Admission::new();
+    let in_flight = admission.enter()?;
+    let watch = RootWatch::new(boot);
+    assert_eq!(watch.crash(&admission), None);
+    assert!(watch.arm());
+    assert_eq!(
+        watch.notify(RootEvent::BeforeShutdown, &admission),
+        Some(boot)
+    );
+    assert!(!admission.crashed());
+    assert_eq!(watch.crash(&admission), Some(boot));
+    assert!(admission.crashed());
+    assert!(matches!(admission.enter(), Err(AdmissionError::Closed)));
+    assert!(!admission.drained());
+    drop(in_flight);
+    assert!(admission.drained());
+    assert_eq!(watch.crash(&admission), None);
+    assert_eq!(watch.notify(RootEvent::AfterShutdown, &admission), None);
+
+    let closed = Admission::new();
+    let late = RootWatch::new(boot);
+    assert!(late.arm());
+    closed.close();
+    late.close();
+    assert!(!closed.crashed());
+    assert_eq!(late.crash(&closed), None);
+    assert!(closed.crashed());
+    assert!(closed.drained());
+    Ok(())
+}
+
+#[test]
 fn original_epoch_rejects_recovered_root_or_child_even_if_running()
 -> Result<(), wireless_ath12k::remoteproc_power::EpochError> {
     use wireless_ath12k::remoteproc_power::{Epoch, EpochError, PairSnapshot};

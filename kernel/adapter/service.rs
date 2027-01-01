@@ -19,7 +19,7 @@ use wireless_ath12k::{
     ce_owner::{self, Buffer, CpuReceived, HtcSend, Identity, IoError, Received},
     ce_profile::{self, HOST},
     ce_refill,
-    platform_lifecycle::{GroupDrained, Quiesced},
+    platform_lifecycle::{Admission, GroupDrained, Quiesced},
     ring_io,
     transport::{BootIdentity, Transport},
 };
@@ -165,6 +165,7 @@ struct Core<H: Handler> {
     handler: H,
     pipes: KVec<Arc<Pipe>>,
     open: AtomicBool,
+    admission: Arc<Admission>,
 }
 
 impl<H: Handler> Core<H> {
@@ -181,7 +182,12 @@ impl<H: Handler> Core<H> {
         Ok(())
     }
 
-    fn allocate(boot: BootIdentity, device: streaming::DeviceRef, handler: H) -> Result<Arc<Self>> {
+    fn allocate(
+        boot: BootIdentity,
+        device: streaming::DeviceRef,
+        handler: H,
+        admission: Arc<Admission>,
+    ) -> Result<Arc<Self>> {
         let mut pipes = KVec::with_capacity(PIPE_COUNT, GFP_KERNEL)?;
         for (index, profile) in HOST.into_iter().enumerate() {
             let identity = Identity {
@@ -197,6 +203,7 @@ impl<H: Handler> Core<H> {
                 handler,
                 pipes,
                 open: AtomicBool::new(false),
+                admission,
             },
             GFP_KERNEL,
         )?)
@@ -213,7 +220,7 @@ impl<H: Handler> Core<H> {
     fn fault(&self, pipe: Option<Identity>, reason: Fault) {
         // Close new DMA admission immediately, even from a hard handler.
         // The group recovery owner subsequently joins callbacks and fences DMA.
-        if self.open.swap(false, Ordering::AcqRel) {
+        if self.open.swap(false, Ordering::AcqRel) && !self.admission.crashed() {
             self.handler.fault(pipe, reason);
         }
     }
@@ -229,7 +236,8 @@ impl<H: Handler> Core<H> {
     }
 
     fn active(&self) -> bool {
-        self.open.load(Ordering::Acquire)
+        // Ordinary group closure still permits typed terminal HIF commands.
+        self.open.load(Ordering::Acquire) && !self.admission.crashed()
     }
 
     fn tx(&self, pipe: &Pipe) -> Result<Disposition, Fault> {
@@ -522,7 +530,7 @@ impl<H: Handler> Core<H> {
         proof: &Quiesced,
         output: &mut Retired,
     ) -> Result<(), ce_owner::Error> {
-        if self.active() || !proof.contains(self.boot) {
+        if self.open.load(Ordering::Acquire) || !proof.contains(self.boot) {
             return Err(ce_owner::Error::Inactive);
         }
         if output.identity != identity {
@@ -744,6 +752,7 @@ impl<H: Handler> Hif<H> {
         interrupts: &platform_irq::Armed,
         mapping: &ce::Mapping,
         handler: H,
+        admission: Arc<Admission>,
         input: &mut [Owners; PIPE_COUNT],
     ) -> Result<Self> {
         let boot = interrupts.boot();
@@ -755,13 +764,16 @@ impl<H: Handler> Hif<H> {
             let pipe = u8::try_from(index).map_err(|_| EINVAL)?;
             retired.push(Retired::new(Identity { boot, pipe }), GFP_KERNEL)?;
         }
-        let core = Core::allocate(boot, device, handler)?;
+        let core = Core::allocate(boot, device, handler, admission.clone())?;
         let refill = refill::Refill::new(boot, RefillService::new(core.clone()))?;
         let service = InterruptService::new(core.clone(), refill.reporter());
+        if admission.crashed() {
+            return Err(ENODEV);
+        }
+        let direct = ce::DirectHostInterrupts::acquire(mapping, boot, interrupts.chip())?;
         // SAFETY: the HIF registration contract retains the assigned
         // physical IRQs and device through all callback retirement.
-        let direct = ce::DirectHostInterrupts::acquire(mapping, boot, interrupts.chip())?;
-        let irqs = unsafe { irq::Irqs::register(boot, lines, direct, service) }?;
+        let irqs = unsafe { irq::Irqs::register(boot, lines, direct, admission, service) }?;
         core.install(input);
         Ok(Self {
             boot,
@@ -780,7 +792,7 @@ impl<H: Handler> Hif<H> {
     /// pressure is handled by the single reference-interval retry. Fatal
     /// setup failures close admission while retaining every hardware owner.
     pub(crate) fn start(&mut self, device: &mut ce_hw::Device<'_>) -> Result<ce_hw::Ready, Fault> {
-        if self.phase != Phase::Initial {
+        if self.phase != Phase::Initial || self.core.admission.crashed() {
             return Err(Fault::Owner(ce_owner::Error::Inactive));
         }
         device.validate_handoff(self.boot).map_err(Fault::Setup)?;
@@ -943,15 +955,18 @@ impl<H: Handler> Hif<H> {
     /// This is deliberately not a DMA fence or a retry.
     pub(super) fn trace_startup_timeout(&self, mapping: &ce::Mapping, table: &ce::ReadPointers) {
         for pipe in &self.core.pipes {
-            Self::trace_pipe(pipe, mapping, table);
+            self.trace_pipe(pipe, mapping, table);
         }
     }
 
     #[inline(never)]
-    fn trace_pipe(pipe: &Pipe, mapping: &ce::Mapping, table: &ce::ReadPointers) {
+    fn trace_pipe(&self, pipe: &Pipe, mapping: &ce::Mapping, table: &ce::ReadPointers) {
         use ce_hw::Kind;
         let (counters, tx, rx, tx_busy, rx_busy, samples) = {
             let state = pipe.state.lock();
+            if self.core.admission.crashed() {
+                return;
+            }
             let tx = state.owners.tx.as_ref().map(ce::Tx::in_flight);
             let rx = state.owners.rx.as_ref().map(ce::Rx::needed);
             if tx.is_none() && rx.is_none() {

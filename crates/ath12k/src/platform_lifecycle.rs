@@ -15,6 +15,7 @@ use crate::{platform_group::DiagnosticAdmission, qmi_host::MAX_CHIPS, transport:
 
 const CLOSED: usize = 1 << (usize::BITS - 1);
 const PAUSED: usize = 1 << (usize::BITS - 2);
+const CRASHED: usize = 1 << (usize::BITS - 3);
 const NON_ADMITTING: usize = CLOSED | PAUSED;
 
 /// Failure to acquire a software activity lease.
@@ -90,7 +91,7 @@ impl Admission {
             if state & NON_ADMITTING != 0 {
                 return Err(AdmissionError::Closed);
             }
-            if state == PAUSED - 1 {
+            if state == CRASHED - 1 {
                 return Err(AdmissionError::Exhausted);
             }
             match self.state.compare_exchange_weak(
@@ -141,6 +142,19 @@ impl Admission {
         self.state.fetch_or(CLOSED, Ordering::AcqRel);
     }
 
+    /// Close for a reported crash of an original firmware processor.
+    /// The crash remains visible to terminal CE paths that may run after
+    /// an orderly software close. This operation is IRQ-safe.
+    pub(crate) fn report_crash(&self) {
+        self.state.fetch_or(CLOSED | CRASHED, Ordering::AcqRel);
+    }
+
+    /// Whether an original firmware processor has reported a crash.
+    #[must_use = "reject new MMIO for the faulted firmware epoch"]
+    pub fn crashed(&self) -> bool {
+        self.state.load(Ordering::Acquire) & CRASHED != 0
+    }
+
     /// Whether a new operation may be admitted. This observation alone
     /// does not reserve a lease or replace producer serialization.
     #[must_use = "reject new operations after closure"]
@@ -152,7 +166,7 @@ impl Admission {
     /// This does not replace callback synchronization or a hardware fence.
     #[must_use = "verify closure and drainage before resource retirement"]
     pub fn drained(&self) -> bool {
-        self.state.load(Ordering::Acquire) & !PAUSED == CLOSED
+        self.state.load(Ordering::Acquire) & !(PAUSED | CRASHED) == CLOSED
     }
 }
 

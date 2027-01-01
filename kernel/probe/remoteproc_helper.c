@@ -439,3 +439,83 @@ int wireless_redox_root_watch_unregister(void *handle)
 		kfree(watch);
 	return ret;
 }
+
+int wireless_redox_crash_watch_register(void *child, const void *owner,
+		void (*crash)(const void *), void **output);
+int wireless_redox_crash_watch_unregister(void *handle);
+
+#ifdef RPROC_RETAINED_CRASH_NOTIFIER
+struct redox_crash_watch {
+	struct notifier_block notifier;
+	struct rproc *child;
+	struct rproc *root;
+	const void *owner;
+	void (*crash)(const void *owner);
+};
+
+static int wireless_redox_crash_event(struct notifier_block *nb,
+				      unsigned long action, void *data)
+{
+	struct redox_crash_watch *watch =
+		container_of(nb, struct redox_crash_watch, notifier);
+
+	/* Identity is the original held processor, never a name or index. */
+	if (data == watch->child || data == watch->root)
+		watch->crash(watch->owner);
+	return NOTIFY_DONE;
+}
+
+static void wireless_redox_crash_watch_free(struct redox_crash_watch *watch)
+{
+	put_device(&watch->child->dev);
+	put_device(&watch->root->dev);
+	kfree(watch);
+}
+#endif
+
+int wireless_redox_crash_watch_register(void *child, const void *owner,
+		void (*crash)(const void *), void **output)
+{
+#ifdef RPROC_RETAINED_CRASH_NOTIFIER
+	struct redox_userpd *pair = child;
+	struct redox_crash_watch *watch;
+	int ret;
+
+	watch = kzalloc(sizeof(*watch), GFP_KERNEL);
+	if (!watch)
+		return -ENOMEM;
+	/* Keep the exact identities live until atomic unregister has joined. */
+	watch->child = pair->child;
+	watch->root = pair->root;
+	get_device(&watch->child->dev);
+	get_device(&watch->root->dev);
+	watch->owner = owner;
+	watch->crash = crash;
+	watch->notifier.notifier_call = wireless_redox_crash_event;
+	ret = rproc_register_retained_crash_notifier(&watch->notifier);
+	if (ret) {
+		wireless_redox_crash_watch_free(watch);
+		return ret;
+	}
+	*output = watch;
+#else
+	/* Legacy providers retain the original SSR and paired observations. */
+	*output = NULL;
+#endif
+	return 0;
+}
+
+int wireless_redox_crash_watch_unregister(void *handle)
+{
+#ifdef RPROC_RETAINED_CRASH_NOTIFIER
+	struct redox_crash_watch *watch = handle;
+	int ret;
+
+	ret = rproc_unregister_retained_crash_notifier(&watch->notifier);
+	if (!ret)
+		wireless_redox_crash_watch_free(watch);
+	return ret;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
