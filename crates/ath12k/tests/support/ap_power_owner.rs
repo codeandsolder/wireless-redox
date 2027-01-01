@@ -579,6 +579,61 @@ fn inactive_ap() -> Result<(Transport, Endpoint, VifTarget), String> {
 }
 
 #[test]
+fn native_ap_default_queues_are_a_complete_cancellable_wmi_command() -> Result<(), String> {
+    let (mut transport, wmi, ap) = inactive_ap()?;
+    program_2ghz(&mut transport, wmi, ap.radio)?;
+    let initial = transport.available(wmi);
+    for phy in [Phy::Ofdm, Phy::He] {
+        let edca = check(ApEdca::for_admission(&Admission::default(), phy))?
+            .ok_or("missing stock AP defaults")?;
+        let frame = check(transport.prepare_ap_wmm(ap, edca))?;
+        // Firmware order is BE, BK, VI, VO. TXOP uses units of 32 µs.
+        let wire = [
+            0x500d,
+            0x00c7_0078,
+            ap.vdev, // Fixed command and VDEV
+            0x00c7_0018,
+            15,
+            1023,
+            3,
+            0,
+            0,
+            0, // BE
+            0x00c7_0018,
+            15,
+            1023,
+            7,
+            0,
+            0,
+            0, // BK
+            0x00c7_0018,
+            7,
+            15,
+            2,
+            94,
+            0,
+            0, // VI
+            0x00c7_0018,
+            3,
+            7,
+            2,
+            47,
+            0,
+            0, // VO
+            0, // wmm_param_type
+        ];
+        assert_eq!(
+            &frame.bytes()[8..],
+            wire.map(u32::to_le_bytes).as_flattened()
+        );
+        check(transport.cancel(frame.into_reservation(), None))?;
+        assert_eq!(transport.available(wmi), initial);
+        assert_eq!(transport.reserved(wmi), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn native_ap_wmm_is_typed_and_retries_the_original_ce_publication() -> Result<(), String> {
     let (mut transport, wmi, ap) = inactive_ap()?;
     let edca = wmm_fixture()?;

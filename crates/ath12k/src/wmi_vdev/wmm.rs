@@ -45,17 +45,20 @@ impl ApEdca {
     /// WMI header, fixed record with four AC structures, and parameter type.
     pub const COMMAND_BYTES: usize = 128;
 
-    /// Clamp the stock OFDM AP queues to the live grant's AP restrictions.
+    /// Program the stock OFDM AP queues even without extra WMM restrictions.
+    /// A signed rule can only tighten those local transmit parameters.
+    /// Other PHY classes have no default queue table here.
     /// Callers must revalidate the original grant through publication.
     ///
     /// # Errors
     /// A restricted waveform outside the native OFDM/HE AP contract, or
     /// a restriction that cannot be represented by the stock queue contract.
     pub fn for_admission(admission: &Admission, phy: Phy) -> Result<Option<Self>, Error> {
+        let native = matches!(phy, Phy::Ofdm | Phy::He);
         let Some(wmm) = admission.wmm else {
-            return Ok(None);
+            return Ok(native.then_some(Self(OFDM_AP)));
         };
-        if !matches!(phy, Phy::Ofdm | Phy::He) {
+        if !native {
             return Err(Error::InvalidRequest);
         }
         let mut queues = OFDM_AP;
@@ -166,10 +169,21 @@ mod tests {
     }
 
     #[test]
-    fn no_rule_skips_wmm_and_malformed_limits_fail_closed() -> Result<(), Error> {
+    fn no_rule_uses_defaults_only_for_the_supported_waveforms() -> Result<(), Error> {
         for phy in [Phy::Ofdm, Phy::He] {
+            assert_eq!(
+                ApEdca::for_admission(&Admission::default(), phy)?,
+                Some(ApEdca(OFDM_AP))
+            );
+        }
+        for phy in [Phy::Cck, Phy::Eht] {
             assert_eq!(ApEdca::for_admission(&Admission::default(), phy)?, None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_limits_never_fall_back_to_defaults() {
         for malformed in [
             edca(0, 7, 2, 20),
             edca(5, 7, 2, 20),
@@ -191,6 +205,5 @@ mod tests {
                 Err(Error::InvalidRequest)
             );
         }
-        Ok(())
     }
 }
