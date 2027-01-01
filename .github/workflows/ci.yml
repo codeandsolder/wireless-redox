@@ -58,9 +58,10 @@ jobs:
               "crates/ath12k/examples/scan_reference.rs",
               "crates/ath12k/src/scan.rs",
               "scripts/reference/scan_oracle.c",
+              "scripts/reference/prepare-openwrt-nl80211.sh",
               "scripts/scan-parity.sh"
             ],
-            "command": "cache=\"$HOME/.cache/ci-reference-inputs/wireless-redox\"\nreference=$(scripts/reference/prepare-openwrt-nl80211.sh --cached \"$cache\")\nscripts/scan-parity.sh \"$cache/backports-6ec76a4cb0988b5382b2fc5053610a56ada90b8ef6a5a4f2807cd433badb9454.tar.zst\" \"$reference\" \"$CARGO_TARGET_DIR\" \"$SCCACHE_BIN\" cc"
+            "command": "cache=\"$HOME/.cache/ci-reference-inputs/wireless-redox\"\narchive=$(scripts/reference/prepare-openwrt-nl80211.sh --archive \"$cache\")\nscripts/scan-parity.sh \"$archive\" \"$RUNNER_TEMP\" \"$CARGO_TARGET_DIR\" \"$SCCACHE_BIN\" cc"
           }
         ]
   merge-gate:
