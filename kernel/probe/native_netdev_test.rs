@@ -78,6 +78,7 @@ module! {
 
 unsafe extern "C" {
     fn wireless_redox_test_rx_payload() -> c_int;
+    fn wireless_redox_test_rx_accounting() -> c_int;
 }
 
 struct NativeNetdevTest {
@@ -91,6 +92,8 @@ impl kernel::Module for NativeNetdevTest {
     fn init(_: &'static ThisModule) -> Result<Self> {
         // SAFETY: the isolated kernel test creates and releases its own skbs.
         kernel::error::to_result(unsafe { wireless_redox_test_rx_payload() })?;
+        // SAFETY: the test owns its unregistered netdev and per-CPU stats.
+        kernel::error::to_result(unsafe { wireless_redox_test_rx_accounting() })?;
         let registration = Registration::register(
             wireless_cfg80211::runtime::production::NoGlobal,
             production_core::Capacities {

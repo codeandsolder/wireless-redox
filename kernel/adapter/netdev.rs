@@ -703,6 +703,7 @@ impl Receive<'_> {
 
     pub(super) fn account(&self, bytes: u32, accepted: bool) {
         // SAFETY: the receive gate holds the original registration live.
+        // The network core owns the drop statistic after enqueue.
         unsafe { wireless_redox_netdev_rx_result(self.device.0.as_ptr(), bytes, accepted) };
     }
 }

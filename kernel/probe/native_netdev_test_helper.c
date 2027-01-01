@@ -7,6 +7,8 @@
 #include <linux/rtnetlink.h>
 #include <net/net_namespace.h>
 
+#include "netdev_abi.h"
+
 int wireless_redox_test_early_open(int ifindex);
 
 int wireless_redox_test_early_open(int ifindex)
@@ -37,7 +39,48 @@ int wireless_redox_rx_skb_destination(struct sk_buff *skb, const u8 *destination
 int wireless_redox_rx_skb_payload(const struct sk_buff *skb, u8 *output, u32 bytes);
 struct sk_buff *wireless_redox_rx_skb_clone_range(struct sk_buff *skb, u32 offset, u32 bytes);
 int wireless_redox_rx_skb_chain(struct sk_buff *head, struct sk_buff *part);
+int wireless_redox_rx_skb_enqueue(struct sk_buff *skb, struct net_device *dev,
+                                  bool checksum_verified);
 int wireless_redox_test_rx_payload(void);
+int wireless_redox_test_rx_accounting(void);
+
+int wireless_redox_test_rx_accounting(void)
+{
+    static const struct net_device_ops ops = { .ndo_get_stats64 = dev_get_tstats64 };
+    static const u8 frame[ETH_ZLEN] = { [12] = 0x08, [13] = 0x00 };
+    struct rtnl_link_stats64 stats = {};
+    struct net_device *dev = alloc_etherdev(0);
+    struct sk_buff *skb;
+    int ret = -ENOMEM;
+
+    if (!dev)
+        return ret;
+    dev->netdev_ops = &ops;
+    dev->tstats = netdev_alloc_pcpu_stats(struct pcpu_sw_netstats);
+    if (!dev->tstats)
+        goto out;
+
+    wireless_redox_netdev_rx_result(dev, 64, true);
+    skb = alloc_skb(sizeof(frame), GFP_KERNEL);
+    if (!skb)
+        goto free_stats;
+    skb_put_data(skb, frame, sizeof(frame));
+    /* A device that has never been opened is rejected by the backlog. */
+    if (wireless_redox_rx_skb_enqueue(skb, dev, false) != NET_RX_DROP) {
+        ret = -EINVAL;
+        goto free_stats;
+    }
+    wireless_redox_netdev_rx_result(dev, sizeof(frame), false);
+    dev_get_stats(dev, &stats);
+    ret = stats.rx_packets == 1 && stats.rx_bytes == 64 &&
+          stats.rx_dropped == 1 && !stats.rx_errors ? 0 : -EINVAL;
+free_stats:
+    free_percpu(dev->tstats);
+    dev->tstats = NULL;
+out:
+    free_netdev(dev);
+    return ret;
+}
 
 int wireless_redox_test_rx_payload(void)
 {
