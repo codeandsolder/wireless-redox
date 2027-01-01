@@ -1135,10 +1135,14 @@ impl RuntimeUpper for Upper {
         }
         let sink: Arc<dyn rx::Sink> = Arc::new(commands::RxSink(service), GFP_KERNEL)
             .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        // A single aggregate can fill a poll, and NAPI can poll again
+        // before the process worker runs. Buffer four polls and service
+        // one per invocation, retaining the single ordered consumer.
+        let poll = usize::from(super::napi::POLL_WEIGHT);
         let worker = rx::Worker::allocate(
             self.member.boot(),
-            NonZeroUsize::new(64).ok_or(dispatch::Error::PROTOCOL)?,
-            NonZeroUsize::new(16).ok_or(dispatch::Error::PROTOCOL)?,
+            NonZeroUsize::new(4 * poll).ok_or(dispatch::Error::PROTOCOL)?,
+            NonZeroUsize::new(poll).ok_or(dispatch::Error::PROTOCOL)?,
             sink,
         )
         .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
