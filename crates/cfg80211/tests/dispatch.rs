@@ -2486,6 +2486,42 @@ fn station_authorization_is_connection_wide_and_exact() -> TestResult {
 }
 
 #[test]
+fn netifd_automatic_power_is_an_isolated_phy_request() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let id = wiphy(&mut registry)?;
+    let frontend = Frontend::new(id);
+    for (mode, retry, expected) in [
+        (0, false, true),
+        (0, true, false),
+        (1, false, false),
+        (2, false, false),
+    ] {
+        let msg = message(u::NL80211_CMD_SET_WIPHY, |a| {
+            a.u32(u::NL80211_ATTR_WIPHY, id.index())?;
+            a.u32(u::NL80211_ATTR_WIPHY_TX_POWER_SETTING, mode)?;
+            if mode != 0 {
+                a.u32(u::NL80211_ATTR_WIPHY_TX_POWER_LEVEL, 1400)?;
+            }
+            if retry {
+                a.u8(u::NL80211_ATTR_WIPHY_RETRY_SHORT, 7)?;
+            }
+            Ok(())
+        })?;
+        let Operation::SetWiphy(radio, None, mut config) =
+            checked(prepare(context(), &msg, 0, &registry, &frontend))?.operation
+        else {
+            return Err("set wiphy".into());
+        };
+        assert_eq!(radio, id);
+        assert_eq!(config.automatic_power_only(), expected);
+        config.unsupported_parameters = true;
+        assert!(!config.automatic_power_only());
+    }
+    Ok(())
+}
+
+#[test]
 fn hostapd_confirms_the_untagged_ap_station_port() -> TestResult {
     let mut authority = authority()?;
     let mut registry = authority.registry();

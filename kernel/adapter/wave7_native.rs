@@ -715,6 +715,17 @@ impl Control<Published, RequestBuffer> for Device {
             return Err(dispatch::Error::BUSY);
         }
         match request.command().operation {
+            // Netifd requests automatic power on the PHY when UCI has no
+            // override. This AP always uses firmware rate control under the
+            // installed board and regulatory limits. There is no override
+            // to clear, and this confirmation cannot install an RF grant.
+            dispatch::Operation::SetWiphy(id, None, config)
+                if self.id == Some(id)
+                    && self.regulatory.as_deref().is_some_and(rf::Control::installed)
+                    && config.automatic_power_only() =>
+            {
+                Ok(Accepted::Respond(Response::Ack))
+            }
             dispatch::Operation::SetWiphy(id, Some(target), config) => {
                 if id != target.id().wiphy() {
                     return Err(dispatch::Error::STALE);
