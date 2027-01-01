@@ -8,8 +8,9 @@ use wireless_ath12k::{
     cookie_pool::{self, Layout, Pool, Slot},
     transport::BootIdentity,
     tx_owner,
-    wbm::{self, Completion, FirmwareStatus, Release, Terminal},
+    wbm::{self, AckRate, Completion, FirmwareStatus, Release, Terminal},
 };
+use wireless_ieee80211::phy::Guard;
 
 fn check<T, E: Debug>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| format!("{error:?}"))
@@ -69,6 +70,36 @@ fn terminal(
 ) -> Result<Terminal, String> {
     check(directory.terminal(epoch, completion(reference, 0, 0)?))?
         .ok_or_else(|| "nonterminal".to_owned())
+}
+
+#[test]
+fn station_he_report_uses_the_acknowledged_tqm_fields_without_a_bitrate() -> Result<(), String> {
+    let mut raw = [0; 8];
+    raw[3] = 1 << 31;
+    for (sgi, gi) in [(0, Guard::Ns800), (2, Guard::Ns1600), (3, Guard::Ns3200)] {
+        raw[5] = 1 | (4 << 4) | (sgi << 10) | (10 << 12);
+        let report = check(Completion::parse(&bytes(raw)))?;
+        assert_eq!(report.ack_rate(), Some(AckRate::He20 { mcs: 10, gi }));
+        assert_eq!(report.legacy_ack_bitrate(), None);
+    }
+
+    for (word, bits) in [
+        (2, 1 << 31), // internal error
+        (2, 3),       // opaque firmware completion
+        (2, 2 << 13), // missing ACK
+        (3, 1 << 31), // invalid TQM details
+        (5, 1),       // invalid rate stats
+        (5, 1 << 1),  // 40 MHz
+        (5, 2 << 4),  // EHT
+        (5, 2 << 10), // 400 ns
+        (5, 6 << 12), // HE MCS 12
+        (5, 1 << 16), // OFDMA
+    ] {
+        let mut invalid = raw;
+        invalid[word] ^= bits;
+        assert_eq!(check(Completion::parse(&bytes(invalid)))?.ack_rate(), None);
+    }
+    Ok(())
 }
 
 #[test]

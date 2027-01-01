@@ -8,6 +8,7 @@
 //! addresses are numeric identities, never dereferenced here.
 
 use core::num::NonZeroU16;
+use wireless_ieee80211::phy::Guard;
 
 use crate::{
     cookie::{self, Cookie, Directory, Reference},
@@ -118,6 +119,20 @@ impl Release {
     pub const fn known_status(self) -> bool {
         !matches!(self, Self::Tqm { reason: 15 })
     }
+}
+
+/// Rate evidence for one acknowledged TX frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AckRate {
+    /// Validated CCK or OFDM bitrate in 100-kbit/s units.
+    Legacy(NonZeroU16),
+    /// HE20 rate fields. TQM supplies neither NSS nor DCM.
+    He20 {
+        /// Observed HE modulation and coding scheme.
+        mcs: u8,
+        /// Observed HE guard interval.
+        gi: Guard,
+    },
 }
 
 /// Raw rate fields; interpretation into mac80211 rates is a separate step.
@@ -261,6 +276,16 @@ impl Completion {
     /// TQM completion has no spatial-stream count for HT and newer modes.
     #[must_use = "use only a validated legacy rate from a real completion"]
     pub fn legacy_ack_bitrate(self) -> Option<NonZeroU16> {
+        match self.ack_rate()? {
+            AckRate::Legacy(rate) => Some(rate),
+            AckRate::He20 { .. } => None,
+        }
+    }
+
+    /// Rate fields observed on an acknowledged TQM release. Restrict
+    /// incomplete HE observations to 20 MHz without a resource allocation.
+    #[must_use = "report only the fields supplied by this completion"]
+    pub fn ack_rate(self) -> Option<AckRate> {
         if self.internal_error() || self.release() != Some(Release::Tqm { reason: 0 }) {
             return None;
         }
@@ -272,7 +297,11 @@ impl Completion {
         if rate.bandwidth != 0 || rate.ofdma {
             return None;
         }
-        legacy_data_bitrate(rate.packet_type, rate.mcs)
+        if rate.packet_type == 4 {
+            let (mcs, gi) = crate::he_mcs_gi(rate.mcs, rate.guard_interval)?;
+            return Some(AckRate::He20 { mcs, gi });
+        }
+        legacy_data_bitrate(rate.packet_type, rate.mcs).map(AckRate::Legacy)
     }
 
     /// Decode the TQM-specific overlay when applicable.

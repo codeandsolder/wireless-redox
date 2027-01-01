@@ -1109,16 +1109,16 @@ impl<M: Copy> Terminal<M> {
             radio.complete(publication, Completion::Unmeasured, now)?
         };
         let packet = self.packet.take().ok_or(Failure::Ownership)?;
-        let legacy_bitrate = packet
+        let rate = packet
             .status()
-            .and_then(wireless_ath12k::wbm::Completion::legacy_ack_bitrate);
+            .and_then(wireless_ath12k::wbm::Completion::ack_rate);
         let (packet, _, acknowledged, _) = packet.into_parts();
         Ok((
             packet,
             terminal,
             status::TxOutcome {
                 acked: acknowledged,
-                legacy_bitrate,
+                rate,
             },
         ))
     }

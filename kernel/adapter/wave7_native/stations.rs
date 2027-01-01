@@ -2,9 +2,9 @@
 //! Per-association measurements sampled from the original native owners.
 
 use super::super::wave7_datapath::status::TxOutcome;
-use core::{cell::Cell, num::NonZeroU16};
+use core::cell::Cell;
 use kernel::time::{BootTime, ClockSource};
-use wireless_ath12k::rx_compact::RateSample;
+use wireless_ath12k::{rx_compact::RateSample, wbm::AckRate};
 use wireless_cfg80211::dispatch::replies::{
     ByteCount, Counters, LinkRate, StationInfo, with_he_mcs_gi,
 };
@@ -34,7 +34,7 @@ pub(super) struct Measurements {
     latest_ns: Cell<Option<u64>>,
     tx: Cell<Traffic>,
     rx: Cell<Traffic>,
-    tx_bitrate: Cell<Option<NonZeroU16>>,
+    tx_rate: Cell<Option<AckRate>>,
     rx_rate: Cell<RateSample>,
 }
 
@@ -61,6 +61,14 @@ fn with_rx_rate<R>(sample: RateSample, consume: impl FnOnce(Option<LinkRate<'_>>
     consume(sample.bitrate().map(rate))
 }
 
+fn with_tx_rate<R>(sample: Option<AckRate>, consume: impl FnOnce(Option<LinkRate<'_>>) -> R) -> R {
+    match sample {
+        Some(AckRate::Legacy(value)) => consume(Some(rate(u32::from(value.get())))),
+        Some(AckRate::He20 { mcs, gi }) => with_he_mcs_gi(mcs, gi, consume),
+        None => consume(None),
+    }
+}
+
 impl Measurements {
     pub(super) fn publish(&mut self) {
         self.association_ns = boottime_ns();
@@ -77,7 +85,7 @@ impl Measurements {
         Traffic::record(&self.tx, 1, u64::from(bytes));
         if outcome.acked {
             self.latest_ns.set(boottime_ns());
-            self.tx_bitrate.set(outcome.legacy_bitrate);
+            self.tx_rate.set(outcome.rate);
         }
     }
 
@@ -90,24 +98,23 @@ impl Measurements {
         let rx = self.rx.get();
         let tx = self.tx.get();
         with_rx_rate(self.rx_rate.get(), |rx_rate| {
-            consume(StationInfo {
-                inactive_ms: elapsed(now, self.latest_ns.get(), 1_000_000),
-                connected_seconds: elapsed(now, self.association_ns, 1_000_000_000),
-                assoc_at: self.association_ns,
-                flags: Some(flags),
-                tx_rate: self
-                    .tx_bitrate
-                    .get()
-                    .map(|bitrate| rate(u32::from(bitrate.get()))),
-                rx_rate,
-                counters: Counters {
-                    rx_bytes: Some(ByteCount::Wide(rx.bytes)),
-                    tx_bytes: Some(ByteCount::Wide(tx.bytes)),
-                    rx_packets: Some(rx.packets),
-                    tx_packets: Some(tx.packets),
-                    ..Counters::default()
-                },
-                ..StationInfo::default()
+            with_tx_rate(self.tx_rate.get(), |tx_rate| {
+                consume(StationInfo {
+                    inactive_ms: elapsed(now, self.latest_ns.get(), 1_000_000),
+                    connected_seconds: elapsed(now, self.association_ns, 1_000_000_000),
+                    assoc_at: self.association_ns,
+                    flags: Some(flags),
+                    tx_rate,
+                    rx_rate,
+                    counters: Counters {
+                        rx_bytes: Some(ByteCount::Wide(rx.bytes)),
+                        tx_bytes: Some(ByteCount::Wide(tx.bytes)),
+                        rx_packets: Some(rx.packets),
+                        tx_packets: Some(tx.packets),
+                        ..Counters::default()
+                    },
+                    ..StationInfo::default()
+                })
             })
         })
     }

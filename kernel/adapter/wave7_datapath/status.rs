@@ -2,8 +2,9 @@
 //! Shared bounded control-port credits with original Wave7 skb ownership.
 
 use super::super::{genl, host_skb::HostSkb, tx_skb, wireless_core::Arena};
-use core::num::{NonZeroU16, NonZeroU64};
+use core::num::NonZeroU64;
 use kernel::prelude::*;
+use wireless_ath12k::wbm::AckRate;
 use wireless_cfg80211::{
     dispatch::{
         self,
@@ -23,12 +24,12 @@ pub(crate) fn allocate(count: usize, cookies: Cookies) -> Result<Queue> {
         .map_err(|error| Error::from_errno(error.linux()))
 }
 
-/// ACK status and the independently valid legacy bitrate from the same
+/// ACK status and the independently valid rate fields from the same
 /// original TX completion. Software retirement has neither.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TxOutcome {
     pub(crate) acked: bool,
-    pub(crate) legacy_bitrate: Option<NonZeroU16>,
+    pub(crate) rate: Option<AckRate>,
 }
 
 pub(crate) type Joined = (HostSkb, mac::Terminal, TxOutcome);
