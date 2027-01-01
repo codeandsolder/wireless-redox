@@ -11,10 +11,10 @@ first target is SAE with CCMP and required management protection on a
 20 MHz primary. The normal discovery image keeps AP commands disabled.
 
 The [RF profile](wave7-rf-profile.md), signed host rules, actual firmware
-country transaction and runtime grant must agree. The build and control
-tests do not establish an encrypted over-the-air connection. The
-[stock measurements](wave7-stock-20mhz.md) describe the comparison
-system. Warm removal still depends on a physical DMA fence. The following
+country transaction and runtime grant must agree. See the [native traffic
+results](wave7-native-20mhz.md) for protected associations,
+reconnects and the [stock measurements](wave7-stock-20mhz.md)
+for comparison. Warm removal still depends on a physical DMA fence. The following
 sections record the earlier component checkpoints and their limitations.
 
 ## Ownership and behavior

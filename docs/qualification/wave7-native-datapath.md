@@ -12,8 +12,9 @@ once before publication. See [AP control](wave7-native-control.md) for
 the current operating scope.
 
 The earlier milestones below document the component builds in order.
-The [stock comparison](wave7-stock-20mhz.md) is the baseline for a future
-encrypted native run. Original DMA resources remain owned through
+The [encrypted native runs](wave7-native-20mhz.md) used the same TCP
+workload as the [stock comparison](wave7-stock-20mhz.md).
+Original DMA resources remain owned through
 uncertain teardown. Neither the compile-only adapter nor a successful
 [retained recovery](wave7-retained-umac.md) proves physical isolation.
 

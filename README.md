@@ -22,11 +22,13 @@ checked ring setup and peer mapping events; native SRNG cursor ownership,
 REO pending status slots and allocation retirement with actual REO descriptors;
 WBM terminal completion decoding, checked cookie conversion and batched TX owner
 transfer; checked TCL, scatter/gather and TSO descriptor construction.
-Native driver foundations and shared kernel integration are present;
-physical production bind, boot and traffic qualification remain in progress.
+The [Wave 7 cold-boot AP](docs/qualification/wave7-native-20mhz.md)
+has carried encrypted TCP in both directions on the integrated 2.4 GHz
+radio. This is an opt-in diagnostic configuration. Production lifecycle
+and performance qualification remain in progress.
 
 See [architecture](docs/architecture.md) and [reference](docs/reference.md).
-Host tests use Cargo; target modules will use the kernel's Kbuild and exact
+Host tests use Cargo. Target modules use the kernel's Kbuild and exact
 Rust toolchain. All protocol crates must compile without std or external
 dependencies where practical. Do not copy packet data to cross subsystem APIs.
 
