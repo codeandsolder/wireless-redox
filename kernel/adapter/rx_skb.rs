@@ -428,10 +428,17 @@ impl From<rx_admission::Error> for DeliveryError {
     }
 }
 
-/// A detached packet and the validated header that belongs to it.
+// Keep the checked first-header path. Later subframes can select a
+// collector, but cannot bind a key until the original header is recovered.
+enum Selection<'a> {
+    First(rx_admission::CheckedLookup<'a>),
+    Member { peer: Resolved, route: Route, metadata: &'a Metadata },
+}
+
 pub(crate) struct Prepared<'a> {
     packet: &'a mut Option<Chain<RxPacket, CpuSlots>>,
-    checked: &'a rx_admission::CheckedLookup<'a>,
+    selection: &'a Selection<'a>,
+    epoch: u64,
 }
 
 impl Prepared<'_> {
@@ -441,31 +448,65 @@ impl Prepared<'_> {
         metadata: &Metadata,
         version: MetadataVersion,
         registry: &super::peer_group::Group,
+        epoch: u64,
         run: impl FnOnce(Prepared<'_>) -> R,
     ) -> core::result::Result<R, DeliveryError> {
         let route = Route::from_packet(&packet, version)?;
-        let checked = registry.with_peers(|peers| {
+        let selection = registry.with_peers(|peers| -> core::result::Result<_, DeliveryError> {
             let peers = peers.ok_or(ENODEV)?;
-            rx_admission::CheckedLookup::new(peers, route, metadata).map_err(DeliveryError::from)
+            if metadata.msdu.first() {
+                Ok(Selection::First(rx_admission::CheckedLookup::new(peers, route, metadata)?))
+            } else {
+                let peer = rx_admission::native_ap_peer(peers, route, *metadata)?;
+                Ok(Selection::Member { peer, route, metadata })
+            }
         })?;
         let mut packet = Some(packet);
-        Ok(run(Prepared { packet: &mut packet, checked: &checked }))
+        Ok(run(Prepared { packet: &mut packet, selection: &selection, epoch }))
     }
 
-    pub(crate) fn peer(&self) -> Resolved { self.checked.peer() }
+    pub(crate) fn peer(&self) -> Resolved {
+        match self.selection {
+            Selection::First(checked) => checked.peer(),
+            Selection::Member { peer, .. } => *peer,
+        }
+    }
 
-    pub(crate) fn metadata(&self) -> &Metadata { self.checked.metadata() }
+    pub(crate) fn metadata(&self) -> &Metadata {
+        match self.selection {
+            Selection::First(checked) => checked.metadata(),
+            Selection::Member { metadata, .. } => metadata,
+        }
+    }
+
+    pub(crate) const fn epoch(&self) -> u64 { self.epoch }
 
     #[inline(never)]
     pub(crate) fn capture<K>(
         self,
         registry: &super::peer_group::Group,
         tables: &KeyTables<'_, K>,
+        collector: &Collector,
     ) -> core::result::Result<Queued, DeliveryError> {
-        let metadata = *self.checked.metadata();
+        let mut metadata = *self.metadata();
+        let checked;
+        let lookup = match self.selection {
+            Selection::First(first) => first,
+            Selection::Member { peer, route, .. } => {
+                collector.continue_native(self.packet.as_ref().ok_or(EINVAL)?, &mut metadata, self.epoch)?;
+                checked = registry.with_peers(|peers| {
+                    let peers = peers.ok_or(ENODEV)?;
+                    rx_admission::CheckedLookup::new(peers, *route, &metadata).map_err(DeliveryError::from)
+                })?;
+                if checked.peer() != *peer {
+                    return Err(rx_admission::Error::ChangedBinding.into());
+                }
+                &checked
+            }
+        };
         let binding = registry.with_peers(|peers| {
             let peers = peers.ok_or(ENODEV)?;
-            self.checked.capture(peers, tables).map_err(DeliveryError::from)
+            lookup.capture(peers, tables).map_err(DeliveryError::from)
         })?;
         Ok(Queued { packet: self.packet.take().ok_or(EINVAL)?, metadata, binding })
     }
@@ -742,6 +783,7 @@ impl Drop for Ready<'_> {
 pub(crate) struct Collector {
     assembly: Assembly,
     packets: KVec<Queued>,
+    epoch: Option<u64>,
 }
 
 impl Collector {
@@ -749,6 +791,7 @@ impl Collector {
         Self {
             assembly: Assembly::new(limits),
             packets: KVec::new(),
+            epoch: None,
         }
     }
 
@@ -759,14 +802,45 @@ impl Collector {
     /// Expire or flush this domain before changing its station/key owner.
     pub(crate) fn clear(&mut self) -> u16 {
         let count = self.assembly.parts();
+        self.epoch = None;
         self.packets.clear();
         self.assembly.clear();
         count
     }
 
+    /// Only the immediate successor of an unconsumed member can share
+    /// that MPDU's header. A dropped chain leaves a gap even if the next
+    /// successful enqueue has the expected MSDU ordinal.
+    #[inline(never)]
+    fn continue_native(
+        &self,
+        packet: &Chain<RxPacket, CpuSlots>,
+        metadata: &mut Metadata,
+        epoch: u64,
+    ) -> core::result::Result<(), DeliveryError> {
+        let first = self.packets.first().ok_or(EINVAL)?;
+        let previous = self.packets.last().ok_or(EINVAL)?;
+        if self.epoch != Some(epoch)
+            || self.packets.len() != usize::from(self.parts())
+            || !packet.follows_reo(&previous.packet)
+            || first.packet.buffer_count() != 1
+            || packet.buffer_count() != 1
+        {
+            return Err(EINVAL.into());
+        }
+        rx_admission::native_ap_continuation(
+            (first.packet.first_event(), &first.metadata),
+            (packet.first_event(), metadata),
+            self.parts(),
+            packet.single_descriptor(RxPacket::zeroed_refill),
+        )?;
+        Ok(())
+    }
+
     fn append(
         &mut self,
         packet: Queued,
+        epoch: Option<u64>,
     ) -> core::result::Result<(u16, AssemblyProgress), DeliveryError> {
         let discarded = if packet.metadata.msdu.first() {
             self.clear()
@@ -787,6 +861,10 @@ impl Collector {
             self.clear();
             return Err(ENOMEM.into());
         }
+        match progress {
+            AssemblyProgress::Pending => self.epoch = epoch,
+            AssemblyProgress::Ready => self.epoch = None,
+        }
         Ok((discarded, progress))
     }
 
@@ -795,8 +873,9 @@ impl Collector {
     pub(crate) fn push_live(
         &mut self,
         packet: Queued,
+        epoch: u64,
     ) -> core::result::Result<Option<Ready<'_>>, DeliveryError> {
-        match self.append(packet)?.1 {
+        match self.append(packet, Some(epoch))?.1 {
             AssemblyProgress::Pending => Ok(None),
             AssemblyProgress::Ready => {
                 self.assembly.clear();
@@ -810,7 +889,7 @@ impl Collector {
         &mut self,
         packet: Queued,
     ) -> core::result::Result<Collected, DeliveryError> {
-        let (discarded, progress) = self.append(packet)?;
+        let (discarded, progress) = self.append(packet, None)?;
         let complete = match progress {
             AssemblyProgress::Pending => None,
             AssemblyProgress::Ready => {

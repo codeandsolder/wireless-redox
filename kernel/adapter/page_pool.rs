@@ -97,9 +97,9 @@ impl Prepared {
         Self::create(device, boot, count, Some(domain.clone()), None)
     }
 
-    /// Independent status pool whose complete original window is seeded on
-    /// every allocation, including recycled pages. CPU writes require a
-    /// bidirectional DMA map; ordinary RX and shared EDMA are unchanged.
+    /// Independent pool whose complete original window is seeded on every
+    /// allocation, including recycled pages. CPU writes require a
+    /// bidirectional DMA map. Shared EDMA pages cannot use this mode.
     pub(crate) fn seeded(
         device: DeviceRef,
         boot: BootIdentity,
@@ -321,6 +321,12 @@ pub(crate) struct Page {
 unsafe impl Send for Page {}
 
 impl Page {
+    /// Return the synchronized window only for a pool that cleared it
+    /// before the device acquired this exact refill, including on reuse.
+    pub(crate) fn zeroed_refill(&self) -> Option<&[u8]> {
+        (self.cpu && self.inner.seed == Some(0)).then(|| self.bytes())
+    }
+
     pub(crate) const fn window(&self) -> Window {
         self.window
     }

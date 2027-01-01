@@ -207,6 +207,96 @@ fn scratch(count: usize) -> Vec<Option<CpuBuffer<Page>>> {
 }
 
 #[test]
+fn reo_adjacency_survives_detach_and_counts_entire_chains() -> Result<(), String> {
+    fixture(
+        &[normal(0, 1), normal(0, 4), normal(0, 2), normal(0, 3)],
+        |group, mut queue, _| {
+            let mut budget = Budget::new(4, 8);
+            let layout = check(Layout::new(128))?;
+            let mut ring = check(Assembler::new_reo(scratch(2), 0))?;
+            let mut packet = |length, count| {
+                for _ in 0..count {
+                    check(ring.push(cpu(&mut queue, &mut budget)?))?;
+                }
+                check(check(ring.finish(layout, end(length), group))?.detach(scratch(count)))
+            };
+            let first = packet(40, 1)?;
+            let mut middle = packet(2000, 2)?;
+            let last = packet(80, 1)?;
+            assert!(middle.follows_reo(&first));
+            assert!(last.follows_reo(&middle));
+            assert!(!last.follows_reo(&first));
+            assert!(!first.follows_reo(&middle));
+            assert!(middle.next().is_some());
+            assert!(!last.follows_reo(&middle));
+            assert!(!middle.follows_reo(&first));
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn lost_claim_rejected_descriptor_and_origin_change_break_reo_adjacency() -> Result<(), String> {
+    fixture(
+        &[
+            normal(0, 1),
+            normal(0, 0),
+            normal(0, 1 << 17),
+            normal(0, 0),
+            normal(1, 2),
+        ],
+        |group, mut queue, _| {
+            let mut budget = Budget::new(6, 8);
+            let layout = check(Layout::new(128))?;
+            let mut ring = check(Assembler::new_reo(scratch(1), 2))?;
+            let mut next = |ring: &mut Assembler<Page, Vec<Option<CpuBuffer<Page>>>>| {
+                let ready = check(ring.push(cpu(&mut queue, &mut budget)?))?;
+                if let Progress::Dropped(reason) = ready {
+                    assert_eq!(reason, Error::RejectedEvent);
+                    return Ok::<_, String>(None);
+                }
+                let part = check(ring.finish(layout, end(90), group))?;
+                Ok(Some(check(part.detach(scratch(1)))?))
+            };
+            let first = next(&mut ring)?.ok_or("missing first")?;
+            ring.invalidate(Some(false));
+            let second = next(&mut ring)?.ok_or("missing second")?;
+            assert!(!second.follows_reo(&first));
+            assert!(next(&mut ring)?.is_none());
+            let third = next(&mut ring)?.ok_or("missing third")?;
+            assert!(!third.follows_reo(&second));
+            let other = next(&mut ring)?.ok_or("missing fourth")?;
+            assert!(!other.follows_reo(&third));
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn reported_ring_id_does_not_substitute_for_physical_destination() -> Result<(), String> {
+    fixture(&[normal(0, 3); 6], |group, mut queue, _| {
+        let mut budget = Budget::new(6, 8);
+        let layout = check(Layout::new(128))?;
+        let mut next = |ring: &mut Assembler<Page, Vec<Option<CpuBuffer<Page>>>>| {
+            check(ring.push(cpu(&mut queue, &mut budget)?))?;
+            check(check(ring.finish(layout, end(90), group))?.detach(scratch(1)))
+        };
+        let mut left = check(Assembler::new_reo(scratch(1), 0))?;
+        let mut right = check(Assembler::new_reo(scratch(1), 1))?;
+        let mut unknown = check(Assembler::new(scratch(1)))?;
+        let first = next(&mut left)?;
+        let other = next(&mut right)?;
+        let next_other = next(&mut right)?;
+        assert!(next_other.follows_reo(&other));
+        assert!(!next_other.follows_reo(&first));
+        assert!(next(&mut left)?.follows_reo(&first));
+        let a = next(&mut unknown)?;
+        assert!(!next(&mut unknown)?.follows_reo(&a));
+        Ok(())
+    })
+}
+
+#[test]
 fn three_pages_form_one_zero_copy_packet_and_three_refills() -> Result<(), String> {
     fixture(
         &[normal(1, 5), normal(1, 4), normal(1, 2)],
