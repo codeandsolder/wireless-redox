@@ -403,6 +403,35 @@ const fn cap(kind: u16, bytes: &'static [u8]) -> Capability<'static> {
 }
 
 #[test]
+fn partial_he_rx_fields_preserve_absent_bitrate_nss_dcm_and_ru() -> Test {
+    use wireless_cfg80211::dispatch::replies::with_he_mcs_gi;
+    use wireless_ieee80211::phy::Guard;
+
+    let [interface, _] = interfaces()?;
+    for (guard, code) in [(Guard::Ns800, 0), (Guard::Ns1600, 1), (Guard::Ns3200, 2)] {
+        with_he_mcs_gi(7, guard, |rx_rate| -> Test {
+            let mut wire = [0; 512];
+            let info = StationInfo {
+                rx_rate,
+                ..StationInfo::default()
+            };
+            let len = check(report(interface, info).encode(
+                false,
+                false,
+                Encoding::new(&mut wire, 0, true),
+            ))?;
+            let attrs = station_attrs(&wire[..len], interface, 0, true, false)?;
+            let rate = children(one(&attrs, 14)?)?;
+            assert_eq!(rate.len(), 2);
+            exact(&rate, 13, &[7])?;
+            exact(&rate, 15, &[code])
+        })?;
+    }
+    with_he_mcs_gi(12, Guard::Ns800, |rate| assert!(rate.is_none()));
+    Ok(())
+}
+
+#[test]
 fn rates_preserve_phy_fields_and_bitrate_boundaries() -> Test {
     let [interface, _] = interfaces()?;
     let phy: &[&[Capability<'_>]] = &[

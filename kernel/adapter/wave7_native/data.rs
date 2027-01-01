@@ -386,13 +386,15 @@ impl Data {
         self.station_revision = self.station_revision.saturating_add(1);
     }
 
-    pub(super) fn station(
+    #[inline(never)]
+    pub(super) fn with_station<R>(
         &self,
         view: InterfaceView,
         selection: StationSelection,
-    ) -> dispatch::Result<Option<StationRecord<'static>>> {
+        consume: impl FnOnce(Option<StationRecord<'_>>) -> dispatch::Result<R>,
+    ) -> dispatch::Result<R> {
         let Ok(bss) = self.bss(view.id) else {
-            return Ok(None);
+            return consume(None);
         };
         let Some(remote) = self
             .accounting
@@ -409,7 +411,7 @@ impl Data {
             })
             .min_by_key(|remote| remote.control.identity().station().generation())
         else {
-            return Ok(None);
+            return consume(None);
         };
         let ap = bss.ap().map_err(super::commands::rejected)?;
         let flags = remote
@@ -417,16 +419,18 @@ impl Data {
             .station_flags(ap)
             .map_err(super::commands::rejected)?;
         let [a, b, c, d, ..] = self.station_revision.to_le_bytes();
-        Ok(Some(StationRecord {
-            incarnation: remote.control.identity().station().generation(),
-            report: replies::Station {
-                interface: view,
-                peer: remote.control.address(),
-                generation: u32::from_le_bytes([a, b, c, d]),
-                info: remote.measurements.info(flags),
-                mlo: None,
-            },
-        }))
+        remote.measurements.with_info(flags, |info| {
+            consume(Some(StationRecord {
+                incarnation: remote.control.identity().station().generation(),
+                report: replies::Station {
+                    interface: view,
+                    peer: remote.control.address(),
+                    generation: u32::from_le_bytes([a, b, c, d]),
+                    info,
+                    mlo: None,
+                },
+            }))
+        })
     }
 
     /// Retire partial hardware-split MPDUs before any peer/key/vdev owner

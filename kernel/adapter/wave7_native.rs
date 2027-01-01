@@ -929,7 +929,7 @@ impl Frontend<Published, RequestBuffer> for Device {
         self.station_revision(view)
             .ok_or(dispatch::Error::UNSUPPORTED)?;
         let data = self.data.as_deref().ok_or(dispatch::Error::NO_DEVICE)?;
-        consume(data.station(view, selection)?)
+        data.with_station(view, selection, consume)
     }
     fn scan_generation(&self) -> Option<u32> {
         None
