@@ -125,7 +125,7 @@ impl ApPeer {
                 Ok(Progress::Retained)
             }
             Change::Associate => {
-                self.prepare_association(
+                let port = self.prepare_association(
                     ap,
                     runtime,
                     authority,
@@ -133,8 +133,11 @@ impl ApPeer {
                     intent.parameters(),
                     policy,
                 )?;
+                // On reconnect hostapd can add a new peer with its old
+                // AUTHORIZED flag. For a protected BSS the new port stays
+                // closed until hostapd installs the new PTK and authorizes it.
+                let authorize = authorize == Some(true) && port.allows_keyless_authorization();
                 self.intent = intent;
-                let authorize = authorize == Some(true);
                 if authorize {
                     self.pending_station = Some(Pending::Authorization(true));
                 }
