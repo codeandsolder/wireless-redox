@@ -8,21 +8,24 @@
 //! bounded by its own TLV, not by the enclosing HTC message.
 
 use crate::{
+    ce_hw::Chip,
     peer::{self, LinkId, Registry, Resolved},
-    transport::{BootIdentity, Radio, VifTarget},
+    transport::{BootIdentity, Radio, RadioReady, VifTarget},
     wmi::{self, Message, MessageId, Tag},
+    wmi_init::Decap,
 };
 use wireless_ieee80211::{
     block_ack,
-    channel::Channel,
+    channel::{Band, Channel},
     discovery::{self, Observation},
     frame::{Frame, FrameType},
     management::Header,
 };
 use wireless_mac80211::{
     bip::{Binding, Crypto},
+    crypto::{Engine, Provider},
     pmf::{self, Admitted, Decrypt, Peer},
-    rx_security::{BipKeys, Keys, Proof, Scope, Traffic},
+    rx_security::{Algorithm, BipKeys, Keys, Proof, Scope, Traffic},
 };
 
 /// Original firmware management receive status bitfield.
@@ -113,6 +116,8 @@ pub enum Error {
     Peer(peer::Error),
     /// Protected management frame admission or integrity verification failed.
     Protection(pmf::Error),
+    /// The acknowledged hardware or association does not establish this WMI format.
+    UnsupportedProtectedFormat,
     /// Received frame does not match the selected live association.
     WrongAssociation,
     /// Received frequency does not match the qualified channel.
@@ -550,6 +555,7 @@ impl ApRoute {
 pub struct Associated<'a> {
     peer: Resolved,
     revision: Option<u64>,
+    band: Band,
     frame: Frame<'a>,
     header: Header,
     bytes: &'a [u8],
@@ -590,6 +596,7 @@ impl ApRoute {
         Ok(Associated {
             peer,
             revision: registry.tx_revision(link).ok(),
+            band: self.channel.band,
             frame,
             header,
             bytes,
@@ -680,6 +687,54 @@ impl<'a> Associated<'a> {
             revision: self.revision,
             admitted,
         })
+    }
+
+    /// Verify the retained on-air MIC of a firmware-decoded native AP
+    /// management frame. The producer must be the original WMI RX endpoint.
+    /// Stock ath12k `ath12k_mgmt_rx_event` (Linux 6.18.64) documents the
+    /// decrypted body with Protected set. Its CCMP consumer expects the IV
+    /// and MIC extent to remain. The host still verifies the actual tag bytes.
+    ///
+    /// # Errors
+    /// Unknown producer profile, incorrect association, missing or different
+    /// cipher, invalid retained tag, or other protected management rejection.
+    pub fn admit_native_ap_wmi<K: AsRef<[u8]>, P: Provider<K>>(
+        self,
+        ready: &RadioReady,
+        policy: Peer,
+        keys: &mut Keys<K>,
+        crypto: &mut Engine<P>,
+        scratch: &'a mut [u8],
+    ) -> Result<AssociatedAdmission<'a>, Error> {
+        let plan = ready.plan();
+        if ready.radio() != self.peer.spec.vif.radio
+            || plan.chip() != Chip::Ipq5332
+            || plan.resources().decap() != Decap::NativeWifi
+            || self.band != Band::Ghz2
+            || self.peer.mld.is_some()
+            || self.header.group()
+            || !self.protected()
+            || !matches!(
+                policy,
+                Peer::Known {
+                    associated: true,
+                    pmf: true,
+                    pairwise_required: true,
+                    encrypted_association: false,
+                    ..
+                }
+            )
+        {
+            return Err(Error::UnsupportedProtectedFormat);
+        }
+        let &[_, _, _, flags, ..] = self.frame.body() else {
+            return Err(pmf::Error::InvalidCrypto.into());
+        };
+        let epoch = keys.epoch(flags >> 6).ok_or(pmf::Error::MissingKey)?;
+        if epoch.algorithm() != Algorithm::Ccmp128 {
+            return Err(Error::UnsupportedProtectedFormat);
+        }
+        self.admit_encrypted(policy, keys, &mut crypto.retained_management_mic(), scratch)
     }
 }
 

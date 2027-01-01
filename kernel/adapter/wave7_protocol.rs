@@ -567,8 +567,9 @@ impl htc::Protocol for Protocol {
                 }
             }
             Event::ManagementRx { .. } => {
+                let epoch = self.0.rx_guard.snapshot();
                 if let Some(route) = self.0.management() {
-                    management::Route::receive(&route, delivery);
+                    management::Route::receive(&route, delivery, epoch);
                 }
             }
             event @ (Event::Vdev { .. } | Event::Key { .. } | Event::Peer { .. }) => {

@@ -92,6 +92,8 @@ pub enum Error<E> {
     Security(rx_security::Error),
     /// TKIP per-MPDU ICV did not match.
     Icv,
+    /// Management plaintext did not match the retained on-air tag.
+    ManagementMic,
     /// Confirmed whole-MSDU Michael failure after replay preflight.
     Michael(MichaelFailure),
 }
@@ -207,6 +209,19 @@ struct Crypt<'a> {
     direction: Direction,
 }
 
+impl<'a> Crypt<'a> {
+    const fn management(input: pmf::EncryptedInput<'a>, direction: Direction) -> Self {
+        Self {
+            algorithm: input.algorithm,
+            frame: input.frame,
+            number: input.number,
+            spp: false,
+            addresses: Some(input.link_addresses),
+            direction,
+        }
+    }
+}
+
 impl<P> Engine<P> {
     /// Construct with a prepared synchronous primitive provider.
     pub const fn new(provider: P) -> Self {
@@ -217,6 +232,16 @@ impl<P> Engine<P> {
     #[must_use = "retain the reusable primitive workspace"]
     pub fn into_provider(self) -> P {
         self.provider
+    }
+
+    /// Verify a management body already decoded by the selected receive
+    /// producer. The original extended IV and on-air tag must be retained.
+    /// The caller selects this format before authentication.
+    pub fn retained_management_mic<K: AsRef<[u8]>>(&mut self) -> impl pmf::Decrypt<K> + '_
+    where
+        P: Provider<K>,
+    {
+        RetainedManagementMic(self)
     }
 
     fn crypt<K: AsRef<[u8]>>(
@@ -557,30 +582,57 @@ impl<K: AsRef<[u8]>, P: Provider<K>> pmf::Decrypt<K> for Engine<P> {
         key: &K,
         scratch: &'a mut [u8],
     ) -> Result<&'a [u8], Self::Error> {
-        let tag_bytes = aead::tag_bytes(input.algorithm).ok_or(Error::Invalid)?;
-        let encrypted = input.frame.body().get(8..).ok_or(Error::Invalid)?;
-        let bytes = encrypted
-            .len()
-            .checked_sub(tag_bytes)
-            .ok_or(Error::Invalid)?;
-        let body = scratch.get_mut(..bytes).ok_or(Error::Invalid)?;
+        let (encrypted, received_tag) = management_body(input).ok_or(Error::Invalid)?;
+        let body = scratch.get_mut(..encrypted.len()).ok_or(Error::Invalid)?;
         let mut tag = [0; 16];
-        tag[..tag_bytes].copy_from_slice(&encrypted[bytes..]);
-        body.copy_from_slice(&encrypted[..bytes]);
+        let tag = &mut tag[..received_tag.len()];
+        tag.copy_from_slice(received_tag);
+        body.copy_from_slice(encrypted);
         self.crypt(
             key,
-            Crypt {
-                algorithm: input.algorithm,
-                frame: input.frame,
-                number: input.number,
-                spp: false,
-                addresses: Some(input.link_addresses),
-                direction: Direction::Open,
-            },
+            Crypt::management(input, Direction::Open),
             &mut [body],
-            &mut tag[..tag_bytes],
+            tag,
         )?;
         Ok(body)
+    }
+}
+
+fn management_body(input: pmf::EncryptedInput<'_>) -> Option<(&[u8], &[u8])> {
+    let tag_bytes = aead::tag_bytes(input.algorithm)?;
+    let data = input.frame.body().get(8..)?;
+    data.split_at_checked(data.len().checked_sub(tag_bytes)?)
+}
+
+struct RetainedManagementMic<'a, P>(&'a mut Engine<P>);
+
+impl<K: AsRef<[u8]>, P: Provider<K>> pmf::Decrypt<K> for RetainedManagementMic<'_, P> {
+    type Error = Error<P::Error>;
+
+    fn authenticate<'a>(
+        &mut self,
+        input: pmf::EncryptedInput<'a>,
+        key: &K,
+        scratch: &'a mut [u8],
+    ) -> Result<&'a [u8], Self::Error> {
+        let (plaintext, received_tag) = management_body(input).ok_or(Error::Invalid)?;
+        let body = scratch.get_mut(..plaintext.len()).ok_or(Error::Invalid)?;
+        let mut computed = [0; 16];
+        let computed = &mut computed[..received_tag.len()];
+        body.copy_from_slice(plaintext);
+        self.0.crypt(
+            key,
+            Crypt::management(input, Direction::Seal),
+            &mut [body],
+            computed,
+        )?;
+        let valid = equal(computed, received_tag);
+        self.0.provider.erase(body);
+        self.0.provider.erase(computed);
+        if !valid {
+            return Err(Error::ManagementMic);
+        }
+        Ok(plaintext)
     }
 }
 

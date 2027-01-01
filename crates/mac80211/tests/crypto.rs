@@ -6,7 +6,7 @@ use wireless_ieee80211::{frame::Frame, scatter::Span};
 use wireless_mac80211::{
     bip::{self, Crypto as _},
     crypto::{Direction, Engine, Error, Provider, Receive, TxBatch, aead},
-    pmf::{Decrypt as _, EncryptedInput},
+    pmf::{self, Decrypt as _, EncryptedInput},
     rx_fragments::{Domain, PacketNumber, raw::michael_mic},
     rx_security::{
         Algorithm, BipAlgorithm, CapturedKey, Install, KeyEpoch, Keys, Outcome, Scope, Traffic,
@@ -24,6 +24,7 @@ const DOMAIN: Domain = Domain {
 #[derive(Debug, Default)]
 struct Primitive {
     fail: bool,
+    management_vector: bool,
     calls: usize,
     erased: Vec<usize>,
 }
@@ -33,9 +34,9 @@ impl Provider<Vec<u8>> for Primitive {
 
     fn aead(
         &mut self,
-        _: &Vec<u8>,
-        _: Algorithm,
-        _: &aead::Input,
+        key: &Vec<u8>,
+        algorithm: Algorithm,
+        input: &aead::Input,
         body: &mut [&mut [u8]],
         tag: &mut [u8],
         direction: Direction,
@@ -47,6 +48,21 @@ impl Provider<Vec<u8>> for Primitive {
                 span.fill(0x5a);
             }
             return Err(());
+        }
+        if self.management_vector {
+            let [body] = body else { return Err(()) };
+            if direction != Direction::Seal
+                || algorithm != Algorithm::Ccmp128
+                || key.as_slice() != MANAGEMENT_KEY
+                || input.aad() != MANAGEMENT_AAD
+                || input.nonce.bytes() != [1, 0x10, 4, 6, 7, 8, 9, 10, 1, 2, 3, 4, 5, 6, 0, 0]
+                || *body != [8, 0, 1, 2]
+            {
+                return Err(());
+            }
+            body.copy_from_slice(&[0xc4, 0x85, 0x51, 0x49]);
+            tag.copy_from_slice(&MANAGEMENT_TAG);
+            return Ok(());
         }
         if direction == Direction::Open && !tag.iter().all(|&b| b == 0x55) {
             return Err(());
@@ -102,7 +118,15 @@ fn install(keys: &mut Keys<Vec<u8>>, algorithm: Algorithm) -> Result<KeyEpoch, S
         Algorithm::Ccmp128 | Algorithm::Gcmp128 => 16,
         Algorithm::Tkip | Algorithm::Ccmp256 | Algorithm::Gcmp256 => 32,
     };
-    let mut key = Some(vec![0x31; length]);
+    install_material(keys, algorithm, vec![0x31; length])
+}
+
+fn install_material(
+    keys: &mut Keys<Vec<u8>>,
+    algorithm: Algorithm,
+    material: Vec<u8>,
+) -> Result<KeyEpoch, String> {
+    let mut key = Some(material);
     let mut retired = None;
     let Install::Program(operation) =
         check(keys.stage(0, algorithm, None, &mut key, &mut retired))?
@@ -509,6 +533,99 @@ fn management_traits_dispatch_without_relaxing_authentication() -> Result<(), St
         [0x55; 16]
     );
     assert_eq!(engine.into_provider().calls, 1);
+    Ok(())
+}
+
+// RFC 3610 CCM format, evaluated independently with OpenSSL-backed AESCCM.
+const MANAGEMENT_KEY: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+const MANAGEMENT_AAD: [u8; 22] = [
+    0xd0, 0x40, 2, 1, 2, 3, 4, 5, 4, 6, 7, 8, 9, 10, 6, 11, 12, 13, 14, 15, 0, 0,
+];
+const MANAGEMENT_TAG: [u8; 8] = [0x3a, 0xd8, 0xcc, 0xac, 0x9d, 0x0d, 0xd7, 0x3c];
+
+#[test]
+fn management_plaintext_with_retained_tag_requires_current_key_and_pn() -> Result<(), String> {
+    let policy = pmf::Peer::Known {
+        associated: true,
+        pmf: true,
+        pairwise_required: true,
+        beacon_required: false,
+        encrypted_association: false,
+    };
+    let mut packet = [0; 44];
+    packet[..24].copy_from_slice(&header(0x40d0, 0)[..24]);
+    packet[24..32].copy_from_slice(&[6, 5, 0, 0x20, 4, 3, 2, 1]);
+    packet[32..36].copy_from_slice(&[8, 0, 1, 2]);
+    packet[36..].copy_from_slice(&MANAGEMENT_TAG);
+    let mut keys = Keys::new(SCOPE, false);
+    let old = install_material(&mut keys, Algorithm::Ccmp128, MANAGEMENT_KEY.to_vec())?;
+    let initial_management = check(keys.floor(old.identity(), Traffic::Management))?;
+    let initial_data = check(keys.floor(old.identity(), Traffic::NonQos))?;
+    let mut engine = Engine::new(Primitive {
+        management_vector: true,
+        ..Primitive::default()
+    });
+    let mut scratch = [0xa5; 4];
+    let mut forged = packet;
+    forged[43] ^= 0x80;
+    assert_eq!(
+        pmf::encrypted(
+            check(Frame::parse(&forged))?,
+            policy,
+            SCOPE,
+            &mut keys,
+            &mut engine.retained_management_mic(),
+            &mut scratch,
+        )
+        .err(),
+        Some(pmf::Error::Authentication)
+    );
+    assert_eq!(
+        check(keys.floor(old.identity(), Traffic::Management))?,
+        initial_management
+    );
+    assert_eq!(scratch, [0; 4]);
+
+    let frame = check(Frame::parse(&packet))?;
+    let mut verifier = engine.retained_management_mic();
+    let admitted = check(pmf::encrypted(
+        frame,
+        policy,
+        SCOPE,
+        &mut keys,
+        &mut verifier,
+        &mut scratch,
+    ))?;
+    assert_eq!(admitted.body, &[8, 0, 1, 2]);
+    let proof = admitted.proof.ok_or("replay proof")?;
+    assert_eq!(proof.identity(), old.identity());
+    assert_eq!(
+        check(keys.floor(old.identity(), Traffic::Management))?,
+        Some(pn(0x0102_0304_0506)?)
+    );
+    assert_eq!(
+        check(keys.floor(old.identity(), Traffic::NonQos))?,
+        initial_data
+    );
+    assert!(matches!(
+        pmf::encrypted(frame, policy, SCOPE, &mut keys, &mut verifier, &mut scratch),
+        Err(pmf::Error::Key(_))
+    ));
+
+    let remove = check(keys.begin_remove(old.identity()))?;
+    check(keys.finish_remove(remove, Outcome::Accepted))?;
+    let next = install_material(&mut keys, Algorithm::Ccmp128, vec![0x64; 16])?;
+    assert_ne!(old, next);
+    let next_management = check(keys.floor(next.identity(), Traffic::Management))?;
+    assert_eq!(
+        pmf::encrypted(frame, policy, SCOPE, &mut keys, &mut verifier, &mut scratch).err(),
+        Some(pmf::Error::Authentication)
+    );
+    assert_eq!(
+        check(keys.floor(next.identity(), Traffic::Management))?,
+        next_management
+    );
+    assert_eq!(scratch, [0; 4]);
     Ok(())
 }
 

@@ -431,7 +431,10 @@ fn platform(error: Error) -> dispatch::Error {
 }
 
 enum Reception {
-    Management(Delivery<CpuPacket>),
+    Management {
+        delivery: Delivery<CpuPacket>,
+        epoch: Option<super::rx::Epoch>,
+    },
     Unexpected {
         interface: InterfaceId,
         source: [u8; 6],
@@ -511,8 +514,12 @@ impl Route {
 
     /// The original receive owner crosses the firmware callback without
     /// acquiring the HIF mutex or invoking netlink in the IRQ-facing path.
-    pub(in super::super) fn receive(this: &Arc<Self>, delivery: Delivery<CpuPacket>) {
-        Self::enqueue_rx(this, Reception::Management(delivery));
+    pub(in super::super) fn receive(
+        this: &Arc<Self>,
+        delivery: Delivery<CpuPacket>,
+        epoch: Option<super::rx::Epoch>,
+    ) {
+        Self::enqueue_rx(this, Reception::Management { delivery, epoch });
     }
 
     /// Queue the exact AP and transmitter selected by the receive owner.
@@ -538,7 +545,7 @@ impl Route {
         if queues.sealed {
             return;
         }
-        let management = matches!(frame, Reception::Management(_));
+        let management = matches!(frame, Reception::Management { .. });
         if queues.rx.push(frame).is_ok() {
             crate::irq_lock::reschedule(this.clone(), 0);
         } else if management {
@@ -607,7 +614,11 @@ impl Route {
             .transpose()
     }
 
-    fn process_rx(&self, delivery: &Delivery<CpuPacket>) -> DResult<()> {
+    fn process_rx(
+        &self,
+        delivery: &Delivery<CpuPacket>,
+        epoch: Option<super::rx::Epoch>,
+    ) -> DResult<()> {
         let Event::ManagementRx {
             radio,
             metadata,
@@ -623,7 +634,8 @@ impl Route {
         if frame.len() > MAX_FRAME {
             return Ok(());
         }
-        let delivered = match Frame::parse(frame).ok().and_then(Subtype::from_frame) {
+        let parsed = Frame::parse(frame).map_err(|_| dispatch::Error::PROTOCOL)?;
+        let delivered = match Subtype::from_frame(parsed) {
             Some(subtype) if subtype.in_mask(1 << 8) => {
                 return self.process_beacon(radio, metadata, frame);
             }
@@ -641,6 +653,14 @@ impl Route {
             let mut payload = Arena::allocate(frame.len() + 128, || 0).map_err(platform)?;
             let result = self.with_admission(|runtime| {
                 self.core.live(self.id, |device, registry| {
+                    // This is the original host capture epoch. The retained
+                    // MIC check still ties packets delayed below this queue
+                    // to the current pairwise key.
+                    if parsed.control().protected()
+                        && !epoch.is_some_and(|epoch| device.member.rx_guard().matches(epoch))
+                    {
+                        return Ok(None);
+                    }
                     device.management_rx(&runtime, registry, radio, metadata, frame, &mut payload)
                 })?
             })?;
@@ -857,7 +877,9 @@ impl WorkItem for Route {
     fn run(this: Arc<Self>) {
         while let Some(job) = this.next_job() {
             let result = match job {
-                Job::Receive(Reception::Management(delivery)) => this.process_rx(&delivery),
+                Job::Receive(Reception::Management { delivery, epoch }) => {
+                    this.process_rx(&delivery, epoch)
+                }
                 Job::Receive(Reception::Unexpected {
                     interface,
                     source,
