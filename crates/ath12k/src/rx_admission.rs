@@ -414,13 +414,13 @@ impl<'a> CheckedLookup<'a> {
     }
 
     /// The exact link incarnation needed for table selection.
-    #[must_use]
+    #[must_use = "select key tables for this peer incarnation"]
     pub const fn peer(&self) -> Resolved {
         self.lookup.peer
     }
 
     /// The compact descriptor paired with the original route.
-    #[must_use]
+    #[must_use = "use the descriptor validated with this route"]
     pub const fn metadata(&self) -> &Metadata {
         self.metadata
     }
