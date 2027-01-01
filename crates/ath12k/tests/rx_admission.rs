@@ -445,12 +445,99 @@ fn omitted_mpdu_start_needs_complete_independent_subframe_evidence() -> TestResu
     assert_eq!(restored.mpdu, head.mpdu);
     assert_eq!(restored.msdu, raw.msdu);
     assert_ne!(restored.msdu, head.msdu);
+    // An independently populated, identical original needs no substitution.
     check(rx_admission::native_ap_continuation(
         (a, &head),
         (b, &mut restored),
         1,
         None,
     ))?;
+    omitted_start_rejects_bad_continuations(a, b, &head, raw, &last, &r)?;
+    Ok(())
+}
+
+fn omitted_start_rejects_bad_continuations(
+    a: Event,
+    b: Event,
+    head: &Metadata,
+    raw: Metadata,
+    last: &[u8; 128],
+    ring: &[u8; 32],
+) -> TestResult {
+    for (held, image) in [
+        (0, Some(&last[..])),
+        (2, Some(&last[..])),
+        (1, None),
+        (1, Some(&last[..127])),
+    ] {
+        let mut next = raw;
+        assert!(
+            rx_admission::native_ap_continuation((a, head), (b, &mut next), held, image).is_err()
+        );
+        assert_eq!(next, raw);
+    }
+    for index in 48..128 {
+        let mut partial = *last;
+        partial[index] = 1;
+        let mut next = check(Metadata::decode(&partial, &partial))?;
+        let original = next;
+        assert_eq!(
+            rx_admission::native_ap_continuation((a, head), (b, &mut next), 1, Some(&partial),),
+            Err(Error::InvalidHeader)
+        );
+        assert_eq!(next, original);
+    }
+    for (index, bit) in [
+        (2, 64),
+        (8, 1),
+        (10, 4),
+        (10, 8),
+        (11, 16),
+        (11, 32),
+        (11, 64),
+        (12, 1),
+        (20, 1),
+        (21, 1),
+        (24, 1),
+        (32, 1),
+        (36, 1),
+        (43, 128),
+        (45, 4),
+    ] {
+        let mut data = *last;
+        data[index] ^= bit;
+        let mut next = check(Metadata::decode(&data, &data))?;
+        let original = next;
+        assert!(
+            rx_admission::native_ap_continuation((a, head), (b, &mut next), 1, Some(&data))
+                .is_err(),
+            "offset {index} bit {bit}"
+        );
+        assert_eq!(next, original);
+    }
+    for (index, bit) in [
+        (8, 1),
+        (9, 1),
+        (11, 8),
+        (11, 16),
+        (12, 1),
+        (16, 1),
+        (16, 2),
+        (16, 4),
+        (28, 2),
+        (29, 32),
+    ] {
+        let mut changed_ring = *ring;
+        changed_ring[index] ^= bit;
+        let changed = Event::Reo(check(ReoDestination::parse(&changed_ring))?);
+        let mut next = raw;
+        assert!(
+            rx_admission::native_ap_continuation((a, head), (changed, &mut next), 1, Some(last))
+                .is_err(),
+            "ring offset {index} bit {bit}"
+        );
+        assert_eq!(next, raw);
+    }
     Ok(())
 }
 
@@ -467,7 +554,10 @@ fn native_ap_collector_selection_is_not_header_admission() -> TestResult {
         bytes[48..].fill(0);
         let tail = check(Metadata::decode(&bytes, &bytes))?;
         let end = route(0, tail, peer)?;
-        assert_eq!(rx_admission::native_ap_peer(registry, end, tail), Ok(resolved));
+        assert_eq!(
+            rx_admission::native_ap_peer(registry, end, tail),
+            Ok(resolved)
+        );
         assert!(rx_admission::lookup(registry, end, tail).is_err());
         assert!(rx_admission::native_ap_peer(registry, first_route, tail).is_err());
         assert!(rx_admission::native_ap_peer(registry, route(0, tail, 4)?, tail).is_err());

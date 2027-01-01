@@ -484,14 +484,14 @@ pub type Packet<'a, T> = Chain<T, &'a mut [Option<CpuBuffer<T>>]>;
 
 impl<T, S: Storage<T>> Chain<T, S> {
     /// Number of synchronized receive buffers in this complete chain.
-    #[must_use]
+    #[must_use = "the buffer count describes the complete received packet"]
     pub fn buffer_count(&self) -> usize {
         self.slots.as_ref().len()
     }
 
     /// Inspect a single unconsumed CPU-owned compact descriptor. The
     /// caller establishes which pool and refill initialized this window.
-    #[must_use]
+    #[must_use = "the descriptor bytes must be validated before decoding"]
     pub fn single_descriptor(
         &self,
         bytes: impl for<'b> Fn(&'b T) -> Option<&'b [u8]>,
