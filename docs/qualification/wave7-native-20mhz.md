@@ -7,6 +7,9 @@ reached 94.39 Mbps upload and 93.64 Mbps download. The earlier runs
 below show what changed during bring-up, including the failed reconnect
 and broadcast tests.
 
+The [physical baseline](wave7-baseline-ath12k.md) compares the signed
+image with the later queue changes and indexes the cold return receipts.
+
 All tests used a dedicated wired management link and exclusive access
 to the router and client. A one-shot boot selected the original stock
 image for the next boot before exposing the driver. Each run kept the
@@ -302,3 +305,51 @@ settings and wired management link matched their original state.
 The temporary image remained on the inactive partition for a
 separately armed trial. The private evidence includes credentials
 and device identifiers. Only the digests are published here.
+
+## Periodic group rekey on 1 January 2027
+
+This trial used the signed packaged module from
+[wireless-redox #538](https://github.com/codeandsolder/wireless-redox/pull/538)
+and the source tree merged from
+[OpenWrt #88](https://github.com/codeandsolder/openwrt-acer-wave-7/pull/88).
+The wireless-redox revision was `208bb0e4b4042c4b577e6089fe68ef4dd4f8c1f4`.
+The OpenWrt source tree was `30b3f695ec267ab525337b4192863df7024b92dd`,
+merged as `44c98c8a3aafa7f64acf89171cdb106dc864741f`.
+The module SHA-256 was
+`6f3861a12be104ff273d6678af3e4aa18fd6a03c540ec0b419c627e1ed5166ed`.
+The AP used HE20 on channel 1 at 2412 MHz with WPA3-SAE, CCMP and
+required management frame protection. The hostapd group rekey interval
+was 30 seconds. Firmware reported a 20 dBm limit and two chains. These
+are controller values, not radiated power measurements.
+
+The default run from 05:58:45 to 06:03:23 UTC and split run from
+06:08:38 to 06:13:15 each used one association and three alternating
+30-second transfers in each direction. The default medians were
+99.241 Mbps upload and 110.866 Mbps download, with 1,351 and 25 TCP
+retransmissions respectively. Under temporary TX CPU 1 and RX CPU 2
+interrupt placement, medians were 112.226 Mbps upload and 121.632 Mbps
+download, with 369 and 32 retransmissions. Each measurement added one
+AP TX drop. The default run's increment was around association.
+All 12 protected station snapshots matched in each measurement.
+
+For default placement, median CPU 0 utilization was 99.01% on upload
+and 92.7% on download. Across all CPUs the medians were 26.21% and
+24.24%. With the split, all-CPU medians were 48.81% and 36.31%.
+All 120 idle pings returned in both runs. Median round-trip times were
+6.17 and 6.36 ms, 95th percentiles were 11.7 and 13.5 ms, and maxima
+were 28.6 and 25.3 ms. This is a fixed-order comparison, not evidence
+for changing the default interrupt placement.
+
+Across four associations, the single connection in each traffic
+measurement recorded 10 completed group key handshakes, with 26
+completed handshakes total and exactly four observed connects and
+disconnects. Two further fresh DHCP sessions each obtained a valid
+lease and passed all four ICMP directions. The peer identity and PMF
+matched before and after each 35-second delay. Broadcast ARP received
+three replies at each of three stages in both sessions, for 18 of 18
+replies. This was not a soak or crash test.
+
+The temporary interrupt masks were restored to configured CPUs 0–3
+with effective destination CPU 0. The client was idle and the stock
+cold return was verified. The temporary image remained staged for
+later trials. No final erase was claimed.
