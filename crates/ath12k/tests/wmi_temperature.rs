@@ -121,6 +121,43 @@ fn query_is_typed_but_observations_are_not_command_receipts() -> Result<(), Stri
 }
 
 #[test]
+fn split_native_amsdu_requires_acknowledged_integrated_he_profile() -> Result<(), String> {
+    use wireless_ath12k::wmi_vdev::{Channel, StartProfile, Streams};
+
+    let profile = |frequency, mode| StartProfile {
+        channel: Channel {
+            primary_mhz: frequency,
+            center_mhz: frequency,
+            mode,
+            flags: 0,
+            max_power: 20,
+            max_reg_power: 20,
+            max_antenna_gain: 0,
+        },
+        streams: Streams::default(),
+        he_ops: 0,
+        cac_duration_ms: 0,
+        regdomain: 0,
+        punct_bitmap: u32::MAX,
+    };
+    let integrated = profile(2412, 21);
+    let companion = profile(5180, 16);
+    for (chip, supported_profile, other_profile, expected) in [
+        (Chip::Ipq5332, integrated, companion, true),
+        (Chip::Qcn6432, companion, integrated, false),
+    ] {
+        let (mut transport, endpoint, _) = connected()?;
+        calibration_fixture::acknowledge(&mut transport, BOOT, endpoint, chip, false)?;
+        let ready = transport
+            .radio_ready()
+            .ok_or("missing acknowledged radio")?;
+        assert_eq!(ready.native_ap_amsdu(&supported_profile), expected);
+        assert!(!ready.native_ap_amsdu(&other_profile));
+    }
+    Ok(())
+}
+
+#[test]
 fn only_complete_reports_on_the_original_boot_pipe_endpoint_and_pdev_replace_sample()
 -> Result<(), String> {
     let (mut t, ep, other) = connected()?;

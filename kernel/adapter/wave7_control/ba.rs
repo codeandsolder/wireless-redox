@@ -415,10 +415,16 @@ impl ApPeer {
     }
 
     fn receive_amsdu<P: htc::Protocol>(&self, ap: &Ap, runtime: &Runtime<'_, P>) -> bool {
-        let he = self.association.as_ref().is_some_and(|association| {
-            let flags = association.parameters.parameters().flags;
-            flags.wme && flags.basic & Flags::HE != 0 && flags.extended & Flags::EHT == 0
-        });
+        let he = self
+            .association
+            .as_ref()
+            .is_some_and(|association| {
+                association
+                    .parameters
+                    .parameters()
+                    .flags
+                    .receive_native_amsdu()
+            });
         he && ap.tuning.as_ref().is_some_and(|tuning| {
             // check_live_port has already joined the actual VDEV start
             // profile to this AP's still-current bound RF grant.
