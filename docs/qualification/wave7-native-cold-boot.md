@@ -422,6 +422,9 @@ credentials file is managed separately by the operator.
 Offline verification: `wave7-ap-config-test.sh VERIFIED_RAM_ROOT
 OPENWRT_REPOSITORY OUT` uses the actual retained ARM64 UCI/ucode/jsonfilter
 and exact qualified retention-owner hashes in isolated namespaces.
+The generated AP explicitly sets `bss_load_update_period=0`; netifd passes
+that value to the signed hostapd configuration, disabling unsupported survey
+polling and its BSS Load advertisement.
 The test accepts either the original runtime or a verified AP root.
 For the latter it replays the earlier netifd owner from OpenWrt
 `0742d38ae2` as a negative control. The transaction fixtures simulate

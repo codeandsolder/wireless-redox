@@ -82,6 +82,7 @@ for spec in '2412 1 HT20 2g' '2412 1 HE20 2g' '2472 13 HE20 2g' '5180 36 HT20 5g
        $(uci get wireless.diag_bss.network) == lan &&
        $(uci get wireless.diag_bss.encryption) == sae+ccmp &&
        $(uci get wireless.diag_bss.ieee80211w) == 2 &&
+       $(uci get wireless.diag_bss.bss_load_update_period) == 0 &&
        $(uci get wireless.diag_bss.ssid) == "$(jq -r .ssid "$fixture/credentials.json")" &&
        $(uci get wireless.diag_bss.key) == "$(jq -r .key "$fixture/credentials.json")" ]]
     if [[ $mode == HE20 ]]; then
