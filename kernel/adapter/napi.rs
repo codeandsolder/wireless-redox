@@ -22,7 +22,7 @@ use wireless_ath12k::{
     dp_irq::{
         self, Batch, Deferred, Disposition, Gate, Inventory, Next, PollPlan, Queued, Running,
     },
-    dp_service::{GROUPS, Group},
+    dp_service::{GROUPS, Group, Work},
     transport::BootIdentity,
 };
 
@@ -406,8 +406,20 @@ impl<S: Service> Line<S> {
         core::ptr::from_ref(shared).cast_mut().cast()
     }
 
-    fn new(irq: NonZeroU32, shared: Arc<Shared<S>>) -> Result<Self> {
+    fn new(irq: NonZeroU32, shared: Arc<Shared<S>>, inventory: &Inventory) -> Result<Self> {
         let shared = KBox::new(shared, GFP_KERNEL)?;
+        // Identify the physical role without embedding a boot-specific IRQ
+        // number. Leave affinity to the host's interrupt policy.
+        let action = match inventory.dedicated_direct_ring(irq) {
+            Some(Work::Tx(0)) => kernel::c_str!("wireless-redox-dp-ipq5332-tx0"),
+            Some(Work::Tx(1)) => kernel::c_str!("wireless-redox-dp-ipq5332-tx1"),
+            Some(Work::Tx(2)) => kernel::c_str!("wireless-redox-dp-ipq5332-tx2"),
+            Some(Work::ReoDestination(0)) => kernel::c_str!("wireless-redox-dp-ipq5332-rx0"),
+            Some(Work::ReoDestination(1)) => kernel::c_str!("wireless-redox-dp-ipq5332-rx1"),
+            Some(Work::ReoDestination(2)) => kernel::c_str!("wireless-redox-dp-ipq5332-rx2"),
+            Some(Work::ReoDestination(3)) => kernel::c_str!("wireless-redox-dp-ipq5332-rx3"),
+            _ => kernel::c_str!("wireless-redox-dp"),
+        };
         // SAFETY: caller supplies exclusive allocated GIC lines, each
         // registered exactly once. Stable cookie survives free_irq.
         kernel::error::to_result(unsafe {
@@ -416,7 +428,7 @@ impl<S: Service> Line<S> {
                 Some(Self::handler),
                 None,
                 bindings::IRQF_NO_AUTOEN as c_ulong,
-                kernel::c_str!("wireless-redox-dp").as_char_ptr(),
+                action.as_char_ptr(),
                 Self::cookie(&shared),
             )
         })?;
@@ -491,7 +503,7 @@ impl<S: Service> Irqs<S> {
         }
         let mut lines = KVVec::with_capacity(inventory.lines().count(), GFP_KERNEL)?;
         for irq in inventory.lines() {
-            lines.push(Line::new(irq, shared.clone())?, GFP_KERNEL)?;
+            lines.push(Line::new(irq, shared.clone(), &inventory)?, GFP_KERNEL)?;
         }
         Ok(Self {
             shared,

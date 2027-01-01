@@ -269,6 +269,16 @@ impl Owner {
         if self.mapped.is_some() {
             return self.publish(runtime);
         }
+        self.advance_session(runtime)
+    }
+
+    // A mapped command can enter synchronous CE validation. It no longer
+    // needs the snapshot and preparation scratch from the previous step.
+    #[inline(never)]
+    fn advance_session<P: htc::Protocol>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+    ) -> Result<Progress> {
         let snapshot = runtime
             .controller
             .vdev_snapshot(self.session.target())

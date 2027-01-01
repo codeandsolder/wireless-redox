@@ -81,6 +81,7 @@ pub(crate) struct Ap {
     group: keys::Group,
     identity: LinkIdentity,
     intent: Option<Intent>,
+    tuning: Option<super::regulatory_control::ApTuning>,
     port_policy: Option<PortPolicy>,
     control_port: Option<wireless_cfg80211::runtime::control_port::ap::Binding>,
     pending: Option<Pending>,
@@ -163,6 +164,7 @@ impl Ap {
             group: keys::Group::new(self_peer.identity()).map_err(Failure::Kernel)?,
             identity,
             intent: None,
+            tuning: None,
             port_policy: None,
             control_port: None,
             pending: None,
@@ -264,16 +266,13 @@ impl Ap {
             .binding
             .validate(authority.registry, authority.rf, link, now_ms())
             .map_err(Failure::Dispatch)?;
-        let profile = authority
-            .firmware
-            .ap_tuning(runtime, grant)
-            .map_err(Failure::Kernel)?
-            .profile;
-        if runtime
-            .controller
-            .vdev_started(self.target())
-            .map_err(Failure::Prepare)?
-            != Some(profile)
+        let tuning = self.tuning.as_ref().ok_or(Failure::State(ApError::Stale))?;
+        if !authority.firmware.ap_tuning_current(runtime, tuning, grant)
+            || runtime
+                .controller
+                .vdev_started(self.target())
+                .map_err(Failure::Prepare)?
+                != Some(tuning.profile)
         {
             return Err(Failure::State(ApError::Stale));
         }
@@ -347,6 +346,24 @@ impl Ap {
             return Err(Failure::State(ApError::Busy));
         }
         self.retired_clients(runtime)?;
+        // Keep rule resolution off the stack that owns the parsed beacon,
+        // template, and reversible START transaction.
+        let tuning = authority
+            .firmware
+            .ap_start_tuning(runtime, grant.as_deref().ok_or(Failure::Kernel(EINVAL))?)
+            .map_err(Failure::Kernel)?;
+        self.start_qualified(authority, socket, request, grant, tuning)
+    }
+
+    #[inline(never)]
+    fn start_qualified<I: ProfileSource, R: PolicyProvider>(
+        &mut self,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        socket: Socket,
+        request: &ap::Start<'_>,
+        grant: &mut Option<KBox<Grant>>,
+        tuning: super::regulatory_control::ApTuning,
+    ) -> Outcome<()> {
         let mut port_policy = PortPolicy {
             ethertype: request.crypto.port.ethertype,
             clear_control: request.crypto.port.no_encrypt,
@@ -402,11 +419,7 @@ impl Ap {
         )?;
         let template = template(frame)?;
         native::control_wmm(template.wmm()).map_err(Failure::State)?;
-        let profile = authority
-            .firmware
-            .ap_tuning(runtime, grant.as_deref().ok_or(Failure::Kernel(EINVAL))?)
-            .map_err(Failure::Kernel)?
-            .profile;
+        let profile = tuning.profile;
         let link = self.shared.link_mut(self.identity).map_err(invalid)?;
         let config = Config {
             channel: grant.take().ok_or(Failure::Kernel(EINVAL))?,
@@ -447,6 +460,7 @@ impl Ap {
             start: intent,
             waveform,
         });
+        self.tuning = Some(tuning);
         self.port_policy = Some(port_policy);
         self.control_port = Some(control_port);
         Ok(())
@@ -608,6 +622,7 @@ impl Ap {
         )?;
         if pending.operation == Operation::Stop {
             self.intent = None;
+            self.tuning = None;
             self.port_policy = None;
             self.control_port = None;
         }
@@ -634,6 +649,7 @@ impl Ap {
             .map_err(invalid)?;
         self.pending = None;
         self.intent = None;
+        self.tuning = None;
         self.port_policy = None;
         self.control_port = None;
         Ok(retained)
@@ -657,6 +673,7 @@ impl Ap {
         )?;
         if self.phase()? == Phase::Stopped {
             self.intent = None;
+            self.tuning = None;
             self.port_policy = None;
             self.control_port = None;
         }

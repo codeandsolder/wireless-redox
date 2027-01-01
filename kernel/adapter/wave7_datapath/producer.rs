@@ -454,6 +454,31 @@ impl Cursor {
         self.release(radio, now)
     }
 
+    /// If this round made progress, try its successor under the same
+    /// scheduler lock. Only a later packet outcome can set progress again,
+    /// so this scans at most two rounds and selects at most one packet.
+    /// A blocked or declined round without progress still waits for a kick.
+    fn select_queue(
+        &mut self,
+        radio: &mut wireless_core::Radio<HostSkb>,
+        ac: Ac,
+    ) -> core::result::Result<Selection, Failure> {
+        let active = &mut self.rounds[ac.index()];
+        let progressed = &mut self.progressed[ac.index()];
+        if !*active {
+            *progressed = false;
+            *active = radio.start_round(ac);
+        }
+        while *active {
+            let selection = radio.next_queue(ac)?;
+            if !matches!(selection, Selection::Blocked) {
+                return Ok(selection);
+            }
+            *active = core::mem::take(progressed) && radio.start_round(ac);
+        }
+        Ok(Selection::Blocked)
+    }
+
     /// Select and prepare one original packet under Core. Release the
     /// exact selected queue before returning to the unlocked DMA phase.
     #[inline(never)]
@@ -487,23 +512,9 @@ impl Cursor {
             return Err(Failure::Ownership);
         }
         let now = authorities.clock.1;
-        if !self.rounds[ac.index()] {
-            self.progressed[ac.index()] = false;
-            self.rounds[ac.index()] = authorities.radio.start_round(ac);
-            if !self.rounds[ac.index()] {
-                return Ok(Step::Idle);
-            }
-        }
-        let queue = match authorities.radio.next_queue(ac)? {
+        let queue = match self.select_queue(authorities.radio, ac)? {
             Selection::Ready(queue) => queue,
-            Selection::Blocked => {
-                self.rounds[ac.index()] = false;
-                return Ok(if core::mem::take(&mut self.progressed[ac.index()]) {
-                    Step::Retry
-                } else {
-                    Step::Idle
-                });
-            }
+            Selection::Blocked => return Ok(Step::Idle),
             Selection::Retry => return Ok(Step::Retry),
         };
         self.selected = Some(queue);

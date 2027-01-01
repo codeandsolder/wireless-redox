@@ -962,6 +962,16 @@ enum Retirement {
     Cancelled,
 }
 
+impl Retirement {
+    const fn from_publication(published: bool) -> Self {
+        if published {
+            Self::Published
+        } else {
+            Self::Cancelled
+        }
+    }
+}
+
 /// Original management RX data and ancillary records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManagementRx<'a> {
@@ -4950,7 +4960,7 @@ impl Transport {
                 reservation,
             });
         }
-        self.retire(reservation, Retirement::Cancelled, None)?;
+        self.retire::<false>(reservation, None)?;
         slot.cancel_transport();
         Ok(())
     }
@@ -4979,30 +4989,29 @@ impl Transport {
         }
     }
 
-    fn validate_dependencies(
+    fn validate_dependencies<const PUBLISH: bool>(
         &self,
         reservation: &Reservation,
         peers: Option<&peer::Registry<'_>>,
-        publish: bool,
     ) -> Result<Option<wmi_key::Ticket>, Error> {
-        if publish {
+        if PUBLISH {
             self.check_twt_publication_drain(reservation.purpose)?;
             self.validate_radar_revision(reservation)?;
             self.validate_ap_setup_publication(reservation)?;
         }
         match reservation.purpose {
             Purpose::PpeRoute(ticket) => self
-                .validate_ppe_route(ticket, peers, publish)
+                .validate_ppe_route(ticket, peers, PUBLISH)
                 .map(|()| None),
             Purpose::PeerLinkPriority(ticket) => {
-                self.validate_peer_priority(ticket, peers, publish)?;
+                self.validate_peer_priority(ticket, peers, PUBLISH)?;
                 Ok(None)
             }
             Purpose::BroadcastTtlm {
                 target,
                 vdev_revision,
                 ..
-            } if publish => self
+            } if PUBLISH => self
                 .validate_broadcast_ttlm_publication(
                     target,
                     vdev_revision,
@@ -5015,25 +5024,25 @@ impl Transport {
                 .map(|()| None)
                 .map_err(Error::UlOfdma),
             Purpose::Tpc => self
-                .validate_tpc_publication(reservation, publish)
+                .validate_tpc_publication(reservation, PUBLISH)
                 .map(|()| None),
             Purpose::Echo(ticket) => {
                 self.echo.validate(ticket).map_err(Error::Echo)?;
                 Ok(None)
             }
             Purpose::TwtDialog(ticket) => self
-                .validate_twt_dialog_reservation(ticket, peers, publish)
+                .validate_twt_dialog_reservation(ticket, peers, PUBLISH)
                 .map(|()| None),
             Purpose::TwtRadio(ticket) => {
                 if !self.twt_radio.reserved(ticket) {
                     return Err(Error::InvalidReservation);
                 }
-                if publish {
+                if PUBLISH {
                     self.runtime_radio()?;
                 }
                 Ok(None)
             }
-            Purpose::SpatialReuse { vdev_revision, rf } if publish => {
+            Purpose::SpatialReuse { vdev_revision, rf } if PUBLISH => {
                 if vdev_revision != self.vdev_revision
                     || (rf
                         && (!self.rf_programmed()
@@ -5048,19 +5057,19 @@ impl Transport {
                     Ok(None)
                 }
             }
-            Purpose::ClockSnapshot(target) if publish => self
+            Purpose::ClockSnapshot(target) if PUBLISH => self
                 .validate_snapshot_publication(target, reservation.header.endpoint)
                 .map(|()| None),
             Purpose::Smps(ticket) => self
-                .validate_smps_reservation(ticket, peers, publish)
+                .validate_smps_reservation(ticket, peers, PUBLISH)
                 .map(|()| None),
-            Purpose::Key(serial) => self.validate_key(serial, peers, publish).map(Some),
-            Purpose::Link(command) => self.validate_link_command(command, publish).map(|()| None),
-            Purpose::Management(identity) if publish => {
+            Purpose::Key(serial) => self.validate_key(serial, peers, PUBLISH).map(Some),
+            Purpose::Link(command) => self.validate_link_command(command, PUBLISH).map(|()| None),
+            Purpose::Management(identity) if PUBLISH => {
                 self.check_management_vif(identity.target).map(|()| None)
             }
             Purpose::Vdev { ticket, .. }
-                if publish
+                if PUBLISH
                     && self
                         .key_peer
                         .is_some_and(|peer| peer.spec.vif == ticket.target()) =>
@@ -5069,19 +5078,19 @@ impl Transport {
             }
             Purpose::Vdev {
                 ticket, rf: true, ..
-            } if publish && self.ap_removals.published(ticket.target()) => {
+            } if PUBLISH && self.ap_removals.published(ticket.target()) => {
                 Err(Error::DynamicLink(dynamic_link::Error::Busy))
             }
-            Purpose::Vdev { rf: true, .. } if publish && !self.rf_programmed() => {
+            Purpose::Vdev { rf: true, .. } if PUBLISH && !self.rf_programmed() => {
                 Err(regulatory::Error::NotProgrammed.into())
             }
             Purpose::Vdev {
                 ticket,
                 delete: true,
                 ..
-            } if publish => Self::check_peer_drain(peers, ticket.target()).map(|()| None),
+            } if PUBLISH => Self::check_peer_drain(peers, ticket.target()).map(|()| None),
             Purpose::Peer(ticket) => self
-                .validate_peer_reservation(ticket, peers, publish)
+                .validate_peer_reservation(ticket, peers, PUBLISH)
                 .map(|()| None),
             _ => Ok(None),
         }
@@ -5680,10 +5689,9 @@ impl Transport {
     // Validate every original dependency and credit before changing any
     // owner. Direct cancellation/publication returns the original token
     // on failure, just as the batch CE validation path does.
-    fn validate_retirement(
+    fn validate_retirement<const PUBLISH: bool>(
         &self,
         reservation: &Reservation,
-        retirement: Retirement,
         peers: Option<&peer::Registry<'_>>,
     ) -> Result<ValidatedRetirement, Error> {
         if reservation.boot != self.boot {
@@ -5692,11 +5700,11 @@ impl Transport {
         if self.scope.is_some() {
             return Err(Error::InvalidReservation);
         }
-        let publish = retirement == Retirement::Published;
-        let command = self.retirement_command(reservation, retirement)?;
-        let key = self.validate_dependencies(reservation, peers, publish)?;
+        let command =
+            self.retirement_command(reservation, Retirement::from_publication(PUBLISH))?;
+        let key = self.validate_dependencies::<PUBLISH>(reservation, peers)?;
         let vdev = if let Purpose::Vdev { ticket, .. } = reservation.purpose {
-            Some(self.vdevs.validate(ticket, publish)?)
+            Some(self.vdevs.validate(ticket, PUBLISH)?)
         } else {
             None
         };
@@ -5707,14 +5715,15 @@ impl Transport {
         Ok(ValidatedRetirement { command, key, vdev })
     }
 
-    fn retire(
+    // Keep publication-only checks off the synchronous DMA rollback stack.
+    // The same constant selects validation and commit for this token.
+    fn retire<const PUBLISH: bool>(
         &mut self,
         reservation: Reservation,
-        retirement: Retirement,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
         let ValidatedRetirement { command, key, vdev } =
-            match self.validate_retirement(&reservation, retirement, peers.as_deref()) {
+            match self.validate_retirement::<PUBLISH>(&reservation, peers.as_deref()) {
                 Ok(validated) => validated,
                 Err(reason) => {
                     return Err(RetirementError {
@@ -5723,6 +5732,7 @@ impl Transport {
                     });
                 }
             };
+        let retirement = Retirement::from_publication(PUBLISH);
         let state = self.state_mut(reservation.header.endpoint);
         state.reserved -= reservation.credits;
         if retirement == Retirement::Cancelled {
@@ -5907,7 +5917,7 @@ impl Transport {
         if next > state.reserved {
             return Err(Error::InvalidReservation);
         }
-        if let Some(ticket) = self.validate_dependencies(reservation, peers, true)? {
+        if let Some(ticket) = self.validate_dependencies::<true>(reservation, peers)? {
             if publication.key.is_some() {
                 return Err(Error::InvalidReservation);
             }
@@ -6035,8 +6045,7 @@ impl Transport {
                 reservation,
             });
         }
-        self.retire(reservation, Retirement::Published, peers)
-            .map(|_| ())
+        self.retire::<true>(reservation, peers).map(|_| ())
     }
 
     /// Roll back an unpublished frame after DMA mapping or CE setup failure.
@@ -6057,7 +6066,7 @@ impl Transport {
                 reservation,
             });
         }
-        self.retire(reservation, Retirement::Cancelled, peers)
+        self.retire::<false>(reservation, peers)
     }
 
     /// Retire the exact original class and transport reservations together.
@@ -6089,7 +6098,7 @@ impl Transport {
                 });
             }
         };
-        self.retire(reservation, Retirement::Cancelled, None)?;
+        self.retire::<false>(reservation, None)?;
         cancellation.cancel();
         Ok(())
     }
@@ -6122,7 +6131,7 @@ impl Transport {
                 });
             }
         };
-        self.retire(reservation, Retirement::Cancelled, None)?;
+        self.retire::<false>(reservation, None)?;
         cancellation.cancel();
         Ok(())
     }
@@ -6154,7 +6163,7 @@ impl Transport {
                 });
             }
         };
-        self.retire(reservation, Retirement::Cancelled, None)?;
+        self.retire::<false>(reservation, None)?;
         cancellation.cancel();
         Ok(())
     }
@@ -6246,7 +6255,7 @@ impl Transport {
                 });
             }
         };
-        self.retire(reservation, Retirement::Cancelled, None)?;
+        self.retire::<false>(reservation, None)?;
         cancellation.cancel();
         Ok(())
     }

@@ -265,7 +265,6 @@ impl<T: Sink + ?Sized> Sink for Arc<T> {
 struct State {
     queue: Queue<Raw, Arena<Option<Raw>>>,
     armed: bool,
-    closed: bool,
 }
 
 /// Bounded NAPI-to-process handoff. Packet destruction and all peer/key
@@ -301,7 +300,7 @@ impl<S: Sink> Worker<S> {
         Arc::pin_init(
             pin_init!(Self {
                 boot, sink, budget,
-                state <- Lock::new(State { queue, armed: false, closed: false }, kernel::c_str!("wave7-raw-rx"), kernel::static_lock_class!()),
+                state <- Lock::new(State { queue, armed: false }, kernel::c_str!("wave7-raw-rx"), kernel::static_lock_class!()),
                 work <- DelayedWork::new(kernel::c_str!("wave7-raw-rx-work"), kernel::static_lock_class!(), kernel::c_str!("wave7-raw-rx-delay"), kernel::static_lock_class!()),
             }),
             GFP_KERNEL,
@@ -313,9 +312,6 @@ impl<S: Sink> Worker<S> {
             return Err(Rejection::Foreign(raw));
         }
         let mut state = this.state.lock();
-        if state.closed {
-            return Err(Rejection::Queue(Rejected::Closed(raw)));
-        }
         state.queue.push(raw).map_err(Rejection::Queue)?;
         if !state.armed {
             state.armed = true;
@@ -325,10 +321,9 @@ impl<S: Sink> Worker<S> {
     }
 
     pub(crate) fn close_join(this: &Arc<Self>) -> Result {
-        {
-            let mut state = this.state.lock();
-            state.closed = true;
-        }
+        // The FIFO owns admission. Its discard path is available only
+        // after close, even when the process consumer is already idle.
+        this.state.lock().queue.close();
         flush(&this.work);
         loop {
             let next = {
@@ -353,9 +348,6 @@ impl<S: Sink> WorkItem for Worker<S> {
         for _ in 0..this.budget.get() {
             let raw = {
                 let mut state = this.state.lock();
-                if state.closed {
-                    break;
-                }
                 state.queue.pop()
             };
             let Some(raw) = raw else {
@@ -364,7 +356,7 @@ impl<S: Sink> WorkItem for Worker<S> {
             this.sink.deliver(raw);
         }
         let mut state = this.state.lock();
-        if state.closed || state.queue.is_empty() {
+        if state.queue.closed() || state.queue.is_empty() {
             state.armed = false;
         } else {
             // Reserve the next invocation before close_join can seal the

@@ -1142,7 +1142,48 @@ pub(crate) fn ap_band_profile<P: htc::Protocol>(
         .ok_or(ENODEV)
 }
 
+/// The immutable result of qualifying one START_AP. This is not a grant.
+/// The AP link owns the original configuration and checks the live grant
+/// against it (including expiry-only renewal) before every data admission.
+pub(crate) struct ApTuning {
+    program: regulatory::ProgramIdentity,
+    ticket: rf::Ticket,
+    pub(crate) profile: wireless_ath12k::wmi_vdev::StartProfile,
+}
+
 impl Owner {
+    pub(crate) fn ap_start_tuning<P: htc::Protocol>(
+        &self,
+        runtime: &Runtime<'_, P>,
+        grant: &rf::Grant,
+    ) -> Result<ApTuning> {
+        let tuning = self.ap_tuning(runtime, grant)?;
+        Ok(ApTuning {
+            program: self.program.as_ref().ok_or(EBUSY)?.identity(),
+            ticket: grant.ticket,
+            profile: tuning.profile,
+        })
+    }
+
+    /// The published channel list, original rule revision, boot PHY and
+    /// host policy are immutable for this program. Check their owner under
+    /// ingress serialization, including the pending radar gate. A replacement
+    /// list for the same channel cannot inherit the original qualification.
+    pub(crate) fn ap_tuning_current<P: htc::Protocol>(
+        &self,
+        runtime: &Runtime<'_, P>,
+        tuning: &ApTuning,
+        live: &rf::Grant,
+    ) -> bool {
+        let (Some((_, input)), Some(program)) = (&self.input, &self.program) else {
+            return false;
+        };
+        tuning.ticket == live.ticket
+            && tuning.program == program.identity()
+            && !input.expired(now_ms())
+            && runtime.controller.rf_current(tuning.program)
+    }
+
     /// Translate the original shared, live AP RF grant into
     /// the actual firmware's programmed rule and PHY intersection. The
     /// caller must retain and serialize the RF authority through publication.
