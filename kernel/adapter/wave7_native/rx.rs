@@ -581,7 +581,14 @@ fn collect<'a>(
     collector: &'a mut rx_skb::Collector,
     port: Port,
 ) -> dispatch::Result<Option<rx_skb::Ready<'a>>> {
-    let queued = prepared.capture(peers, tables).map_err(|_| dispatch::Error::PERMISSION)?;
+    let queued = match prepared.capture(peers, tables) {
+        Ok(queued) => queued,
+        Err(_) => {
+            // A rejected part invalidates any earlier pieces of this MPDU.
+            collector.clear();
+            return Err(dispatch::Error::PERMISSION);
+        }
+    };
     collect_queued(queued, physical, collector, port)
 }
 
