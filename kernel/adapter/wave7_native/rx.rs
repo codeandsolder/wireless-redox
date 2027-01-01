@@ -582,6 +582,18 @@ fn collect<'a>(
     port: Port,
 ) -> dispatch::Result<Option<rx_skb::Ready<'a>>> {
     let queued = prepared.capture(peers, tables).map_err(|_| dispatch::Error::PERMISSION)?;
+    collect_queued(queued, physical, collector, port)
+}
+
+// Keep the binding and metadata copies used for A-MSDU admission out
+// of the frame holding the capture result.
+#[inline(never)]
+fn collect_queued<'a>(
+    queued: rx_skb::Queued,
+    physical: &super::super::data_peer::Owner,
+    collector: &'a mut rx_skb::Collector,
+    port: Port,
+) -> dispatch::Result<Option<rx_skb::Ready<'a>>> {
     let metadata = queued.metadata();
     let permitted = match queued
         .binding()
