@@ -380,3 +380,24 @@ fn station_capability_dependencies_reject_invalid_associations() -> Result<(), S
     assert_eq!(params.parameters().ht_rates, []);
     Ok(())
 }
+
+#[test]
+fn split_native_amsdu_requires_wme_he_and_excludes_eht() {
+    use wireless_ath12k::wmi_assoc::Flags;
+
+    let he = Flags {
+        wme: true,
+        basic: Flags::HE,
+        ..Flags::default()
+    };
+    assert!(he.receive_native_amsdu());
+    assert!(!Flags { wme: false, ..he }.receive_native_amsdu());
+    assert!(!Flags { basic: 0, ..he }.receive_native_amsdu());
+    assert!(
+        !Flags {
+            extended: Flags::EHT,
+            ..he
+        }
+        .receive_native_amsdu()
+    );
+}

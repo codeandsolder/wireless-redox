@@ -510,15 +510,15 @@ impl super::Device {
             return Err(dispatch::Error::STALE);
         }
         let pairwise = owner.keys_mut()?;
+        let physical = control
+            .data(ap)
+            .map_err(super::commands::rejected)?
+            .physical;
         let group = ap.group_receive_keys().ok_or(dispatch::Error::BUSY)?;
         let mut tables = KeyTables {
             pairwise: Some(pairwise),
             group: Some(group),
         };
-        let physical = control
-            .data(ap)
-            .map_err(super::commands::rejected)?
-            .physical;
         // This terminal MSDU can contribute rate metadata only if the
         // collector and the original association admit the whole MPDU.
         let rate = prepared.metadata().msdu.rate_sample();

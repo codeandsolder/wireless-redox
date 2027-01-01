@@ -99,6 +99,12 @@ impl Flags {
     pub const EHT: u32 = 1;
     /// Extended 320 MHz flag.
     pub const BW320: u32 = 2;
+
+    /// Whether this negotiated association may receive split Native Wi-Fi A-MSDUs.
+    #[must_use = "only enable split A-MSDU after a WME HE association without EHT"]
+    pub const fn receive_native_amsdu(self) -> bool {
+        self.wme && self.basic & Self::HE != 0 && self.extended & Self::EHT == 0
+    }
     const SECURITY: u32 = Self::AUTH | Self::PTK | Self::GTK | Self::PMF;
     const WME: u32 = Self::QOS
         | Self::HE
