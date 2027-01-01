@@ -2,7 +2,8 @@
 
 Status: independent offline reconstruction, with prior physical identity and
 clock receipts and a matching captured root core. No production DMA fence
-or full-board cold-reset witness is established. The signed HE20 AP has since
+or full-board cold-reset witness is established by this analysis. The
+runtime fence in #354 remains open. The signed HE20 AP has since
 completed protected association, bidirectional traffic, and periodic group
 rekey under the diagnostic cold-boot flow. See [Wave 7 native AP traffic on
 2.4 GHz](wave7-native-20mhz.md) for the measurements and stock return receipt.

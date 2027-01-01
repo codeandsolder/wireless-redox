@@ -176,7 +176,8 @@ image with zero bad blocks, corrected bits or ECC failures.
   cannot establish a terminal `Quiesced` token. Active PPE direct
   switching, TX-monitor reconstruction and active/repeated recovery need
   their own exact owner and traffic qualification.
-- #404 closed for harness publication. Cold-only protected HE20 association,
+- #404 closed for harness publication. [#470](https://github.com/codeandsolder/wireless-redox/issues/470)
+  closed after the physical trial. Cold-only protected HE20 association,
   bidirectional traffic, periodic group rekey, and stock return are documented
   in [Wave 7 native AP traffic on 2.4 GHz](wave7-native-20mhz.md) under the
   [original diagnostic contract](wave7-native-cold-boot.md). The off-air reset
