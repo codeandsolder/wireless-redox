@@ -32,6 +32,7 @@ use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     ap_control::native,
     cookie_pool::Identity,
+    key_program::GroupTxKey,
     peer::Single,
     tcl::Checksums,
     tx_bank,
@@ -393,6 +394,7 @@ pub(crate) struct GroupLink<'a, C, T> {
     pub(crate) binding: ap::Binding,
     pub(crate) vdev: data_vdev::Binding,
     pub(crate) peer: &'a data_peer::Owner,
+    programmed: GroupTxKey,
 }
 
 impl<C: Borrow<Grant>, T> GroupLink<'_, C, T> {
@@ -455,15 +457,8 @@ impl<C: Borrow<Grant>, T> GroupLink<'_, C, T> {
         if keys.software_tx() || !keys.available() || keys.receive_only() {
             return Err(dispatch::Error::PERMISSION.into());
         }
-        // Ethernet encapsulation has no per-packet GTK index. The pinned
-        // original programs the self peer's multicast key through WMI.
-        // Do not guess firmware selection while multiple GTKs are installed.
-        let mut live = (0..4).filter_map(|index| keys.epoch(index));
-        let first = live.next();
-        match publication.protection() {
-            Protection::Clear if first.is_none() => (),
-            Protection::Hardware(epoch) if first == Some(epoch) && live.next().is_none() => (),
-            _ => return Err(dispatch::Error::UNSUPPORTED.into()),
+        if !self.programmed.admits(keys, publication.protection()) {
+            return Err(dispatch::Error::UNSUPPORTED.into());
         }
         if publication.route().traffic() != Traffic::NonQos
             || publication.sequence() != SequenceAssignment::Other

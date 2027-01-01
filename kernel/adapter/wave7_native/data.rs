@@ -180,14 +180,13 @@ impl Accounting {
         let ap = bss.ap().map_err(projection_failure)?;
         let ap_data = ap.data().map_err(projection_failure)?;
         let physical = bss.local().ok_or(tx::Failure::Ownership)?;
-        let (keys, selected) = ap.group_data().ok_or(EBUSY)?;
+        let data = ap.group_data().ok_or(EBUSY)?;
         Ok(tx::Link::Group(owner.link(
             ap_data.link,
             ap_data.binding,
             ap_data.vdev,
             physical,
-            keys,
-            selected,
+            data,
         )?))
     }
 

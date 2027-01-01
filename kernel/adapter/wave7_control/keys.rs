@@ -4,7 +4,7 @@
 //! programming joins WMI and REO; integrity keys are exclusively host-owned.
 
 use kernel::prelude::*;
-use wireless_ath12k::{peer::Single, transport::BootIdentity};
+use wireless_ath12k::{key_program::GroupTxKey, peer::Single, transport::BootIdentity};
 use wireless_cfg80211::{
     dispatch::{
         LinkTarget,
@@ -137,6 +137,7 @@ impl DataRequest {
         runtime: &Runtime<'_, P>,
         physical: &mut data_peer::Owner,
         keys: &mut Keys<Key>,
+        completed: impl FnOnce(&Keys<Key>, Operation, rx_security::Outcome),
     ) -> Outcome<Progress> {
         self.check(runtime.controller.boot(), physical, keys)?;
         if let Some(operation) = self.started {
@@ -150,6 +151,7 @@ impl DataRequest {
                     self.mutation
                         .complete(keys, operation, outcome)
                         .map_err(invalid)?;
+                    completed(keys, operation, outcome);
                     self.started = None;
                 }
             }
@@ -286,7 +288,17 @@ impl Ap {
             .as_mut()
             .ok_or(Failure::State(ApError::Stale))?;
         // SAFETY: original producer fence is retained by the frontend.
-        let result = unsafe { pending.advance(runtime, physical, &mut self.group.data) }?;
+        let programmed = &mut self.group.programmed_data;
+        let result = unsafe {
+            pending.advance(
+                runtime,
+                physical,
+                &mut self.group.data,
+                |keys, operation, outcome| {
+                    programmed.complete(keys, operation, outcome);
+                },
+            )
+        }?;
         if matches!(result, Progress::Finished(_)) {
             if self.group.data.epoch(pending.index).is_none()
                 && self.group.default_data == Some(pending.index)
@@ -318,6 +330,7 @@ impl Ap {
             .ok_or(Failure::State(ApError::Stale))?
             .fail_fenced(proof, physical, &mut self.group.data)?;
         self.group.pending = None;
+        self.group.programmed_data = GroupTxKey::Unknown;
         self.group.default_data = None;
         self.group.default_management = None;
         Ok(result)
@@ -469,7 +482,7 @@ impl Ap {
     /// Borrow the original group table and exact selected epoch.
     /// An open BSS with no live GTK retains its actual empty table.
     /// Missing, stale or ambiguous selection never authorizes cleartext.
-    pub(crate) fn group_data(&self) -> Option<(&Keys<Key>, Option<KeyEpoch>)> {
+    pub(crate) fn group_data(&self) -> Option<GroupData<'_>> {
         if self.group.pending.is_some()
             || !self.group.data.stable()
             || !self.shared.link(self.identity).ok()?.data_allowed()
@@ -484,7 +497,11 @@ impl Ap {
         )
         .ok()?;
         // The physical producer must still qualify firmware key selection.
-        Some((&self.group.data, epoch))
+        Some(GroupData {
+            keys: &self.group.data,
+            selected: epoch,
+            programmed: self.group.programmed_data,
+        })
     }
 
     /// Borrow the actual host BIP table, never copy or reset its counter.
@@ -506,12 +523,20 @@ impl Ap {
     }
 }
 
+/// Original GTK authority borrowed by the Ethernet producer.
+pub(crate) struct GroupData<'a> {
+    pub(crate) keys: &'a Keys<Key>,
+    pub(crate) selected: Option<KeyEpoch>,
+    pub(crate) programmed: GroupTxKey,
+}
+
 /// Sole per-AP local transmitter key tables. The pairwise table is not here.
 pub(super) struct Group {
     data: KBox<Keys<Key>>,
     integrity: KBox<BipKeys<Key>>,
     pending: Option<DataRequest>,
     default_data: Option<u8>,
+    programmed_data: GroupTxKey,
     default_management: Option<u8>,
 }
 
@@ -526,6 +551,7 @@ impl Group {
             integrity,
             pending: None,
             default_data: None,
+            programmed_data: GroupTxKey::Empty,
             default_management: None,
         })
     }
@@ -601,7 +627,7 @@ impl ApPeer {
             .as_mut()
             .ok_or(Failure::State(ApError::Stale))?;
         // SAFETY: the original frontend producer fence is retained.
-        let result = unsafe { pending.advance(runtime, &mut self.physical, keys) }?;
+        let result = unsafe { pending.advance(runtime, &mut self.physical, keys, |_, _, _| ()) }?;
         if let Progress::Finished(completion) = result {
             self.key_request = None;
             if completion.outcome == rx_security::Outcome::Unknown {

@@ -12,9 +12,84 @@ use crate::{
     srng::{Slot, SourceIo},
     wmi_key::{self, Action, Cipher, Command, Kind, Lane, Target},
 };
-use wireless_mac80211::rx_security::{
-    self, Algorithm, Keys, Operation, Outcome, Phase, ProgrammingClaim, Scope, Traffic,
+use wireless_mac80211::{
+    runtime::tx::Protection,
+    rx_security::{
+        self, Algorithm, KeyEpoch, Keys, Operation, Outcome, Phase, ProgrammingClaim, Scope,
+        Traffic,
+    },
 };
+
+/// AP self peer multicast selection, derived from terminal WMI data-key operations.
+///
+/// The pinned ath12k driver records the last successfully installed multicast
+/// key and clears that selection on group key removal. Ethernet TCL has no
+/// key index override, so the intended default must match that exact epoch.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GroupTxKey {
+    /// No multicast key selection remains.
+    #[default]
+    Empty,
+    /// Most recently programmed AP self peer data key.
+    Installed(KeyEpoch),
+    /// The firmware state is no longer known.
+    Unknown,
+}
+
+impl GroupTxKey {
+    /// Update the selection after joining the exact physical data-key operation.
+    pub fn complete<K>(&mut self, keys: &Keys<K>, operation: Operation, outcome: Outcome) {
+        let identity = operation.identity();
+        if !matches!(keys.scope(), Scope::Group { .. })
+            || identity.scope != keys.scope()
+            || keys.receive_only()
+            || keys.software_tx()
+        {
+            *self = Self::Unknown;
+            return;
+        }
+        match outcome {
+            Outcome::Accepted => {
+                *self = match keys.epoch(identity.index) {
+                    Some(epoch) if epoch.identity() == identity => Self::Installed(epoch),
+                    Some(_) => Self::Unknown,
+                    None => Self::Empty,
+                };
+            }
+            Outcome::Rejected => {
+                if let Self::Installed(old) = *self {
+                    // The firmware selection survives rejection. The table
+                    // refreshed every live epoch when closing admission.
+                    let previous = old.identity();
+                    *self = match keys.epoch(previous.index) {
+                        Some(epoch) if epoch.identity() == previous => Self::Installed(epoch),
+                        _ => Self::Unknown,
+                    };
+                }
+            }
+            Outcome::Unknown => *self = Self::Unknown,
+        }
+    }
+
+    /// Check the exact programmed multicast selection at Ethernet publication.
+    #[must_use = "reject an unqualified multicast protection selection"]
+    pub fn admits<K>(self, keys: &Keys<K>, protection: Protection) -> bool {
+        if !matches!(keys.scope(), Scope::Group { .. })
+            || !keys.stable()
+            || keys.receive_only()
+            || keys.software_tx()
+        {
+            return false;
+        }
+        match (self, protection) {
+            (Self::Empty, Protection::Clear) => (0..4).all(|index| keys.epoch(index).is_none()),
+            (Self::Installed(programmed), Protection::Hardware(selected)) => {
+                programmed == selected && keys.check_epoch(selected).is_ok()
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Multi-link data-key programming barrier failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
