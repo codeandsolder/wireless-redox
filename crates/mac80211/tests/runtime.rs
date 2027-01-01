@@ -1459,6 +1459,7 @@ mod mixed_role {
             ar,
             ap_packet,
             |p| Ethernet::from_wire(Span::linear(p)).ok().map(|f| f.header),
+            [2, 0, 0, 0, 0, 1],
             6000,
         ))?;
         let mut station_seen = false;

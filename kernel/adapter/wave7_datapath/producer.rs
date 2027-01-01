@@ -136,6 +136,7 @@ pub(crate) fn enqueue<
                     route,
                     packet,
                     |_| Some(header),
+                    link.vdev.address(),
                     authorities.clock.1,
                 )
                 .map_err(Into::into)

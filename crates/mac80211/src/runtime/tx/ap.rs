@@ -232,6 +232,14 @@ where
         Ok(protection)
     }
 
+    fn admit_packet(&self, route: Route<ApSource>, intent: Intent) -> Result<Protection, Error> {
+        let protection = self.admit(route, intent)?;
+        if intent == Intent::ForwardedControl && !self.port.authorized() {
+            return Err(Error::Admission);
+        }
+        Ok(protection)
+    }
+
     /// Live receive authorization from the same key and association owner.
     /// A sleeping peer can still receive control or transmit a trigger;
     /// TX power-save dispatch is not a receive admission decision.
@@ -322,7 +330,8 @@ where
         })
     }
 
-    /// Enqueue actual unicast Ethernet, or explicit control-port traffic.
+    /// Enqueue actual unicast Ethernet using the transmitting AP's address.
+    /// Only control-port traffic with that source can use a closed port.
     /// Host sleeping peers retain owners in the existing PS arena instead.
     ///
     /// # Errors
@@ -341,9 +350,21 @@ where
         route: Route<ApSource>,
         packet: P,
         header: impl FnOnce(&P) -> Option<EthernetHeader>,
+        local_address: [u8; 6],
         now: u64,
     ) -> Result<(), Rejected<P>> {
-        self.enqueue_ap_intent(link, route, packet, header, (now, Intent::Ethernet))
+        let Some(header) = header(&packet) else {
+            return Err(Rejected {
+                reason: Error::Protocol,
+                packet,
+            });
+        };
+        let intent = if route.control() && header.source != local_address {
+            Intent::ForwardedControl
+        } else {
+            Intent::Ethernet
+        };
+        self.enqueue_ap_intent(link, route, packet, |_| Some(header), (now, intent))
     }
 
     /// Enqueue actual AP control-port traffic with original netlink intent.
@@ -406,7 +427,7 @@ where
             {
                 return Err(Error::Protocol);
             }
-            link.admit(route, intent).map(|_| ())
+            link.admit_packet(route, intent).map(|_| ())
         });
         if let Err(reason) = valid {
             return Err(Rejected { reason, packet });
@@ -433,6 +454,8 @@ where
     ) -> Result<Reserved<P, ApSource>, Error> {
         let head = self.scheduler.head(queue)?;
         let route = head.route.ap()?;
+        // A forwarded control packet that lost authorization must still
+        // reach preparation for retirement so it cannot block local EAPOL.
         link.admit(route, head.intent)?;
         self.reserve_admitted(route, queue, estimate)
     }
@@ -454,7 +477,7 @@ where
         reservation: Reservation<ApSource>,
         count: NonZeroU16,
     ) -> Result<SequenceRange, Error> {
-        link.admit(reservation.route, reservation.intent)?;
+        link.admit_packet(reservation.route, reservation.intent)?;
         self.assign_admitted(reservation, count)
     }
 
@@ -474,7 +497,7 @@ where
         >,
         reservation: Reservation<ApSource>,
     ) -> Result<Publication<ApSource>, Error> {
-        let protection = link.admit(reservation.route, reservation.intent)?;
+        let protection = link.admit_packet(reservation.route, reservation.intent)?;
         self.prepare_admitted(reservation, protection)
     }
 
