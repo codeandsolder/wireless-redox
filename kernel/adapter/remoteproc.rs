@@ -120,6 +120,13 @@ unsafe extern "C" {
         output: *mut *mut c_void,
     ) -> c_int;
     fn wireless_redox_root_watch_unregister(handle: *mut c_void) -> c_int;
+    fn wireless_redox_crash_watch_register(
+        child: *mut c_void,
+        owner: *const c_void,
+        crash: unsafe extern "C" fn(*const c_void),
+        output: *mut *mut c_void,
+    ) -> c_int;
+    fn wireless_redox_crash_watch_unregister(handle: *mut c_void) -> c_int;
 }
 
 fn status(result: c_int) -> Result {
@@ -250,12 +257,25 @@ unsafe extern "C" fn root_event(owner: *const c_void, event: u32) {
     }
 }
 
-struct RootRegistration {
-    callback: ManuallyDrop<KBox<RootCallback>>,
-    raw: Option<NonNull<c_void>>,
+/// # Safety
+/// The atomic notifier supplies its original, still-registered callback owner.
+unsafe extern "C" fn crash_event(owner: *const c_void) {
+    // SAFETY: the atomic registration retains this allocation until unregister
+    // has joined every callback, including on partial registration failure.
+    let callback = unsafe { &*owner.cast::<RootCallback>() };
+    if let Some(boot) = callback.gate.crash(&callback.admission) {
+        // This may be a fatal or watchdog IRQ. Halt only queues process work.
+        callback.fault.halt(boot);
+    }
 }
 
-// SAFETY: the SRCU registration has a stable, thread-safe callback
+struct RootRegistration {
+    callback: ManuallyDrop<KBox<RootCallback>>,
+    ssr: Option<NonNull<c_void>>,
+    crash: Option<NonNull<c_void>>,
+}
+
+// SAFETY: both notifier chains have a stable, thread-safe callback
 // context. Registration and joining require exclusive access to this owner.
 unsafe impl Send for RootRegistration {}
 
@@ -274,7 +294,8 @@ impl RootRegistration {
                 },
                 GFP_KERNEL,
             )?),
-            raw: None,
+            ssr: None,
+            crash: None,
         })
     }
 
@@ -282,24 +303,42 @@ impl RootRegistration {
         if !self.callback.gate.arm() {
             return Err(EBUSY);
         }
+        let result = self.register_notifiers(child);
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+
+    fn register_notifiers(&mut self, child: &Handle) -> Result {
+        let owner = core::ptr::from_ref(&**self.callback).cast();
         let mut raw = core::ptr::null_mut();
-        // SAFETY: original child and device are retained. The stable
-        // callback allocation survives until successful unregister.
-        let result = unsafe {
+        // SAFETY: the original processors are held by child during registration.
+        // On success the stable context and exact identities survive until join.
+        status(unsafe {
+            wireless_redox_crash_watch_register(child.raw.as_ptr(), owner, crash_event, &mut raw)
+        })?;
+        // A provider without the optional hook succeeds with no registration.
+        self.crash = NonNull::new(raw);
+
+        raw = core::ptr::null_mut();
+        // SAFETY: child and device are retained. The stable callback context
+        // survives successful registration even if a later startup stage fails.
+        status(unsafe {
             wireless_redox_root_watch_register(
                 child._device.raw().cast(),
                 child.raw.as_ptr(),
-                (&**self.callback as *const RootCallback).cast(),
+                owner,
                 root_event,
                 &mut raw,
             )
-        };
-        if let Err(error) = status(result) {
-            self.callback.gate.close();
-            return Err(error);
-        }
-        self.raw = Some(NonNull::new(raw).ok_or(EIO)?);
+        })?;
+        self.ssr = Some(NonNull::new(raw).ok_or(EIO)?);
         Ok(())
+    }
+
+    fn invalidated(&self) -> bool {
+        self.callback.gate.invalidated() || self.callback.admission.crashed()
     }
 
     fn close(&self) {
@@ -308,21 +347,31 @@ impl RootRegistration {
 
     fn join(&mut self) -> Result {
         self.close();
-        if let Some(raw) = self.raw {
-            // SAFETY: the original notifier is retained. The SRCU
-            // unregister joins all callbacks before freeing its handle.
-            status(unsafe { wireless_redox_root_watch_unregister(raw.as_ptr()) })?;
-            self.raw = None;
+        // Try both joins even if one fails. A failed join retains the exact
+        // handle and callback context for a later attempt.
+        let ssr = self.ssr.map_or(Ok(()), |raw| {
+            // SAFETY: unregister joins the original SRCU registration.
+            status(unsafe { wireless_redox_root_watch_unregister(raw.as_ptr()) })
+        });
+        if ssr.is_ok() {
+            self.ssr = None;
         }
-        Ok(())
+        let crash = self.crash.map_or(Ok(()), |raw| {
+            // SAFETY: unregister joins the original atomic registration.
+            status(unsafe { wireless_redox_crash_watch_unregister(raw.as_ptr()) })
+        });
+        if crash.is_ok() {
+            self.crash = None;
+        }
+        ssr.and(crash)
     }
 }
 
 impl Drop for RootRegistration {
     fn drop(&mut self) {
         self.close();
-        if self.raw.is_none() {
-            // SAFETY: private or successfully joined registration.
+        if self.ssr.is_none() && self.crash.is_none() {
+            // SAFETY: private context or both registrations have been joined.
             unsafe { ManuallyDrop::drop(&mut self.callback) };
         }
     }
@@ -458,7 +507,7 @@ impl UserPd {
             if self
                 .watch
                 .as_ref()
-                .is_some_and(|watch| watch.callback.gate.invalidated())
+                .is_some_and(RootRegistration::invalidated)
             {
                 return Err(EBUSY);
             }
@@ -486,7 +535,7 @@ impl UserPd {
                 member
                     .watch
                     .as_ref()
-                    .is_some_and(|watch| watch.callback.gate.invalidated())
+                    .is_some_and(RootRegistration::invalidated)
             })
         };
         self.handle.with_group(&peer.handle, |pairs| {
@@ -540,7 +589,12 @@ impl UserPd {
     }
 
     pub(crate) fn start(&mut self) -> core::result::Result<(), remoteproc_power::Error<Error>> {
-        if self.epoch.is_none() {
+        if self.epoch.is_none()
+            || self
+                .watch
+                .as_ref()
+                .is_some_and(RootRegistration::invalidated)
+        {
             return Err(remoteproc_power::Error::Observe(EBUSY));
         }
         self.power.start(&mut *self.handle)?;

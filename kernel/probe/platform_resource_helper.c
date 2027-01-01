@@ -426,6 +426,23 @@ int wireless_redox_platform_node_info(struct device_node *node,
 
 bool wireless_redox_platform_module_hold(void);
 void wireless_redox_platform_module_release(void);
+int wireless_redox_platform_bound(struct device *device);
+
+/* The last probe can queue group work before the driver core installs
+ * drvdata and calls driver_bound(). Never wait for the device mutex here:
+ * remove holds it while closing the group queue and joining the worker.
+ */
+int wireless_redox_platform_bound(struct device *device)
+{
+	bool ready;
+
+	if (!device_trylock(device))
+		return -EAGAIN;
+	ready = device_is_bound(device) && device->driver &&
+		device->driver->owner == THIS_MODULE && dev_get_drvdata(device);
+	device_unlock(device);
+	return ready ? 0 : -ENODEV;
+}
 
 bool wireless_redox_platform_module_hold(void)
 {

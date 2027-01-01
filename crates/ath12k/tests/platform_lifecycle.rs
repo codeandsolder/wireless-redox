@@ -335,6 +335,11 @@ mod bound {
         events: Vec<Event>,
         fail: Option<Event>,
         close_on: Option<(Event, Rc<Admission>)>,
+        crash_on: Option<(
+            Event,
+            Rc<Admission>,
+            wireless_ath12k::remoteproc_power::RootWatch,
+        )>,
         diagnostic_attempts: usize,
     }
 
@@ -354,6 +359,16 @@ mod bound {
             && let Some((_, admission)) = log.close_on.take()
         {
             admission.close();
+            assert!(!admission.drained());
+        }
+        if log
+            .crash_on
+            .as_ref()
+            .is_some_and(|(step, ..)| *step == event)
+            && let Some((_, admission, watch)) = log.crash_on.take()
+        {
+            assert_eq!(watch.crash(&admission), Some(A));
+            assert!(admission.crashed());
             assert!(!admission.drained());
         }
         Ok(())
@@ -589,6 +604,42 @@ mod bound {
             never_started.start_once(&Admission::new()),
             Err(StartupFailure::Consumed)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn retained_processor_crash_stops_startup_and_keeps_original_owners() -> Result<(), String> {
+        use wireless_ath12k::remoteproc_power::RootWatch;
+
+        let inv = check(inventory(A, B))?;
+        for stage in [StartupStage::Connect, StartupStage::Boot] {
+            let admission = Rc::new(Admission::new());
+            let log = Log::default();
+            let mut owner = group(inv, &log)?;
+            check(owner.retain_until_power_loss())?;
+            let watch = RootWatch::new(A);
+            assert!(watch.arm());
+            let first = Event::Start(A, stage);
+            log.borrow_mut().crash_on = Some((first, admission.clone(), watch));
+            assert_eq!(
+                owner.start_once(&admission),
+                Err(StartupFailure::Admission(AdmissionError::Closed))
+            );
+            assert_eq!(log.borrow().events.last(), Some(&first));
+            assert!(!log.borrow().events.contains(&Event::Start(B, stage)));
+            assert_eq!(
+                log.borrow().events.contains(&Event::Activate),
+                stage == StartupStage::Boot
+            );
+            assert!(admission.crashed());
+            assert!(admission.drained());
+            assert!(!check(owner.cancel_unbooted())?);
+            while check(owner.advance())?.is_some() {}
+            assert_eq!(
+                owner.phase(),
+                Phase::GroupShutdown(GroupShutdown::HaltPoweredDma)
+            );
+        }
         Ok(())
     }
 

@@ -308,6 +308,30 @@ fn stale_withdraw_cannot_retire_replacement_owner() -> Result<(), Error> {
 }
 
 #[test]
+fn callback_inventory_precedes_linux_bind_commit() -> Result<(), Error> {
+    use wireless_ath12k::platform_group::{Bindings, ProbeState::*};
+    let mut group = Bindings::new(Topology::new(&[WAVE1, WAVE0])?);
+    group.admit(binding(WAVE1, NonZeroU64::MIN, Some(true)))?;
+    assert_eq!(group.probes_complete(|_| Bound), Err(Error::Closed));
+    group.admit(binding(WAVE0, NonZeroU64::MIN.saturating_add(1), None))?;
+    let mut seen = Vec::new();
+    assert!(!group.probes_complete(|slot| {
+        seen.push(slot);
+        if slot == 1 { Busy } else { Bound }
+    })?);
+    assert_eq!(seen, [0, 1]);
+    assert!(!group.probes_complete(|slot| if slot == 0 { Busy } else { Bound })?);
+    assert_eq!(
+        group.probes_complete(|slot| if slot == 0 { Busy } else { Detached }),
+        Err(Error::MissingOwner)
+    );
+    assert!(group.probes_complete(|_| Bound)?);
+    group.close();
+    assert_eq!(group.probes_complete(|_| Bound), Err(Error::Closed));
+    Ok(())
+}
+
+#[test]
 fn callback_leases_survive_the_hardware_owner() -> Result<(), Error> {
     use wireless_ath12k::platform_group::{BindingPhase, Bindings};
     let topology = Topology::new(&[WAVE1, WAVE0])?;

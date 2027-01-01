@@ -14,7 +14,7 @@ use kernel::{
     workqueue::{self, DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
-    platform_group::{Binding, BindingPhase, Bindings, BootProgress, Topology},
+    platform_group::{Binding, BindingPhase, Bindings, BootProgress, ProbeState, Topology},
     platform_lifecycle::{Admission, Inventory, MAX_DEVICES, Phase, StartupFailure},
     transport::BootIdentity,
 };
@@ -44,6 +44,7 @@ pub(crate) mod sawf;
 unsafe extern "C" {
     fn wireless_redox_platform_module_hold() -> bool;
     fn wireless_redox_platform_module_release();
+    fn wireless_redox_platform_bound(device: *mut c_void) -> c_int;
 }
 
 pub(super) const OF_IDS: IdArray<of::DeviceId, (), 2> = IdArray::new([
@@ -601,7 +602,35 @@ impl<F: Frontend> Worker<F> {
 
     #[inline(never)]
     fn startup(this: &Arc<Self>, state: &mut State<F>) -> Result {
+        // A complete callback inventory is visible inside the final
+        // probe. Wait for Linux to commit every original device before
+        // sealing the group or starting either firmware owner.
+        let complete = state
+            .bindings
+            .probes_complete(|slot| {
+                let Some(device) = &state.bound[slot] else {
+                    return ProbeState::Detached;
+                };
+                // SAFETY: this exact device reference remains held throughout
+                // the nonblocking check. No drvdata pointer escapes its lock.
+                match unsafe { wireless_redox_platform_bound(device.raw().cast()) } {
+                    0 => ProbeState::Bound,
+                    rc if rc == EAGAIN.to_errno() => ProbeState::Busy,
+                    _ => ProbeState::Detached,
+                }
+            })
+            .map_err(|_| ENODEV)?;
+        if !complete {
+            let gate = this.gate.lock();
+            if gate.queue_open && !gate.invalidated() {
+                let _ = workqueue::system().enqueue_delayed::<Arc<Self>, 0>(this.clone(), 1);
+            }
+            return Ok(());
+        }
         let admission = this.gate.lock().admission.clone();
+        if !admission.is_open() {
+            return Err(EBUSY);
+        }
         let fault: Arc<dyn FaultSignal> = Arc::new(Signal(this.clone()), GFP_KERNEL)?;
         state.prepare(this.id, fault, admission.clone())?;
         if !admission.is_open() {

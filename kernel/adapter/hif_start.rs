@@ -271,7 +271,7 @@ impl Storage {
     ) -> core::result::Result<ce_hw::Ready, Failure> {
         let setup = self.setup(interrupts)?;
         ce_hw::DevicePlan::new(&setup).map_err(Failure::Hardware)?;
-        if hif.is_some() {
+        if hif.is_some() || controller.group_admission().crashed() {
             return Err(EBUSY.into());
         }
         self.attempted = true;
@@ -331,6 +331,7 @@ impl Storage {
                 interrupts,
                 mapping,
                 controller.clone(),
+                controller.group_admission().clone(),
                 self.owners.as_mut_slice().try_into().map_err(|_| EINVAL)?,
             )?
         });
@@ -1269,6 +1270,9 @@ impl<P: htc::Protocol> Owner<P> {
             self.boot(),
             reason
         );
+        if state.controller.group_admission().crashed() {
+            return;
+        }
         // Keep the original failure even if its powered readback is
         // unavailable. Do not retry commands or claim hardware completion.
         let result = self.0.resources.with(|armed| {

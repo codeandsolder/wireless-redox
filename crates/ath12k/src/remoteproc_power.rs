@@ -316,6 +316,7 @@ impl RootWatch {
     const ARMED: u8 = 1;
     const INVALIDATED: u8 = 2;
     const CLOSED: u8 = 4;
+    const CRASHED: u8 = 8;
 
     /// Allocate a private, initially inactive root watcher.
     #[must_use = "retain through notifier unregister and callback join"]
@@ -349,6 +350,27 @@ impl RootWatch {
     pub fn invalidated(&self) -> bool {
         use core::sync::atomic::Ordering;
         self.state.load(Ordering::Acquire) & Self::INVALIDATED != 0
+    }
+
+    /// Record the provider's report about an original processor. A crash
+    /// is terminal even if SSR has already queued ordinary retirement or
+    /// scheduling has closed while an atomic callback remains registered.
+    #[must_use = "queue terminal retirement for the returned boot"]
+    pub fn crash(
+        &self,
+        admission: &crate::platform_lifecycle::Admission,
+    ) -> Option<crate::transport::BootIdentity> {
+        use core::sync::atomic::Ordering;
+        // ARMED never clears. A callback can still mark a real crash during
+        // close, but disarming suppresses new retirement work.
+        if self.state.load(Ordering::Acquire) & Self::ARMED == 0 {
+            return None;
+        }
+        admission.report_crash();
+        let prior = self
+            .state
+            .fetch_or(Self::CRASHED | Self::INVALIDATED, Ordering::AcqRel);
+        (prior & (Self::CLOSED | Self::CRASHED) == 0).then_some(self.boot)
     }
 
     /// A shutdown event invalidates the original epoch exactly once.

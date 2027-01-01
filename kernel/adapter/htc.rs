@@ -518,7 +518,10 @@ impl<P: Protocol> Controller<P> {
     /// The original shared producer gate is permanently closed and
     /// drained. Only the typed terminal command may use this route.
     fn suspend_admission(&self) -> core::result::Result<(), htc_ingress::Error> {
-        if self.shared.closed.load(Ordering::Acquire) || !self.shared.group_admission.drained() {
+        if self.shared.closed.load(Ordering::Acquire)
+            || self.shared.group_admission.crashed()
+            || !self.shared.group_admission.drained()
+        {
             Err(htc_ingress::Error::Closed)
         } else {
             Ok(())
@@ -530,6 +533,10 @@ impl<P: Protocol> Controller<P> {
         admission: &Arc<wireless_ath12k::platform_lifecycle::Admission>,
     ) -> bool {
         Arc::ptr_eq(&self.shared.group_admission, admission)
+    }
+
+    pub(super) fn group_admission(&self) -> &Arc<wireless_ath12k::platform_lifecycle::Admission> {
+        &self.shared.group_admission
     }
 
     pub(super) fn group_open(&self) -> bool {
