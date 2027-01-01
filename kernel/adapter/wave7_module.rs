@@ -395,7 +395,12 @@ fn prepare_band(profile: &BandProfile, roles: u16) -> Result<report::BandData> {
             GFP_KERNEL,
         )?;
     }
-    let legacy = report::legacy(profile.ht, profile.vht)?;
+    let vht = if roles & Role::Ap.bit() != 0 {
+        wireless_ath12k::ap_control::native::companion_vht20(profile)
+    } else {
+        profile.vht
+    };
+    let legacy = report::legacy(profile.ht, vht)?;
     let mut role_data = KVVec::new();
     for role in [Role::Station, Role::Ap, Role::Mesh] {
         if roles & role.bit() != 0

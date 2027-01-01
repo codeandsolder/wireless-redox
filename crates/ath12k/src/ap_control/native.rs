@@ -2,10 +2,12 @@
 //! Bind the single-link firmware request to the actual hostapd template.
 
 use super::Error;
+use crate::radio_profile::BandProfile;
 use wireless_cfg80211::regulatory as rf;
 use wireless_ieee80211::{
     channel::Band,
     element::{ElementId, Elements},
+    phy::capability::Vht,
     qos::Tid,
     sequence::Sequence,
 };
@@ -134,6 +136,82 @@ const HT_CAP: u8 = 2;
 const HT_OP: u8 = 4;
 const HE_CAP: u8 = 8;
 const HE_OP: u8 = 16;
+const VHT_CAP: u8 = 32;
+const VHT_OP: u8 = 64;
+
+/// VHT projection for the companion's native HE20 AP role.
+///
+/// The native AP does not program the stock TXBF VDEV parameter. Suppress
+/// VHT beamforming and preserve the original remaining radio capabilities.
+#[must_use = "publish the actual supported native AP capabilities"]
+pub fn companion_vht20(profile: &BandProfile) -> Option<Vht> {
+    let mut vht = profile.vht?;
+    if profile.band() != Band::Ghz5 || profile.he.is_none() {
+        return None;
+    }
+
+    // SU/MU beamformers and beamformees, their dimensions and STS.
+    vht.cap &= !(0x3ff << 11);
+    for (offset, antennas) in [(0, profile.antennas[1]), (4, profile.antennas[0])] {
+        // Stock shifts the physical mask down to its first antenna and
+        // reports MCS 0-9 only at the enabled rate-mask positions.
+        let rates = antennas.checked_shr(antennas.trailing_zeros())?;
+        let map = (0..antennas.count_ones().min(8)).fold(u16::MAX, |map, nss| {
+            if rates & (1 << nss) != 0 {
+                map & !(1 << (2 * nss))
+            } else {
+                map
+            }
+        });
+        vht.mcs[offset..offset + 2].copy_from_slice(&map.to_le_bytes());
+    }
+    Some(vht)
+}
+
+/// Waveform and optional 20 MHz VHT compatibility advertised in the original
+/// beacon. This records the parsed IE contract and grants no RF authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Waveform {
+    phy: rf::Phy,
+    vht: Option<Vht>,
+}
+
+impl Waveform {
+    /// Modulation selected for the actual AP request.
+    #[must_use = "admit the modulation advertised by the original beacon"]
+    pub const fn phy(self) -> rf::Phy {
+        self.phy
+    }
+
+    /// Exact VHT subset negotiated with peers on this AP.
+    #[must_use = "keep peer negotiation within the advertised capabilities"]
+    pub const fn vht(self) -> Option<Vht> {
+        self.vht
+    }
+
+    /// Bound the beacon by the same boot-derived VHT capabilities reported
+    /// in `GET_WIPHY`. Pinned wpad copies the full eight MCS bytes from there.
+    ///
+    /// # Errors
+    /// The beacon asks for unavailable VHT or exceeds the reported subset.
+    pub fn validate_vht(self, local: Option<Vht>) -> Result<(), Error> {
+        // These are encoded scalar limits, so a lower value can have a
+        // different bit pattern from the reported value.
+        const SCALARS: [u32; 5] = [3, 7 << 8, 7 << 23, 3 << 26, 3 << 30];
+        let Some(vht) = self.vht else { return Ok(()) };
+        let local = local.ok_or(Error::Unsupported)?;
+        let flags = !(3 | (7 << 8) | (7 << 23) | (3 << 26) | (3 << 30));
+        if vht.mcs != local.mcs
+            || vht.cap & flags & !local.cap != 0
+            || SCALARS
+                .iter()
+                .any(|&mask| vht.cap & mask > local.cap & mask)
+        {
+            return Err(Error::Unsupported);
+        }
+        Ok(())
+    }
+}
 
 // Six MAC and eleven PHY octets, followed by one MCS map pair per supported
 // bandwidth group, then the optional packed (NSS, RU) PPE threshold array.
@@ -174,14 +252,20 @@ fn he_operation(bytes: &[u8]) -> Result<(), Error> {
 /// # Errors
 /// Inconsistent, duplicate, or malformed channel information, or a waveform
 /// outside the initial single-link AP profile.
-pub fn waveform(channel: rf::ChannelDef, frame: BeaconTemplate<'_>) -> Result<rf::Phy, Error> {
+pub fn waveform(channel: rf::ChannelDef, frame: BeaconTemplate<'_>) -> Result<Waveform, Error> {
     use ElementId::{Extension, Standard};
 
     let primary = channel.primary();
     if channel.width() != rf::Width::Mhz20 || !matches!(primary.band, Band::Ghz2 | Band::Ghz5) {
         return Err(Error::Unsupported);
     }
+    let companion = primary.band == Band::Ghz5
+        && primary.number == 36
+        && channel.center_khz() == 5_180_000
+        && channel.second_khz().is_none()
+        && channel.punctured() == 0;
     let mut seen = 0;
+    let mut vht = None;
     for element in Elements::new(&frame.head()[36..]).chain(Elements::new(frame.tail())) {
         let element = element.map_err(|_| Error::Template)?;
         let bytes = element.payload;
@@ -192,12 +276,30 @@ pub fn waveform(channel: rf::ChannelDef, frame: BeaconTemplate<'_>) -> Result<rf
                 HT_OP,
                 bytes.len() == 22
                     && u16::from(bytes[0]) == primary.number
-                    && bytes[1].trailing_zeros() >= 3,
+                    && bytes[1].trailing_zeros() >= 3
+                    // This profile has no second centre segment in HT
+                    // Operation (CCFS2 for extended VHT NSS bandwidth).
+                    && (!companion || u16::from_le_bytes([bytes[2], bytes[3]]) & 0x1fe0 == 0),
             ),
             Extension(35) => (HE_CAP, he_capabilities(bytes)),
             Extension(36) => {
                 he_operation(bytes)?;
                 (HE_OP, true)
+            }
+            Standard(191) if companion => {
+                let raw: &[u8; 12] = bytes.try_into().map_err(|_| Error::Template)?;
+                let [a, b, c, d, mcs @ ..] = *raw;
+                let cap = u32::from_le_bytes([a, b, c, d]);
+                vht = Some(Vht { cap, mcs });
+                (
+                    VHT_CAP,
+                    cap & 3 != 3 && cap & 0xc != 0xc && (cap >> 8) & 7 <= 4 && (cap >> 26) & 3 != 1,
+                )
+            }
+            Standard(192) if companion => {
+                // Width zero uses the validated HT operation. Pinned
+                // hostapd emits zero segments and MCS 0-7 for NSS 1.
+                (VHT_OP, matches!(bytes, [0, 0 | 36, 0, 0xfc, 0xff]))
             }
             Standard(191 | 192) | Extension(59 | 106..=108) => return Err(Error::Unsupported),
             _ => continue,
@@ -207,12 +309,14 @@ pub fn waveform(channel: rf::ChannelDef, frame: BeaconTemplate<'_>) -> Result<rf
         }
         seen |= kind;
     }
-    match seen & !DS {
+    let phy = match seen & !DS {
         pair if pair == HT_CAP | HT_OP => Ok(rf::Phy::Ofdm),
         both if both == HT_CAP | HT_OP | HE_CAP | HE_OP => Ok(rf::Phy::He),
+        all if all == HT_CAP | HT_OP | HE_CAP | HE_OP | VHT_CAP | VHT_OP => Ok(rf::Phy::He),
         0 => Err(Error::Unsupported),
         _ => Err(Error::Template),
-    }
+    }?;
+    Ok(Waveform { phy, vht })
 }
 
 /// CCMP-128 and BIP-CMAC-128 are the data and management suites of the
