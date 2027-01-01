@@ -58,7 +58,9 @@ let sections = {
 	diag_bss: {
 		'.type': 'wifi-iface', device: 'diag_radio', ifname: 'wave7-diag-ap0',
 		mode: 'ap', network: ['lan'], encryption: 'sae+ccmp',
-		ieee80211w: '2', ssid: input.ssid, key: input.key,
+		// Survey polling is unsupported; netifd otherwise enables it at 60s.
+		ieee80211w: '2', bss_load_update_period: '0',
+		ssid: input.ssid, key: input.key,
 	},
 };
 // OpenWrt enables BSS coloring and emits spatial reuse settings together.

@@ -11,6 +11,13 @@ use wireless_mac80211::rx_ba::{self, Agreement, Capabilities, Decision, Reject};
 pub(crate) enum Progress {
     Complete(Option<Agreement>),
     Pending(Ticket),
+    Retry,
+}
+
+impl Progress {
+    fn staged(ticket: Option<Ticket>) -> Self {
+        ticket.map_or(Self::Retry, Self::Pending)
+    }
 }
 
 #[derive(Debug)]
@@ -85,7 +92,7 @@ impl Owner {
             Decision::Repeat(agreement) => Ok(Progress::Complete(Some(agreement))),
             Decision::Install(agreement) | Decision::Replace(agreement) => self
                 .stage_ba(runtime, tid, Request::Configure(Some(agreement)))
-                .map(Progress::Pending)
+                .map(Progress::staged)
                 .map_err(Failure::Kernel),
         }
     }
@@ -106,7 +113,7 @@ impl Owner {
             return Ok(Progress::Complete(None));
         }
         self.stage_ba(runtime, tid, Request::Configure(None))
-            .map(Progress::Pending)
+            .map(Progress::staged)
     }
 
     fn stage_ba<P: htc::Protocol>(
@@ -114,14 +121,14 @@ impl Owner {
         runtime: &Runtime<'_, P>,
         tid: Tid,
         request: Request,
-    ) -> Result<Ticket> {
+    ) -> Result<Option<Ticket>> {
         let queue = self
             .queues
             .as_deref_mut()
             .ok_or(ENODEV)?
             .queue_mut(tid)
             .ok_or(ENODEV)?;
-        let ticket = runtime.radio.command(|command| {
+        let staged = runtime.radio.try_command(|command| {
             let ring = command.ring()?;
             ring.refresh().map_err(|_| EIO)?;
             let now = now_ms().saturating_mul(1_000_000);
@@ -139,7 +146,7 @@ impl Owner {
                 Ok(ticket) => {
                     // Queue/ring ownership already retains the exact ticket.
                     ring.publish();
-                    Ok(ticket)
+                    Ok(Some(ticket))
                 }
                 Err(reo::QueueStageError::Submit(error))
                     if matches!(
@@ -147,12 +154,15 @@ impl Owner {
                         reo::StageFailure::State(reo::Error::RingFull | reo::Error::SlotBusy)
                     ) =>
                 {
-                    Err(EAGAIN)
+                    Ok(None)
                 }
                 Err(_) => Err(EIO),
             }
         })?;
-        self.ba = Some(Pending { tid, ticket });
+        let ticket = staged.flatten();
+        if let Some(ticket) = ticket {
+            self.ba = Some(Pending { tid, ticket });
+        }
         Ok(ticket)
     }
 
@@ -193,7 +203,7 @@ impl Owner {
         tid: Tid,
     ) -> Result<Ticket> {
         self.check_ba(runtime)?;
-        self.stage_ba(runtime, tid, Request::Observe)
+        self.stage_ba(runtime, tid, Request::Observe)?.ok_or(EAGAIN)
     }
 
     /// Consume the exact terminal observation. A failed read does not
@@ -211,7 +221,9 @@ impl Owner {
             return Err(EINVAL);
         }
         let queues = self.queues.as_deref_mut().ok_or(ENODEV)?;
-        runtime.check_reo_deadline(queues, now_ms())?;
+        if !runtime.check_reo_deadline(queues, now_ms())? {
+            return Ok(Sample::Wait);
+        }
         let queue = queues.queue_mut(pending.tid).ok_or(ENODEV)?;
         let Some(result) = queue.finish_statistics(ticket).map_err(|_| EINVAL)? else {
             return Ok(Sample::Wait);
@@ -235,7 +247,9 @@ impl Owner {
             return Err(EINVAL);
         }
         let queues = self.queues.as_deref().ok_or(ENODEV)?;
-        runtime.check_reo_deadline(queues, now_ms())?;
+        if !runtime.check_reo_deadline(queues, now_ms())? {
+            return Ok(Progress::Retry);
+        }
         let queue = queues.queue(pending.tid).ok_or(ENODEV)?;
         match queue.state() {
             State::InFlight {

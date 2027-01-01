@@ -168,15 +168,7 @@ pub(super) fn drain(service: &commands::Service, member: &Member, target: Target
                 Err(error) => return Err(error),
             }
         }
-        lease.drive(|| {
-            lease.read(|_, device, _| {
-                Ok(if device.management_flight_pending(target.id()) {
-                    Next::Wait
-                } else {
-                    Next::Done(())
-                })
-            })
-        })
+        lease.join_management()
     })();
     if result.is_err() {
         // Keep the original retained AP, queues and keys for group recovery.
@@ -259,6 +251,25 @@ impl Lease<'_> {
         }
     }
 
+    /// The exact reservation closes new management admission to this BSS.
+    /// Let old flights finish using the current peer and keys before the
+    /// caller changes either. Each poll releases Core, HIF and group locks.
+    pub(super) fn join_management(&self) -> DResult<()> {
+        self.drive(|| {
+            self.read(|_, device, _| {
+                let id = self.target.id();
+                if !device.peer_mutation_pending(id) {
+                    return Err(Denied::STALE);
+                }
+                Ok(if device.management_flight_pending(id) {
+                    Next::Wait
+                } else {
+                    Next::Done(())
+                })
+            })
+        })
+    }
+
     fn station(&self, request: Peer<'_>, create: bool) -> DResult<()> {
         let authorize = request.flag(uapi::NL80211_STA_FLAG_AUTHORIZED) == Some(true);
         if create {
@@ -306,6 +317,7 @@ impl Lease<'_> {
         if create {
             Self::validate_new_station(address, request)?;
         }
+        self.join_management()?;
         let (identity, progress) = self.step(|runtime, device, registry| {
             let data = device.data.as_deref_mut().ok_or(Denied::NO_DEVICE)?;
             let firmware = &*device.firmware;
@@ -494,6 +506,7 @@ impl Lease<'_> {
                     .control
                     .address())
             })?;
+            self.join_management()?;
             keys::delete_pairwise(self, identity, address)?;
             self.drive(|| {
                 self.step(|_, device, _| {

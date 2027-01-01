@@ -728,11 +728,20 @@ impl<P: htc::Protocol> Runtime<'_, P> {
 
     /// Expire a genuinely outstanding command, not one already delivered
     /// to the process queue. Never retire memory on a timeout.
-    pub(crate) fn check_reo_deadline(&self, arena: &ce::ReoArena, now_ms: u64) -> Result {
-        let expired = self.radio.command(|command| {
+    /// Return false if the status worker still holds the command owner.
+    pub(crate) fn check_reo_deadline(&self, arena: &ce::ReoArena, now_ms: u64) -> Result<bool> {
+        let Some(expired) = self.radio.try_command(|command| {
             let ring = command.ring()?;
             Ok(arena.expired(now_ms, 5_000, |ticket| ring.published_owner(ticket)))
-        })?;
+        })?
+        else {
+            return Ok(false);
+        };
+        self.check_reo_expiry(expired)?;
+        Ok(true)
+    }
+
+    fn check_reo_expiry(&self, expired: Option<wireless_ath12k::reo::Ticket>) -> Result {
         if let Some(ticket) = expired {
             self.controller.reo_timeout(ticket);
             return Err(ETIMEDOUT);
@@ -742,13 +751,16 @@ impl<P: htc::Protocol> Runtime<'_, P> {
 
     /// Submit one eligible retirement command on the real REO ring.
     pub(crate) fn advance_reo(&self, arena: &mut ce::ReoArena, now_ms: u64) -> Result<bool> {
-        self.check_reo_deadline(arena, now_ms)?;
-        self.radio.command(|command| {
-            match arena.advance(
-                command.ring()?,
-                now_ms.saturating_mul(1_000_000),
-                |io, slot, bytes| io.write(slot, 0, bytes),
-            ) {
+        let mut expired = None;
+        let advanced = self.radio.try_command(|command| {
+            let ring = command.ring()?;
+            expired = arena.expired(now_ms, 5_000, |ticket| ring.published_owner(ticket));
+            if expired.is_some() {
+                return Ok(false);
+            }
+            match arena.advance(ring, now_ms.saturating_mul(1_000_000), |io, slot, bytes| {
+                io.write(slot, 0, bytes)
+            }) {
                 Ok(advanced) => Ok(advanced),
                 Err(wireless_ath12k::reo::QueueStageError::Submit(error))
                     if matches!(
@@ -763,7 +775,11 @@ impl<P: htc::Protocol> Runtime<'_, P> {
                 }
                 Err(_) => Err(EIO),
             }
-        })
+        })?;
+        // Status polling may be using the same command owner. The caller
+        // will retry while queues remain, within its existing deadline.
+        self.check_reo_expiry(expired)?;
+        Ok(advanced.unwrap_or(false))
     }
 
     /// Prepare an original skb against the live firmware VDEV and immutable

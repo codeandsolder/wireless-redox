@@ -10,12 +10,13 @@ use crate::{
     peer::{self, Registry, Resolved},
     transport::{Radio, VifTarget},
     wmi::Services,
+    wmi_peer::{self, Target},
 };
 use core::num::NonZeroU64;
 use wireless_mac80211::{
     smps::{
         self, Admission, Authority, Binding, Completion, Context, Demand, Effect, Phase, Role,
-        Selection, Smps, Step, Streams, Ticket as SharedTicket, Width,
+        Selection, Step, Streams, Ticket as SharedTicket, Width,
     },
     telemetry::Stamp,
 };
@@ -25,7 +26,7 @@ pub const SERVICE: u16 = 33;
 /// Firmware controller parameter command.
 pub const PARAM: u32 = 0x22002;
 /// Peer TX-side MIMO power-save parameter, distinct from local force mode.
-pub const PEER_PARAM: u32 = 0x6004;
+pub const PEER_PARAM: u32 = crate::wmi::MessageId::PEER_SET_PARAM.get();
 
 /// Rejected wire, identity or ownership operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -728,24 +729,12 @@ pub fn peer_projection(
     if selection.binding != route.shared {
         return Err(Error::Identity);
     }
-    let mode = match authority.view().peer.value.smps {
-        Smps::Off => 0,
-        Smps::Static => 1,
-        Smps::Dynamic => 2,
-    };
-    let [mac0, mac1, mac2, mac3, mac4, mac5] = peer.spec.address;
-    let mut bytes = [0; 28];
-    words(
-        &mut bytes,
-        [
-            PEER_PARAM,
-            0x0064_0014,
-            route.vif.vdev,
-            u32::from_le_bytes([mac0, mac1, mac2, mac3]),
-            u32::from(u16::from_le_bytes([mac4, mac5])),
-            1,
-            mode,
-        ],
+    let bytes = wmi_peer::set_param(
+        Target {
+            vif: route.vif,
+            address: peer.spec.address,
+        },
+        wmi_peer::Parameter::Smps(authority.view().peer.value.smps),
     );
     Ok(PeerProjection {
         peer,

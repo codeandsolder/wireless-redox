@@ -89,6 +89,8 @@ impl MessageId {
     pub const PEER_CREATE: Self = Self(0x6001);
     /// Delete a link peer context.
     pub const PEER_DELETE: Self = Self(0x6002);
+    /// Set a parameter on a mapped peer.
+    pub const PEER_SET_PARAM: Self = Self(0x6004);
     /// Configure peer association and negotiated capabilities.
     pub const PEER_ASSOC: Self = Self(0x6005);
     /// Association confirmation event.

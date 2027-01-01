@@ -419,6 +419,16 @@ pub struct WiphyConfig<'a> {
     pub rts: Option<u32>,
 }
 impl WiphyConfig<'_> {
+    /// True for a standalone request to let firmware select transmit power.
+    #[must_use = "do not discard other radio parameters"]
+    pub const fn automatic_power_only(mut self) -> bool {
+        if self.name.is_some() || !matches!(self.power, Some(Power::Automatic)) {
+            return false;
+        }
+        self.power = None;
+        !self.has_parameters()
+    }
+
     pub(crate) const fn has_parameters(self) -> bool {
         self.unsupported_parameters
             || self.channel.is_some()

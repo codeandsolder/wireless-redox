@@ -291,7 +291,7 @@ impl Owner {
         let Some(htc::Ticket::Peer(ticket)) = pending.ticket() else {
             return Err(EINVAL);
         };
-        // Closing cancels create/association but must continue a deletion.
+        // Closing cancels opening work but must continue a deletion.
         // DeletePending is committed before the deletion command is prepared.
         let deleting = ticket.operation() == peer::Operation::Delete;
         if self.closing && !deleting {
@@ -307,7 +307,9 @@ impl Owner {
             return Ok(retry());
         }
         self.mapped = None;
-        self.awaiting = Some((ticket, now_ms().saturating_add(RESPONSE_MS)));
+        if ticket.operation() != peer::Operation::DefaultRouting {
+            self.awaiting = Some((ticket, now_ms().saturating_add(RESPONSE_MS)));
+        }
         Ok(Progress::Again)
     }
 
@@ -401,6 +403,11 @@ impl Owner {
                 },
             ),
             Phase::Mapped => {
+                if self.purpose == Purpose::Remote
+                    && state.default_routing == peer::ReceiveRoute::Unconfigured
+                {
+                    return self.prepare(runtime, Command::DefaultRouting(self.single.link()));
+                }
                 if self.queues.is_none() {
                     self.queues = Some(runtime.prepare_reo(self.single.link())?);
                     return Ok(Progress::Again);

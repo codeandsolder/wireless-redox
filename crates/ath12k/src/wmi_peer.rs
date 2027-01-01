@@ -17,7 +17,10 @@ use crate::{
 pub const fn is_command(id: MessageId) -> bool {
     matches!(
         id,
-        MessageId::PEER_CREATE | MessageId::PEER_DELETE | MessageId::PEER_ASSOC
+        MessageId::PEER_CREATE
+            | MessageId::PEER_DELETE
+            | MessageId::PEER_ASSOC
+            | MessageId::PEER_SET_PARAM
     ) || id.get() == crate::peer_link_priority::COMMAND
 }
 
@@ -74,6 +77,8 @@ pub enum Command {
     Create([u8; 36]),
     /// `PEER_DELETE`.
     Delete([u8; 20]),
+    /// `PEER_SET_PARAM` for host REO routing on a single-MAC device.
+    DefaultRouting([u8; 28]),
 }
 
 fn header(message: MessageId, tag: u16, len: u16, target: Target, out: &mut [u8]) {
@@ -81,6 +86,34 @@ fn header(message: MessageId, tag: u16, len: u16, target: Target, out: &mut [u8]
     out[4..8].copy_from_slice(&(u32::from(tag) << 16 | u32::from(len)).to_le_bytes());
     out[8..12].copy_from_slice(&target.vif.vdev.to_le_bytes());
     out[12..18].copy_from_slice(&target.address);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Parameter {
+    Smps(wireless_mac80211::smps::Smps),
+    DefaultRouting,
+}
+
+pub(crate) fn set_param(target: Target, parameter: Parameter) -> [u8; 28] {
+    use wireless_mac80211::smps::Smps;
+    let (id, value): (u32, u32) = match parameter {
+        Parameter::Smps(mode) => (
+            1,
+            match mode {
+                Smps::Off => 0,
+                Smps::Static => 1,
+                Smps::Dynamic => 2,
+            },
+        ),
+        // DP_RX_HASH_ENABLE | ((local MAC index + 1) << 1).
+        // Both Wave 7 devices set up their local LMAC rings at index 0.
+        Parameter::DefaultRouting => (19, 1 | (1 << 1)),
+    };
+    let mut out = [0; 28];
+    header(MessageId::PEER_SET_PARAM, 100, 20, target, &mut out);
+    out[20..24].copy_from_slice(&id.to_le_bytes());
+    out[24..28].copy_from_slice(&value.to_le_bytes());
+    out
 }
 
 impl Command {
@@ -100,6 +133,19 @@ impl Command {
         Ok(Self::Create(out))
     }
 
+    /// Enable host REO hashing with SW1 as the default destination.
+    /// # Errors
+    /// Invalid unicast address or out-of-range VDEV.
+    pub fn default_routing(target: Target) -> Result<Self, Error> {
+        if !valid(target.vif.vdev, target.address) {
+            return Err(Error::InvalidTarget);
+        }
+        Ok(Self::DefaultRouting(set_param(
+            target,
+            Parameter::DefaultRouting,
+        )))
+    }
+
     /// Encode deletion for the exact link address.
     /// # Errors
     /// Invalid unicast address or out-of-range VDEV.
@@ -117,6 +163,7 @@ impl Command {
     pub const fn bytes(&self) -> &[u8] {
         match self {
             Self::Create(bytes) => bytes,
+            Self::DefaultRouting(bytes) => bytes,
             Self::Delete(bytes) => bytes,
         }
     }
