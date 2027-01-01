@@ -2,7 +2,9 @@
 
 This is the identity envelope for the independent native Wave7 physical
 traffic acceptance (#311) and combined native-to-native acceptance
-(#246). It is not a boot or RF qualification in itself.
+(#246). The [retained AP baseline](wave7-baseline-ath12k.md) records
+the cold-boot traffic tests, including their recovery limits. This
+identity check alone does not qualify boot or RF operation.
 
 ## Use
 

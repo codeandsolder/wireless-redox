@@ -7,6 +7,9 @@ reached 94.39 Mbps upload and 93.64 Mbps download. The earlier runs
 below show what changed during bring-up, including the failed reconnect
 and broadcast tests.
 
+The [physical baseline](wave7-baseline-ath12k.md) compares the signed
+image with the later queue changes and indexes the cold return receipts.
+
 All tests used a dedicated wired management link and exclusive access
 to the router and client. A one-shot boot selected the original stock
 image for the next boot before exposing the driver. Each run kept the
@@ -325,8 +328,9 @@ The default run from 05:58:45 to 06:03:23 UTC and split run from
 99.241 Mbps upload and 110.866 Mbps download, with 1,351 and 25 TCP
 retransmissions respectively. Under temporary TX CPU 1 and RX CPU 2
 interrupt placement, medians were 112.226 Mbps upload and 121.632 Mbps
-download, with 369 and 32 retransmissions. The split added one AP TX
-drop. All 12 protected station snapshots matched in each measurement.
+download, with 369 and 32 retransmissions. Each measurement added one
+AP TX drop. The default run's increment was around association.
+All 12 protected station snapshots matched in each measurement.
 
 For default placement, median CPU 0 utilization was 99.01% on upload
 and 92.7% on download. Across all CPUs the medians were 26.21% and
