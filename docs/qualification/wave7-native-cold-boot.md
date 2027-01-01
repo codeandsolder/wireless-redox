@@ -1,9 +1,10 @@
 # Wave7 diagnostic cold boot (#404)
 
-Implementation publication is tracked by #404; the remaining physical AP,
-stock-peer traffic and restoration acceptance is tracked by #470.
-Publication of the harness does not qualify hardware or relax any
-production runtime recovery requirement.
+Implementation publication is tracked by #404. The signed HE20 AP has since
+completed protected association, bidirectional traffic, and periodic group
+rekey under the diagnostic cold-boot flow, with stock return verified. See
+[Wave 7 native AP traffic on 2.4 GHz](wave7-native-20mhz.md). These results
+do not change production qualification or runtime recovery requirements.
 
 ## Current contract
 
@@ -536,10 +537,10 @@ must match the original physical parent, ifindex, WDEV and wiphy.
 Outer receipt directory starts with wave7-coldboot-run and status is
 `diagnostic-measured` (or `diagnostic-checked` for coldboot-check).
 No production `measured` or `native-verified` receipt is created by
-this outer path. The ordinary inner measurement remains reusable evidence
-but cannot by itself authorize #311/#246. Native encrypted association
-and sustained bidirectional traffic are still required; no physical
-positive run yet. The diagnostic does not establish production recovery.
+this outer path. The signed HE20 protected association, bidirectional
+traffic, and periodic group rekey are documented in [Wave 7 native AP
+traffic on 2.4 GHz](wave7-native-20mhz.md). Those results remain diagnostic
+evidence and do not establish production recovery.
 
 Restore by the independently witnessed whole-board cold power procedure,
 not ordinary software reboot. Verify the original stock contents and

@@ -2,9 +2,10 @@
 
 Status: independent offline reconstruction, with prior physical identity and
 clock receipts and a matching captured root core. No production DMA fence
-or full-board cold-reset witness is established. This does not replace #354
-or the diagnostic cold-boot qualification, whose remaining physical AP and
-traffic criteria moved from #404 to #470.
+or full-board cold-reset witness is established. The signed HE20 AP has since
+completed protected association, bidirectional traffic, and periodic group
+rekey under the diagnostic cold-boot flow. See [Wave 7 native AP traffic on
+2.4 GHz](wave7-native-20mhz.md) for the measurements and stock return receipt.
 
 The [13 and 23 December retained DMA evidence](wave7-retained-umac.md)
 adds physical paired OFF/local-stop and retained PAS results, then one
