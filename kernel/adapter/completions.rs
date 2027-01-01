@@ -221,15 +221,19 @@ impl RxRing {
         allocation: &mut Option<ce::Armed>,
         group: Arc<Routing>,
     ) -> Result<Self> {
-        if !matches!(role, Role::ReoDestination(_) | Role::RxRelease) {
-            return Err(EINVAL);
-        }
+        let destination_index = match role {
+            Role::ReoDestination(index) => Some(index),
+            Role::RxRelease => None,
+            _ => return Err(EINVAL),
+        };
         group
             .check_boot(bindings.initialized().init().boot())
             .map_err(|_| EINVAL)?;
-        let assembler = rx_msdu::Assembler::new(Slots(vacant(
-            usize::try_from(RX_WINDOWS).map_err(|_| EOVERFLOW)?,
-        )?))
+        let slots = Slots(vacant(usize::try_from(RX_WINDOWS).map_err(|_| EOVERFLOW)?)?);
+        let assembler = match destination_index {
+            Some(index) => rx_msdu::Assembler::new_reo(slots, index),
+            None => rx_msdu::Assembler::new(slots),
+        }
         .map_err(|_| EINVAL)?;
         let scratch = vacant(BATCH)?;
         let worker = destination(bindings, role, allocation)?;

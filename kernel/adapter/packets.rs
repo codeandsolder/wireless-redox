@@ -48,6 +48,13 @@ pub(crate) enum RxPacket {
 }
 
 impl RxPacket {
+    pub(crate) fn zeroed_refill(&self) -> Option<&[u8]> {
+        match self {
+            Self::Page(page) => page.zeroed_refill(),
+            Self::Reassembled(_) => None,
+        }
+    }
+
     pub(crate) fn reassembly(bytes: NonZeroU16) -> Result<Self> {
         Ok(Self::Reassembled(KBox::new(
             streaming::Reassembled::new(bytes)?,
@@ -226,6 +233,12 @@ impl Rx {
         let device = unsafe { streaming::DeviceRef::from_bound(device) };
         let pool = match spt.ppe_domain()? {
             Some(domain) => page_pool::Prepared::shared(device.clone(), boot, entries, domain)?,
+            // Hardware omits MPDU-start on subsequent split MSDUs. Clear
+            // the recycled window with both DMA ownership transitions so
+            // an omitted block cannot masquerade as an old valid header.
+            None if cfg!(wireless_redox_wave7_ap) => {
+                page_pool::Prepared::seeded(device.clone(), boot, entries, 0)?
+            }
             None => page_pool::Prepared::new(device.clone(), boot, entries)?,
         };
         let scratch = super::completions::vacant(BATCH)?;

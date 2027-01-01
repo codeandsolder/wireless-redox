@@ -437,6 +437,128 @@ fn resolve_peer(
     }
 }
 
+/// Select the live AP collector for one native receive chain.
+///
+/// A split MPDU has only one original wireless header. A later member can
+/// identify the candidate collector from REO and MSDU-end alone. This is
+/// never a binding. The collector must establish continuity and supply the
+/// original header before normal capture and ordered replay admission.
+///
+/// # Errors
+/// Rejects invalid first headers, unknown peers and non-first members
+/// without consistent, ordinary single-buffer REO routing evidence.
+pub fn native_ap_peer(
+    registry: &Registry<'_>,
+    route: Route,
+    metadata: Metadata,
+) -> Result<Resolved, Error> {
+    let msdu = metadata.msdu;
+    if msdu.first() {
+        return lookup(registry, route, metadata).map(Lookup::peer);
+    }
+    if route.exception.is_some()
+        || route.tid != Some(msdu.tid())
+        || route.boundaries != Some((false, msdu.last()))
+        || msdu.number() == 0
+        || !msdu.is_to_ds()
+        || msdu.is_from_ds()
+        || msdu.mesh()
+        || rx_decap::Format::from_code(msdu.decap()) != rx_decap::Format::NativeWifi
+    {
+        return Err(Error::InvalidRoute);
+    }
+    let peer = registry.resolve_metadata(route.origin, route.peer)?;
+    if peer.peer.peer != msdu.source_peer {
+        return Err(Error::ChangedBinding);
+    }
+    Ok(peer)
+}
+
+fn check_native_member(event: Event, metadata: &Metadata, ordinal: u16) -> Result<(), Error> {
+    let Event::Reo(ring) = event else {
+        return Err(Error::InvalidRoute);
+    };
+    let end = metadata.msdu;
+    let count = u16::from(ring.mpdu().msdu_count());
+    if ring.reason() != PushReason::Routing
+        || ring.msdu().continuation()
+        || ring.msdu().drop_requested()
+        || ring.msdu().first() != end.first()
+        || ring.msdu().last() != end.last()
+        || ring.mpdu().tid() != Some(end.tid())
+    {
+        return Err(Error::InvalidRoute);
+    }
+    if count < 2
+        || ordinal >= count
+        || u16::from(end.number()) != ordinal
+        || end.first() != (ordinal == 0)
+        || end.last() != (ordinal + 1 == count)
+        || !end.is_to_ds()
+        || end.is_from_ds()
+        || end.mesh()
+        || end.amsdu_address_mismatch()
+        || rx_decap::Format::from_code(end.decap()) != rx_decap::Format::NativeWifi
+    {
+        return Err(Error::InvalidBoundary);
+    }
+    if !end.decrypted() || end.error_bitmap() != 0 {
+        return Err(Error::InvalidProtection);
+    }
+    Ok(())
+}
+
+/// Recover a split native AP member's MPDU-start from the captured first
+/// member after proving all independent per-member evidence.
+///
+/// # Errors
+/// Rejects missing or unrelated subframes, incomplete routing evidence and
+/// populated MPDU-start information contradicting the first.
+pub fn native_ap_continuation(
+    first: (Event, &Metadata),
+    current: (Event, &mut Metadata),
+    retained: u16,
+    seeded: Option<&[u8]>,
+) -> Result<(), Error> {
+    let (a, head) = first;
+    let (b, next) = current;
+    check_native_member(a, head, 0)?;
+    check_native_member(b, next, retained)?;
+    let (Event::Reo(a), Event::Reo(b)) = (a, b) else {
+        return Err(Error::InvalidRoute);
+    };
+    let x = head.msdu;
+    let y = next.msdu;
+    if retained == 0
+        || a.ring_id() != b.ring_id()
+        || a.source_link() != b.source_link()
+        || a.mpdu() != b.mpdu()
+        || x.source_link != y.source_link
+        || x.source_peer != y.source_peer
+        || x.source_peer != head.mpdu.peer_id
+        || x.source_index != y.source_index
+        || x.rate() != y.rate()
+        || x.phy_metadata != y.phy_metadata
+        || x.timestamp_high != y.timestamp_high
+    {
+        return Err(Error::ChangedBinding);
+    }
+    if !head.mpdu.amsdu_present() || head.mpdu.raw_mpdu() {
+        return Err(Error::InvalidHeader);
+    }
+    if next.mpdu != head.mpdu {
+        let window = seeded.ok_or(Error::InvalidHeader)?;
+        if window.get(rx_compact::MSDU_END_BYTES..rx_compact::DESCRIPTOR_BYTES)
+            != Some(&[0_u8; rx_compact::MPDU_START_BYTES][..])
+            || Metadata::decode(window, window).as_ref() != Ok(&*next)
+        {
+            return Err(Error::InvalidHeader);
+        }
+        next.mpdu = head.mpdu;
+    }
+    Ok(())
+}
+
 /// Header and route validated before the adapter selects live key tables.
 #[derive(Debug)]
 pub struct CheckedLookup<'a> {

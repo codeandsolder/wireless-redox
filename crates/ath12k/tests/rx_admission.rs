@@ -416,6 +416,66 @@ fn native_ap_descriptor(
 }
 
 #[test]
+fn omitted_mpdu_start_needs_complete_independent_subframe_evidence() -> TestResult {
+    let mut first = descriptor_bytes(0, 6, true, 1, 39, 7, ((true, false), 0))?;
+    first[8] = 12;
+    first[95] = 1 << 6;
+    let head = check(Metadata::decode(&first, &first))?;
+    let mut last = descriptor_bytes(0, 6, true, 1, 51, 7, ((false, true), 0))?;
+    last[8] = 12;
+    last[20] = 1;
+    last[48..].fill(0);
+    let mut r = [0; 32];
+    r[8] = 2;
+    r[11] = 0x78;
+    r[12..16].copy_from_slice(&u32::from(MLD_BIT | 9).to_le_bytes());
+    r[16] = 1;
+    r[28] = 2;
+    let a = Event::Reo(check(ReoDestination::parse(&r))?);
+    r[16] = 2;
+    let b = Event::Reo(check(ReoDestination::parse(&r))?);
+    let raw = check(Metadata::decode(&last, &last))?;
+    let mut restored = raw;
+    check(rx_admission::native_ap_continuation(
+        (a, &head),
+        (b, &mut restored),
+        1,
+        Some(&last),
+    ))?;
+    assert_eq!(restored.mpdu, head.mpdu);
+    assert_eq!(restored.msdu, raw.msdu);
+    assert_ne!(restored.msdu, head.msdu);
+    check(rx_admission::native_ap_continuation(
+        (a, &head),
+        (b, &mut restored),
+        1,
+        None,
+    ))?;
+    Ok(())
+}
+
+#[test]
+fn native_ap_collector_selection_is_not_header_admission() -> TestResult {
+    with_registry(|registry, _, _| {
+        let peer = u32::from(MLD_BIT | 9);
+        let first = native_ap_descriptor(39, (true, false), 0, 0, 1, true)?;
+        let first_route = route(0, first, peer)?;
+        let resolved = check(rx_admission::native_ap_peer(registry, first_route, first))?;
+        let mut bytes = descriptor_bytes(0, 6, true, 1, 51, 7, ((false, true), 0))?;
+        bytes[8..10].copy_from_slice(&12_u16.to_le_bytes());
+        bytes[20] = 1;
+        bytes[48..].fill(0);
+        let tail = check(Metadata::decode(&bytes, &bytes))?;
+        let end = route(0, tail, peer)?;
+        assert_eq!(rx_admission::native_ap_peer(registry, end, tail), Ok(resolved));
+        assert!(rx_admission::lookup(registry, end, tail).is_err());
+        assert!(rx_admission::native_ap_peer(registry, first_route, tail).is_err());
+        assert!(rx_admission::native_ap_peer(registry, route(0, tail, 4)?, tail).is_err());
+        Ok(())
+    })
+}
+
+#[test]
 fn native_ap_amsdu_requires_contiguous_original_parts_and_pairwise_authorization() -> TestResult {
     with_registry(|registry, scope, _| {
         let mut keys = Keys::new(scope, false);

@@ -115,6 +115,8 @@ pub struct Assembler<T, S: Storage<T>> {
     owner: core::marker::PhantomData<T>,
     count: usize,
     state: State,
+    destination: Option<u8>,
+    position: u64,
 }
 
 fn acceptable(event: Event) -> bool {
@@ -170,7 +172,20 @@ impl<T, S: Storage<T>> Assembler<T, S> {
             owner: core::marker::PhantomData,
             count: 0,
             state: State::Idle,
+            destination: None,
+            position: 0,
         })
+    }
+
+    /// Assign the physical REO destination, independent of any ring ID
+    /// reported in a completion. Retain one assembler for that ring's life.
+    ///
+    /// # Errors
+    /// Requires the same empty, nonzero storage as [`Self::new`].
+    pub fn new_reo(slots: S, destination: u8) -> Result<Self, Error> {
+        let mut assembler = Self::new(slots)?;
+        assembler.destination = Some(destination);
+        Ok(assembler)
     }
 
     fn clear(&mut self) {
@@ -195,6 +210,7 @@ impl<T, S: Storage<T>> Assembler<T, S> {
     /// A known terminal boundary resynchronizes the stream; otherwise
     /// discard through the next known terminal record.
     pub fn invalidate(&mut self, continuation: Option<bool>) {
+        self.position = self.position.saturating_add(1);
         self.clear();
         self.state = if continuation == Some(false) {
             State::Idle
@@ -228,6 +244,9 @@ impl<T, S: Storage<T>> Assembler<T, S> {
         if self.state == State::Ready {
             return Err(PushError { owner: buffer });
         }
+        // Count every consumed descriptor, including discarded buffers.
+        // A failed sync or claim takes the invalidate path instead.
+        self.position = self.position.saturating_add(1);
         let event = buffer.event();
         let continuation = event.msdu().continuation();
         if self.state == State::Discarding {
@@ -327,6 +346,8 @@ impl<T, S: Storage<T>> Assembler<T, S> {
         }
         Ok(Geometry {
             origin,
+            destination: self.destination,
+            position: self.position,
             first: first.event(),
             last: last.event(),
             first_offset,
@@ -415,6 +436,8 @@ impl<T, S: Storage<T>> Drop for Assembler<T, S> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Geometry {
     origin: Origin,
+    destination: Option<u8>,
+    position: u64,
     first: Event,
     last: Event,
     first_offset: u16,
@@ -460,6 +483,26 @@ pub struct Chain<T, S: Storage<T>> {
 pub type Packet<'a, T> = Chain<T, &'a mut [Option<CpuBuffer<T>>]>;
 
 impl<T, S: Storage<T>> Chain<T, S> {
+    /// Number of synchronized receive buffers in this complete chain.
+    #[must_use]
+    pub fn buffer_count(&self) -> usize {
+        self.slots.as_ref().len()
+    }
+
+    /// Inspect a single unconsumed CPU-owned compact descriptor. The
+    /// caller establishes which pool and refill initialized this window.
+    #[must_use]
+    pub fn single_descriptor(
+        &self,
+        bytes: impl for<'b> Fn(&'b T) -> Option<&'b [u8]>,
+    ) -> Option<&[u8]> {
+        if self.index != 0 || self.slots.as_ref().len() != 1 {
+            return None;
+        }
+        let first = self.slots.as_ref().first()?.as_ref()?;
+        bytes(first.owner())?.get(..crate::rx_compact::DESCRIPTOR_BYTES)
+    }
+
     /// Transfer the whole validated packet into independent owner storage.
     ///
     /// # Errors
@@ -521,6 +564,24 @@ impl<T, S: Storage<T>> Chain<T, S> {
     #[must_use = "preserve final descriptor metadata"]
     pub const fn last_event(&self) -> Event {
         self.geometry.last
+    }
+
+    /// Prove adjacency of two complete, unconsumed chains in one live REO
+    /// ring. The caller also owns the boot and receive generation. This
+    /// check does not by itself establish common MPDU or key identity.
+    #[must_use = "discard split frames crossing a ring, gap or invalid descriptor"]
+    pub fn follows_reo(&self, previous: &Self) -> bool {
+        let here = &self.geometry;
+        let prior = &previous.geometry;
+        self.index == 0
+            && previous.index == 0
+            && here.origin == prior.origin
+            && here.destination.is_some()
+            && here.destination == prior.destination
+            && matches!((prior.last, here.first), (Event::Reo(_), Event::Reo(_)))
+            && here.position != u64::MAX
+            && u64::try_from(self.slots.as_ref().len())
+                .is_ok_and(|count| here.position.checked_sub(prior.position) == Some(count))
     }
 }
 

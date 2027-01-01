@@ -432,6 +432,7 @@ impl super::Device {
             &raw.metadata,
             version,
             runtime.controller.peers(),
+            raw.epoch.0,
             |prepared| self.receive_checked(runtime, registry, prepared),
         )
         .map_err(|_| dispatch::Error::INVALID)?
@@ -581,7 +582,8 @@ fn collect<'a>(
     collector: &'a mut rx_skb::Collector,
     port: Port,
 ) -> dispatch::Result<Option<rx_skb::Ready<'a>>> {
-    let queued = match prepared.capture(peers, tables) {
+    let epoch = prepared.epoch();
+    let queued = match prepared.capture(peers, tables, collector) {
         Ok(queued) => queued,
         Err(_) => {
             // A rejected part invalidates any earlier pieces of this MPDU.
@@ -589,7 +591,7 @@ fn collect<'a>(
             return Err(dispatch::Error::PERMISSION);
         }
     };
-    collect_queued(queued, physical, collector, port)
+    collect_queued(queued, physical, collector, port, epoch)
 }
 
 // Keep the binding and metadata copies used for A-MSDU admission out
@@ -600,6 +602,7 @@ fn collect_queued<'a>(
     physical: &super::super::data_peer::Owner,
     collector: &'a mut rx_skb::Collector,
     port: Port,
+    epoch: u64,
 ) -> dispatch::Result<Option<rx_skb::Ready<'a>>> {
     let metadata = queued.metadata();
     let permitted = match queued
@@ -617,7 +620,9 @@ fn collect_queued<'a>(
         collector.clear();
         return Err(dispatch::Error::PERMISSION);
     }
-    collector.push_live(queued).map_err(|_| dispatch::Error::INVALID)
+    collector
+        .push_live(queued, epoch)
+        .map_err(|_| dispatch::Error::INVALID)
 }
 
 /// Keep the large assembly result out of the route and replay frames.
