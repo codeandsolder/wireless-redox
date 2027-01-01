@@ -1286,6 +1286,13 @@ impl RadioReady {
         }
     }
 
+    /// Whether this radio and acknowledged AP profile support split Native Wi-Fi A-MSDUs.
+    #[must_use = "only negotiate A-MSDU reception for the supported AP profile"]
+    pub fn native_ap_amsdu(&self, started: &wmi_vdev::StartProfile) -> bool {
+        self.native_he_block_ack_band() == Some(Band::Ghz2)
+            && started.native_he_block_ack_band() == Some(Band::Ghz2)
+    }
+
     /// Physical radio acknowledged by firmware.
     #[must_use = "bind radio operations to the acknowledged boot and pdev"]
     pub const fn radio(&self) -> Radio {

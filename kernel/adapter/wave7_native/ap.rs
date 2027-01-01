@@ -577,8 +577,13 @@ impl Remote {
 
 fn rx_limits() -> Result<wireless_ath12k::rx_admission::AssemblyLimits> {
     use core::num::{NonZeroU16, NonZeroU32};
+    const PARTS: u16 = 128;
+    // The compact extent is 14 bits. Native Wi-Fi can duplicate the
+    // wireless header on each split subframe; retain at most 36 such
+    // bytes per part in addition to the complete MPDU's original extent.
+    let bytes = 0x3fff + u32::from(PARTS) * 36;
     Ok(wireless_ath12k::rx_admission::AssemblyLimits {
-        parts: NonZeroU16::new(128).ok_or(EINVAL)?,
-        bytes: NonZeroU32::new(2 * 1024 * 1024).ok_or(EINVAL)?,
+        parts: NonZeroU16::new(PARTS).ok_or(EINVAL)?,
+        bytes: NonZeroU32::new(bytes).ok_or(EINVAL)?,
     })
 }

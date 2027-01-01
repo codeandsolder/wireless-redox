@@ -377,13 +377,34 @@ fn native_payload(
     {
         return Err(Error::InvalidHeader);
     }
-    validate_subframe(header, admission, addresses.destination, addresses.source)?;
+    let native_ap_amsdu =
+        header.aggregate && metadata.mpdu.amsdu_present() && admission.role == Role::AccessPoint;
+    if native_ap_amsdu
+        && metadata.msdu.first()
+        && addresses.destination == wireless_ieee80211::msdu::RFC1042
+    {
+        // Match the software A-MSDU parser's first-subframe check even
+        // though hardware already removed the subframe header.
+        return Err(Error::InvalidEthernet);
+    }
+    validate_subframe(header, admission, addresses.destination, addresses.source).map_err(
+        |error| {
+            if native_ap_amsdu {
+                Error::InvalidEthernet
+            } else {
+                error
+            }
+        },
+    )?;
     let body = span.range(native_len, span.len() - native_len)?;
     if metadata.msdu.mesh() {
         return Ok(Payload::Wireless(mac.individual().body(body)));
     }
     let decoded = Ethernet::from_msdu(addresses.destination, addresses.source, body)
         .map_err(rx_data::Error::from)?;
+    if native_ap_amsdu && admission.port.control(decoded.header.protocol) {
+        return Err(Error::InvalidEthernet);
+    }
     Ok(Payload::Ethernet {
         header: decoded.header,
         body: decoded.payload,

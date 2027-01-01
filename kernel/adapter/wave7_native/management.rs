@@ -1026,13 +1026,16 @@ impl Device {
         action: crate::wave7_control::ba::QualifiedAction,
     ) -> DResult<crate::wave7_control::ba::Received> {
         self.with_ba_peer(registry, identity, |ap, remote, authority| {
+            // The producer has been fenced. An incomplete split MPDU from
+            // before the fence cannot be joined to a new BA agreement.
+            remote.clear_rx();
             // SAFETY: ingress paused the entire radio before queuing
             // this action. The sole route worker drained its tail
             // outside Core and still holds this exact pause.
             unsafe {
                 remote
                     .control
-                    .receive_block_ack(ap, runtime, authority, action, false)
+                    .receive_block_ack(ap, runtime, authority, action)
                     .map_err(super::commands::rejected)
             }
         })

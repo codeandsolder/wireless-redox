@@ -399,9 +399,9 @@ use crate::{
     wave7_control::{Ap, ApPeer},
     wave7_datapath::{ap_owner, receive},
 };
-use wireless_ath12k::rx_admission::{KeyTables, Policy};
+use wireless_ath12k::{reo, rx_admission::{KeyTables, Policy}};
 use wireless_cfg80211::{dispatch, runtime::control_port::Receive};
-use wireless_mac80211::rx_data::{AggregateFormat, Role};
+use wireless_mac80211::rx_data::{AggregateFormat, Port, Role};
 
 impl super::Device {
     /// Resolve, assemble, authenticate and commit one ordered AP data MPDU.
@@ -515,12 +515,17 @@ impl super::Device {
             pairwise: Some(pairwise),
             group: Some(group),
         };
+        let physical = control
+            .data(ap)
+            .map_err(super::commands::rejected)?
+            .physical;
         // This terminal MSDU can contribute rate metadata only if the
         // collector and the original association admit the whole MPDU.
         let rate = prepared.metadata().msdu.rate_sample();
         let Some(publication) = deliver(
             prepared,
             collector,
+            physical,
             runtime.controller.peers(),
             &mut tables,
             policy,
@@ -534,10 +539,10 @@ impl super::Device {
         else {
             return Ok(None);
         };
-        let bytes = u32::try_from(publication.report().ethernet_bytes)
-            .map_err(|_| dispatch::Error::PROTOCOL)?;
-        if bytes != 0 {
-            measurements.receive(bytes, rate);
+        let report = publication.report();
+        if report.ethernet != 0 {
+            let packets = u32::try_from(report.ethernet).map_err(|_| dispatch::Error::PROTOCOL)?;
+            measurements.receive(packets, report.ethernet_bytes, rate);
         }
         Ok(Some(publication))
     }
@@ -570,11 +575,29 @@ fn receive_scope(
 #[inline(never)]
 fn collect<'a>(
     prepared: rx_skb::Prepared<'_>,
+    physical: &super::super::data_peer::Owner,
     peers: &peer_group::Group,
     tables: &KeyTables<'_, Key>,
     collector: &'a mut rx_skb::Collector,
+    port: Port,
 ) -> dispatch::Result<Option<rx_skb::Ready<'a>>> {
     let queued = prepared.capture(peers, tables).map_err(|_| dispatch::Error::PERMISSION)?;
+    let metadata = queued.metadata();
+    let permitted = match queued
+        .binding()
+        .native_ap_amsdu(&metadata, port, collector.parts())
+    {
+        Ok(None) => true,
+        Ok(Some(tid)) => reo::Tid::new(tid.get())
+            .and_then(|tid| physical.queue(tid))
+            .and_then(reo::Queue::agreement)
+            .is_some_and(|agreement| agreement.tid() == tid && agreement.amsdu()),
+        Err(_) => false,
+    };
+    if !permitted {
+        collector.clear();
+        return Err(dispatch::Error::PERMISSION);
+    }
     collector.push_live(queued).map_err(|_| dispatch::Error::INVALID)
 }
 
@@ -583,6 +606,7 @@ fn collect<'a>(
 fn deliver(
     prepared: rx_skb::Prepared<'_>,
     collector: &mut rx_skb::Collector,
+    physical: &super::super::data_peer::Owner,
     peers: &peer_group::Group,
     tables: &mut KeyTables<'_, Key>,
     policy: Policy,
@@ -590,7 +614,7 @@ fn deliver(
     host: &super::ap::Host,
     publisher: genl::Publisher,
 ) -> dispatch::Result<Option<receive::Publication<super::data::HostTx>>> {
-    match collect(prepared, peers, tables, collector)? {
+    match collect(prepared, physical, peers, tables, collector, policy.port)? {
         None => Ok(None),
         Some(complete) => publish(
             complete,

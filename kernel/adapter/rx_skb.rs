@@ -752,6 +752,10 @@ impl Collector {
         }
     }
 
+    pub(crate) fn parts(&self) -> u16 {
+        self.assembly.parts()
+    }
+
     /// Expire or flush this domain before changing its station/key owner.
     pub(crate) fn clear(&mut self) -> u16 {
         let count = self.assembly.parts();

@@ -16,11 +16,11 @@ struct Traffic {
 }
 
 impl Traffic {
-    fn record(total: &Cell<Self>, bytes: u32) {
+    fn record(total: &Cell<Self>, packets: u32, bytes: u64) {
         let previous = total.get();
         total.set(Self {
-            packets: previous.packets.saturating_add(1),
-            bytes: previous.bytes.saturating_add(u64::from(bytes)),
+            packets: previous.packets.saturating_add(packets),
+            bytes: previous.bytes.saturating_add(bytes),
         });
     }
 }
@@ -67,14 +67,14 @@ impl Measurements {
         self.published = true;
     }
 
-    pub(super) fn receive(&self, bytes: u32, rate: RateSample) {
-        Traffic::record(&self.rx, bytes);
+    pub(super) fn receive(&self, packets: u32, bytes: u64, rate: RateSample) {
+        Traffic::record(&self.rx, packets, bytes);
         self.latest_ns.set(boottime_ns());
         self.rx_rate.set(rate);
     }
 
     pub(super) fn transmit(&self, bytes: u32, outcome: TxOutcome) {
-        Traffic::record(&self.tx, bytes);
+        Traffic::record(&self.tx, 1, u64::from(bytes));
         if outcome.acked {
             self.latest_ns.set(boottime_ns());
             self.tx_bitrate.set(outcome.legacy_bitrate);
