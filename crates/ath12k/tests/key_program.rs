@@ -2,7 +2,7 @@
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     htt::{MloPeerMap, PeerMap},
-    key_program::{Error, QueueStep, Transaction},
+    key_program::{Error, GroupTxKey, QueueStep, Transaction},
     peer::WireEvent,
     peer::{
         Generations, LinkId, LinkSlot, LinkSpec, MLD_COUNT, Mode, Registry, StationId, StationSlot,
@@ -16,7 +16,11 @@ use wireless_ath12k::{
     wmi_key::{self, Lane, Target},
     wmi_peer::{Address, Event},
 };
-use wireless_mac80211::rx_security::{Algorithm, Install, Keys, Operation, Outcome, Phase, Scope};
+use wireless_mac80211::{
+    ap::port::group_epoch,
+    runtime::tx::{PortPolicy, Protection},
+    rx_security::{Algorithm, Install, Keys, Operation, Outcome, Phase, Scope},
+};
 
 const BOOT: BootIdentity = BootIdentity {
     device: NonZeroU64::MIN,
@@ -485,6 +489,122 @@ fn group_scope_and_unpublished_abort_preserve_old_state() -> TestResult {
         assert_eq!(keys.live(0), Some(op.identity()));
         Ok(())
     })
+}
+
+#[test]
+fn ap_multicast_follows_the_programmed_default_across_the_first_gtk_swap() -> TestResult {
+    with_station(|registry, station, links| {
+        let link = links[1];
+        let scope = Scope::Group {
+            peer: station.generation(),
+            link: link.generation(),
+        };
+        let mut keys = Keys::new(scope, false);
+        let mut programmed = GroupTxKey::default();
+        let mut lane = Lane::new(radio(BOOT2, 1));
+        let policy = PortPolicy {
+            ethertype: 0x888e,
+            clear_control: true,
+            protected_data: true,
+        };
+        assert!(programmed.admits(&keys, Protection::Clear));
+        assert!(group_epoch(policy, &keys, None).is_err());
+        let mut previous_default = None;
+        for index in 1..=2 {
+            let mut material = Some([index; 16]);
+            let Install::Program(operation) =
+                check(keys.stage(index, Algorithm::Ccmp128, None, &mut material, &mut None))?
+            else {
+                return Err("expected a new GTK operation".into());
+            };
+            assert!(!programmed.admits(&keys, Protection::Clear));
+            let mut tx = check(Transaction::new(
+                registry,
+                station,
+                &mut keys,
+                operation,
+                [None; 1],
+                [],
+            ))?;
+            check(tx.reserve(link, &mut lane))?;
+            check(publish(&tx, link, &mut lane))?;
+            check(complete(
+                &mut tx,
+                link,
+                &mut lane,
+                BOOT2,
+                wmi_key::Completion {
+                    target: Target {
+                        index,
+                        ..reply(1, 0, wmi_key::Kind::Group).target
+                    },
+                    status: 0,
+                },
+            ))?;
+            let outcome = check(tx.finish(registry, &mut keys, &[]))?;
+            assert_eq!(outcome, Outcome::Accepted);
+            programmed.complete(&keys, operation, outcome);
+
+            if let Some(old) = previous_default {
+                assert!(keys.epoch(1).is_some());
+                assert!(!programmed.admits(&keys, old));
+            }
+            let epoch = check(group_epoch(policy, &keys, Some(index)))?.ok_or("missing GTK")?;
+            let selected = Protection::Hardware(epoch);
+            assert!(programmed.admits(&keys, selected));
+            assert!(!programmed.admits(&keys, Protection::Clear));
+            assert!(!programmed.admits(&keys, Protection::Software(epoch)));
+            assert!(!GroupTxKey::Unknown.admits(&keys, selected));
+            previous_default = Some(selected);
+        }
+        let old = previous_default.ok_or("missing selected GTK")?;
+        let mut unused = Some([3; 16]);
+        let Install::Program(rejected) =
+            check(keys.stage(3, Algorithm::Ccmp128, None, &mut unused, &mut None))?
+        else {
+            return Err("expected an unused GTK slot".into());
+        };
+        check(keys.finish_install(rejected, Outcome::Rejected))?;
+        programmed.complete(&keys, rejected, Outcome::Rejected);
+        assert!(!programmed.admits(&keys, old));
+        let epoch = keys.epoch(2).ok_or("missing rotated GTK")?;
+        let current = Protection::Hardware(epoch);
+        assert!(programmed.admits(&keys, current));
+        let remove = check(keys.begin_remove(epoch.identity()))?;
+        assert!(!programmed.admits(&keys, current));
+        check(keys.finish_remove(remove, Outcome::Rejected))?;
+        programmed.complete(&keys, remove, Outcome::Rejected);
+        assert!(!programmed.admits(&keys, current));
+        let restored = keys.epoch(2).ok_or("missing restored GTK")?;
+        assert!(programmed.admits(&keys, Protection::Hardware(restored)));
+        let remove = check(keys.begin_remove(restored.identity()))?;
+        check(keys.finish_remove(remove, Outcome::Accepted))?;
+        programmed.complete(&keys, remove, Outcome::Accepted);
+        assert!(!programmed.admits(&keys, Protection::Hardware(restored)));
+        assert!(!programmed.admits(&keys, Protection::Clear));
+        Ok(())
+    })
+}
+
+#[test]
+fn ap_multicast_rejects_foreign_key_contexts_and_unconfirmed_selections() {
+    let scope = Scope::Group {
+        peer: NonZeroU64::MIN,
+        link: NonZeroU64::MIN,
+    };
+    let software = Keys::<()>::new_software(scope, false);
+    let receiver = Keys::<()>::new(scope, true);
+    let pairwise = Keys::<()>::new(
+        Scope::Pairwise {
+            peer: NonZeroU64::MIN,
+        },
+        false,
+    );
+    for keys in [&software, &receiver, &pairwise] {
+        assert!(!GroupTxKey::Empty.admits(keys, Protection::Clear));
+    }
+    let empty = Keys::<()>::new(scope, false);
+    assert!(!GroupTxKey::Unknown.admits(&empty, Protection::Clear));
 }
 
 #[test]

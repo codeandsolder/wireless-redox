@@ -36,6 +36,7 @@ type TestRadio = Radio<Skb, Vec<OwnerSlot>, Vec<QueueSlot>, Vec<PacketSlot<tx::P
 type TestPool = Pool<Skb, Vec<PsOwner>, Vec<PsPacket<Skb>>>;
 type TestPeer = tx::ap::Peer<Keys<[u8; 16]>>;
 const ADDRESS: [u8; 6] = [2, 0, 0, 0, 0, 1];
+const AP_ADDRESS: [u8; 6] = [2, 0, 0, 0, 0, 9];
 const PORT: PortPolicy = PortPolicy {
     ethertype: 0x888e,
     clear_control: true,
@@ -190,7 +191,7 @@ const fn link<'a>(
 fn packet(protocol: u16) -> Skb {
     let mut bytes = Box::new([0; 32]);
     bytes[..6].copy_from_slice(&ADDRESS);
-    bytes[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 9]);
+    bytes[6..12].copy_from_slice(&AP_ADDRESS);
     bytes[12..14].copy_from_slice(&protocol.to_be_bytes());
     bytes
 }
@@ -380,6 +381,91 @@ fn qos_clear_control_retries_with_the_original_host_sequence_and_cookie() -> Tes
 }
 
 #[test]
+fn ap_ethernet_control_requires_local_source_while_port_is_closed() -> Test {
+    let (mut ap, id) = ap()?;
+    let mut pool = pool()?;
+    let mut radio = radio()?;
+    let (mut peer, ps) = peer(&mut ap, &mut pool, &mut radio, FIRMWARE)?;
+    let mut port = check(Port::new(
+        peer.association(),
+        peer.lifetime(),
+        peer.policy(),
+    ))?;
+    let live = link(&ap, &peer, &ps, &port, id);
+    let control = check(radio.add_ap_queue(&live, Traffic::ControlPort(None)))?;
+    let data = check(radio.add_ap_queue(&live, Traffic::NonQos))?;
+    let foreign = [2, 0, 0, 0, 0, 10];
+    let mut forwarded = packet(PORT.ethertype);
+    forwarded[6..12].copy_from_slice(&foreign);
+    let original = forwarded.as_ptr();
+    let rejected = radio
+        .enqueue_ap(&live, control, forwarded, header, AP_ADDRESS, 0)
+        .err()
+        .ok_or("closed port accepted a non-local source")?;
+    assert_eq!(rejected.reason, Error::Admission);
+    assert_eq!(rejected.packet.as_ptr(), original);
+
+    key(&mut peer)?;
+    check(port.authorize(peer.association(), true, peer.keys(), peer.selected_key()))?;
+    let live = link(&ap, &peer, &ps, &port, id);
+    let mut bridged_data = packet(0x0800);
+    bridged_data[6..12].copy_from_slice(&foreign);
+    check(radio.enqueue_ap(&live, data, bridged_data, header, AP_ADDRESS, 1))?;
+    let q = selected(&mut radio)?;
+    assert_eq!(q, data.queue());
+    let (skb, ticket) = check(radio.reserve_ap(&live, q, |_| 31))?.into_parts();
+    assert!(matches!(
+        check(radio.prepare_ap(&live, ticket))?.protection(),
+        Protection::Hardware(_)
+    ));
+    check(radio.cancel(ticket, skb, Cancel::Return, 2))?;
+    check(radio.return_queue(q, 2))?;
+
+    check(radio.enqueue_ap(&live, control, rejected.packet, header, AP_ADDRESS, 3))?;
+    let q = selected(&mut radio)?;
+    let (skb, ticket) = check(radio.reserve_ap(&live, q, |_| 31))?.into_parts();
+    let attempt = check(radio.prepare_ap(&live, ticket))?;
+    assert_eq!(skb.as_ptr(), original);
+    port.close();
+    let live = link(&ap, &peer, &ps, &port, id);
+    assert_eq!(radio.validate_ap(&live, &attempt), Err(Error::Admission));
+    assert!(check(radio.cancel(ticket, skb, Cancel::Requeue, 4))?.is_none());
+    check(radio.return_queue(q, 4))?;
+    check(radio.enqueue_ap(
+        &live,
+        control,
+        packet(PORT.ethertype),
+        header,
+        AP_ADDRESS,
+        5,
+    ))?;
+    let q = selected(&mut radio)?;
+    let (skb, ticket) = check(radio.reserve_ap(&live, q, |_| 31))?.into_parts();
+    assert_eq!(skb.as_ptr(), original);
+    assert_eq!(
+        radio.prepare_ap(&live, ticket).err(),
+        Some(Error::Admission)
+    );
+    let dropped = check(radio.cancel(ticket, skb, Cancel::Return, 6))?.ok_or("returned skb")?;
+    assert_eq!(
+        dropped.retire().1.ethernet(),
+        Some((control.erase(), false))
+    );
+    check(radio.return_queue(q, 6))?;
+
+    let q = selected(&mut radio)?;
+    let (skb, ticket) = check(radio.reserve_ap(&live, q, |_| 31))?.into_parts();
+    assert_eq!(header(&skb).ok_or("control header")?.source, AP_ADDRESS);
+    assert_eq!(
+        check(radio.prepare_ap(&live, ticket))?.protection(),
+        Protection::Clear
+    );
+    check(radio.cancel(ticket, skb, Cancel::Return, 7))?;
+    check(radio.return_queue(q, 7))?;
+    Ok(())
+}
+
+#[test]
 fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_doorbell() -> Test {
     let (mut ap, id) = ap()?;
     let mut pool = pool()?;
@@ -394,7 +480,7 @@ fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_door
     let data = check(radio.add_ap_queue(&l, Traffic::NonQos))?;
     let control = check(radio.add_ap_queue(&l, Traffic::ControlPort(None)))?;
     let rejected = radio
-        .enqueue_ap(&l, data, packet(0x800), header, 0)
+        .enqueue_ap(&l, data, packet(0x800), header, AP_ADDRESS, 0)
         .err()
         .ok_or("closed port accepted")?;
     assert_eq!(rejected.reason, Error::Admission);
@@ -407,7 +493,14 @@ fn ap_control_then_keyed_data_with_sleep_and_revocation_between_mapping_and_door
     check(port.authorize(peer.association(), true, peer.keys(), peer.selected_key()))?;
     let original = rejected.packet;
     let ptr = original.as_ptr();
-    check(radio.enqueue_ap(&link(&ap, &peer, &ps, &port, id), data, original, header, 3))?;
+    check(radio.enqueue_ap(
+        &link(&ap, &peer, &ps, &port, id),
+        data,
+        original,
+        header,
+        AP_ADDRESS,
+        3,
+    ))?;
     let q = selected(&mut radio)?;
     let (skb, res) =
         check(radio.reserve_ap(&link(&ap, &peer, &ps, &port, id), q, |_| 31))?.into_parts();
@@ -479,12 +572,12 @@ fn firmware_sleep_owner_accepts_original_unicast_but_not_foreign_destinations() 
     wrong[5] = 77;
     let ptr = wrong.as_ptr();
     let rejected = radio
-        .enqueue_ap(&l, route, wrong, header, 0)
+        .enqueue_ap(&l, route, wrong, header, AP_ADDRESS, 0)
         .err()
         .ok_or("foreign destination accepted")?;
     assert_eq!(rejected.reason, Error::Protocol);
     assert_eq!(rejected.packet.as_ptr(), ptr);
-    check(radio.enqueue_ap(&l, route, packet(0x800), header, 0))?;
+    check(radio.enqueue_ap(&l, route, packet(0x800), header, AP_ADDRESS, 0))?;
     let q = selected(&mut radio)?;
     let (skb, res) = check(radio.reserve_ap(&l, q, |_| 31))?.into_parts();
     let p = check(radio.prepare_ap(&l, res))?;
@@ -605,6 +698,7 @@ fn pairwise_install_drains_only_the_current_pause_and_preserves_ap_queues() -> T
             data,
             packet(0x800),
             header,
+            AP_ADDRESS,
             4,
         ))?;
         assert!(queues.drain_paused_ap(&mut radio, &peer, second).is_err());
@@ -647,7 +741,7 @@ fn ap_link_queue_index_preserves_classification_and_drains_exact_owners() -> Tes
     assert!(queues.contains(data));
     let owner = packet(0x800);
     let pointer = owner.as_ptr();
-    check(radio.enqueue_ap(&l, data, owner, header, 0))?;
+    check(radio.enqueue_ap(&l, data, owner, header, AP_ADDRESS, 0))?;
     check(queues.close(&mut radio))?;
     assert!(!queues.contains(data));
     assert!(queues.retains(data));
@@ -698,7 +792,7 @@ fn scheduler_cannot_borrow_a_foreign_controlled_port() -> Test {
         let skb = packet(0x800);
         let ptr = skb.as_ptr();
         let rejection = radio
-            .enqueue_ap(&l, route, skb, header, 0)
+            .enqueue_ap(&l, route, skb, header, AP_ADDRESS, 0)
             .err()
             .ok_or("foreign port accepted")?;
         assert_eq!(rejection.reason, Error::Stale);
@@ -706,7 +800,7 @@ fn scheduler_cannot_borrow_a_foreign_controlled_port() -> Test {
         assert_eq!(l.receive_policy(), Err(Error::Stale));
     }
     let l = link(&ap, &peer, &ps, &port, id);
-    check(radio.enqueue_ap(&l, route, packet(0x800), header, 0))?;
+    check(radio.enqueue_ap(&l, route, packet(0x800), header, AP_ADDRESS, 0))?;
     let q = selected(&mut radio)?;
     let (skb, receipt) = check(radio.reserve_ap(&l, q, |_| 31))?.into_parts();
     let publication = check(radio.prepare_ap(&l, receipt))?;

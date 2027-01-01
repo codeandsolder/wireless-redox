@@ -136,6 +136,7 @@ pub(crate) fn enqueue<
                     route,
                     packet,
                     |_| Some(header),
+                    link.vdev.address(),
                     authorities.clock.1,
                 )
                 .map_err(Into::into)
@@ -221,6 +222,7 @@ impl ControlBinding {
 
 /// Admit the original accepted netlink control-port request. Its cookie
 /// is committed by the shared gate, never by the physical ring number.
+#[inline(never)]
 pub(crate) fn enqueue_control<
     I: ProfileSource,
     R: PolicyProvider,

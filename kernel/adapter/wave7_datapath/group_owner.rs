@@ -5,7 +5,10 @@
 //! This attachment retains no key material or duplicate buffering state.
 
 use super::{
-    super::{crypto::Key, data_peer, data_vdev, host_skb::HostSkb, netdev::TxStats, wireless_core},
+    super::{
+        data_peer, data_vdev, host_skb::HostSkb, netdev::TxStats, wave7_control::keys::GroupData,
+        wireless_core,
+    },
     GroupLink, mac,
 };
 use core::borrow::Borrow;
@@ -15,11 +18,7 @@ use wireless_cfg80211::{
     regulatory::Grant,
     runtime::{ap::Binding, station::mac_error},
 };
-use wireless_mac80211::{
-    ap::lifecycle::ApLink,
-    rx_security::{KeyEpoch, Keys},
-    tx_scheduler::PeerPause,
-};
+use wireless_mac80211::{ap::lifecycle::ApLink, tx_scheduler::PeerPause};
 
 /// One running BSS's group queue and exact netdev accounting.
 #[must_use = "retain through group queue and physical terminal joins"]
@@ -79,20 +78,20 @@ impl Owner {
         binding: Binding,
         vdev: data_vdev::Binding,
         physical: &'a data_peer::Owner,
-        keys: &'a Keys<Key>,
-        selected: Option<KeyEpoch>,
+        data: GroupData<'a>,
     ) -> DResult<GroupLink<'a, C, T>> {
         let route = self.group.route().ok_or(dispatch::Error::BUSY)?;
         let link = GroupLink {
             shared: mac::group::Link {
                 group: &self.group,
                 ap,
-                keys,
-                selected,
+                keys: data.keys,
+                selected: data.selected,
             },
             binding,
             vdev,
             peer: physical,
+            programmed: data.programmed,
         };
         link.identity(route).map_err(super::Failure::dispatch)?;
         Ok(link)

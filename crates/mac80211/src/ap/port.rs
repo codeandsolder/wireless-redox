@@ -102,6 +102,10 @@ impl Port {
         self.authorized = false;
     }
 
+    pub(crate) const fn authorized(&self) -> bool {
+        self.authorized
+    }
+
     /// Resolve receive policy at delivery time. The adapter must independently
     /// check that this exact association is still live in its registry.
     ///

@@ -139,6 +139,7 @@ fn check_selected_key<K: KeyAuthority>(keys: &K, selected: Option<KeyEpoch>) -> 
 enum Intent {
     #[default]
     Ethernet,
+    ForwardedControl,
     Control {
         no_encrypt: bool,
         cookie: Option<NonZeroU64>,
@@ -159,9 +160,13 @@ pub struct ControlOptions {
 impl Intent {
     const fn cookie(self) -> Option<NonZeroU64> {
         match self {
-            Self::Ethernet => None,
+            Self::Ethernet | Self::ForwardedControl => None,
             Self::Control { cookie, .. } => cookie,
         }
+    }
+
+    const fn ethernet(self) -> bool {
+        matches!(self, Self::Ethernet | Self::ForwardedControl)
     }
 }
 
@@ -662,7 +667,7 @@ impl<P> Packet<P> {
             Terminal {
                 route: self.route,
                 cookie: self.intent.cookie(),
-                ethernet: matches!(self.intent, Intent::Ethernet),
+                ethernet: self.intent.ethernet(),
                 published: false,
             },
         )
@@ -1382,7 +1387,7 @@ where
         Ok(Terminal {
             route: publication.route().erase(),
             cookie: publication.reservation.intent.cookie(),
-            ethernet: matches!(publication.reservation.intent, Intent::Ethernet),
+            ethernet: publication.reservation.intent.ethernet(),
             published: true,
         })
     }
@@ -1421,7 +1426,7 @@ where
         Terminal {
             route: publication.route().erase(),
             cookie: publication.reservation.intent.cookie(),
-            ethernet: matches!(publication.reservation.intent, Intent::Ethernet),
+            ethernet: publication.reservation.intent.ethernet(),
             published: false,
         }
     }

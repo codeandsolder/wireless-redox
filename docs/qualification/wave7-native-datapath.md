@@ -239,12 +239,13 @@ self peer with WMI_KEY_GROUP and tracks mcast_keyidx on install.
 wifi7/dp_tx.c uses ordinary AP destination lookup for group traffic
 without arsta, not the per-peer multicast override. The Ethernet
 descriptor has no explicit per-packet GTK index. The current physical
-path qualifies one exact selected live GTK (or no key for an open BSS);
-multiple simultaneously live GTKs require actual firmware selection
-evidence. The shared MAC does support rotation, invalidates a prepared
-publication when the selected epoch changes, and retains the original
-skb for a definite retry. No assumption of default-key programming
-or host PN ownership is made.
+path matches the configured default epoch to the multicast selection
+tracked from the AP self peer's completed data-key commands. The
+initial GTK and the new GTK installed for the first station can coexist
+while the new default is active. The shared MAC invalidates a prepared
+publication when the selected epoch changes and retains the original
+skb for a definite retry. IGTK remains host-owned and independent of
+the firmware's multicast data key and packet numbers.
 
 Evidence: 172 focused host tests passed on ada4142; the final 23
 runtime/AP runtime tests passed on dd838fb, exercising mixed STA,
