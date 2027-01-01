@@ -19,8 +19,9 @@ use wireless_ath12k::{
     wmi_init::{Decap, MemoryProfile},
     wmi_regulatory::{self, ChannelList, ScanChannel},
     wmi_tpc::{self, RequestType},
-    wmi_vdev::{Parameter, SetParam, Start},
+    wmi_vdev::{ApEdca, Parameter, SetParam, Start},
 };
+use wireless_cfg80211::regulatory::{Admission, Edca, Phy, Wmm};
 use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mac80211::ap::{
     BeaconOwner, BeaconTemplate, GroupOwner,
@@ -280,6 +281,166 @@ fn native_ap_power_uses_original_wmi_credits_and_program() -> Result<(), String>
     );
     check(transport.cancel(error.reservation, None))?;
     assert_eq!(transport.available(wmi), initial);
+    Ok(())
+}
+
+fn wmm_fixture() -> Result<ApEdca, String> {
+    let limits = |cw_min, cw_max, aifsn, cot| Edca {
+        cw_min,
+        cw_max,
+        aifsn,
+        cot,
+    };
+    let admission = Admission {
+        wmm: Some(Wmm {
+            client: [limits(127, 2047, 15, 0); 4],
+            ap: [
+                limits(7, 31, 4, 0),
+                limits(15, 63, 5, 10),
+                limits(31, 2047, 6, 12),
+                limits(63, 511, 8, 24),
+            ],
+        }),
+        ..Admission::default()
+    };
+    check(ApEdca::for_admission(&admission, Phy::Ofdm))?.ok_or_else(|| "AP limits".into())
+}
+
+fn inactive_ap() -> Result<(Transport, Endpoint, VifTarget), String> {
+    let (mut transport, wmi) = integrated_runtime()?;
+    let ap = check(transport.allocate_vdev())?;
+    let create = check(transport.prepare_vdev(vdev_create(ap), None))?;
+    check(transport.published(create.into_reservation(), None))?;
+    Ok((transport, wmi, ap))
+}
+
+#[test]
+fn native_ap_wmm_is_typed_and_retries_the_original_ce_publication() -> Result<(), String> {
+    let (mut transport, wmi, ap) = inactive_ap()?;
+    let edca = wmm_fixture()?;
+    program_2ghz(&mut transport, wmi, ap.radio)?;
+
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let initial = transport.available(wmi);
+    let frame = check(transport.prepare_ap_wmm(ap, edca))?;
+    assert_eq!(frame.ticket(), ap);
+    let payload = &frame.bytes()[8..];
+    let wire = [
+        0x500d,
+        0x00c7_0078,
+        ap.vdev, // Fixed WMI command, payload length and VDEV.
+        0x00c7_0018,
+        31,
+        2047,
+        6,
+        0,
+        0,
+        0, // BE retains the stock zero TXOP.
+        0x00c7_0018,
+        63,
+        1023,
+        8,
+        0,
+        0,
+        0, // BK retains the larger stock CWmax.
+        0x00c7_0018,
+        15,
+        63,
+        5,
+        10,
+        0,
+        0, // VI applies the stricter signed TXOP.
+        0x00c7_0018,
+        7,
+        31,
+        4,
+        0,
+        0,
+        0, // VO applies the signed zero TXOP.
+        0, // wmm_param_type
+    ];
+    assert_eq!(payload, wire.map(u32::to_le_bytes).as_flattened());
+    assert_eq!(
+        transport.prepare(wmi, payload).err(),
+        Some(Error::ControlState)
+    );
+
+    let mut pending = [vdev_packet(frame, 1)?];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    let reserved = transport.reserved(wmi);
+    assert!(reserved > 0);
+    assert_eq!(transport.available(wmi), initial - reserved);
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert!(pending[0].is_none());
+    assert_eq!(transport.reserved(wmi), 0);
+    Ok(())
+}
+
+#[test]
+fn native_ap_wmm_rejects_stale_programs_and_wrong_vdevs() -> Result<(), String> {
+    let (mut transport, wmi, ap) = inactive_ap()?;
+    let edca = wmm_fixture()?;
+    assert_eq!(
+        transport.prepare_ap_wmm(ap, edca).err(),
+        Some(Error::RegulatoryState(regulatory::Error::NotProgrammed))
+    );
+    program_2ghz(&mut transport, wmi, ap.radio)?;
+    let stale_vdev = VifTarget {
+        incarnation: ap.incarnation.checked_add(1).ok_or("incarnation")?,
+        ..ap
+    };
+    assert_eq!(
+        transport.prepare_ap_wmm(stale_vdev, edca).err(),
+        Some(Error::Vdev(vdev::Error::WrongTarget))
+    );
+    let initial = transport.available(wmi);
+    let stale_program = check(transport.prepare_ap_wmm(ap, edca))?;
+    check(transport.revoke_regulatory(None))?;
+    let failure = transport
+        .published(stale_program.into_reservation(), None)
+        .err()
+        .ok_or("stale program reached publication")?;
+    assert_eq!(
+        failure.reason,
+        Error::RegulatoryState(regulatory::Error::NotProgrammed)
+    );
+    check(transport.cancel(failure.reservation, None))?;
+    assert_eq!(transport.available(wmi), initial);
+    assert_eq!(transport.reserved(wmi), 0);
+
+    program_2ghz(&mut transport, wmi, ap.radio)?;
+    let replaced = check(transport.prepare_ap_wmm(ap, edca))?;
+    program_2ghz(&mut transport, wmi, ap.radio)?;
+    let failure = transport
+        .published(replaced.into_reservation(), None)
+        .err()
+        .ok_or("replaced program reached publication")?;
+    assert_eq!(
+        failure.reason,
+        Error::RegulatoryState(regulatory::Error::Stale)
+    );
+    check(transport.cancel(failure.reservation, None))?;
+
+    let (mut running, _, ap) = live_integrated_ap()?;
+    assert_eq!(
+        running.prepare_ap_wmm(ap, edca).err(),
+        Some(Error::RegulatoryState(regulatory::Error::Busy))
+    );
     Ok(())
 }
 

@@ -744,7 +744,7 @@ enum Purpose {
         vdev_revision: u64,
     },
     ClockSnapshot(VifTarget),
-    ApPower {
+    ApSetup {
         target: VifTarget,
         program: NonZeroU64,
     },
@@ -4755,6 +4755,7 @@ impl Transport {
                     | Purpose::Link(LinkCommand::Removal(_))
                     | Purpose::Vdev { rf: true, .. }
                     | Purpose::SpatialReuse { rf: true, .. }
+                    | Purpose::ApSetup { .. }
             )
             && reservation.radar_revision != self.radar_delivery.revision()
         {
@@ -4948,7 +4949,7 @@ impl Transport {
         if publish {
             self.check_twt_publication_drain(reservation.purpose)?;
             self.validate_radar_revision(reservation)?;
-            self.validate_ap_power_publication(reservation)?;
+            self.validate_ap_setup_publication(reservation)?;
         }
         match reservation.purpose {
             Purpose::PpeRoute(ticket) => self
@@ -5487,7 +5488,7 @@ impl Transport {
                 | Purpose::TwtDialog(_)
                 | Purpose::SpatialReuse { .. }
                 | Purpose::ClockSnapshot(_)
-                | Purpose::ApPower { .. }
+                | Purpose::ApSetup { .. }
                 | Purpose::Smps(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
@@ -5630,7 +5631,7 @@ impl Transport {
                 | Purpose::SpatialReuse { .. }
                 | Purpose::WsiLoad(_)
                 | Purpose::ClockSnapshot(_)
-                | Purpose::ApPower { .. }
+                | Purpose::ApSetup { .. }
                 | Purpose::Smps(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),

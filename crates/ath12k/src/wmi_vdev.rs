@@ -13,6 +13,9 @@ use crate::{
     wmi::{self, Message, MessageId, Tag},
 };
 
+mod wmm;
+pub use wmm::ApEdca;
+
 const CREATE: MessageId = MessageId::VDEV_CREATE;
 const START: MessageId = MessageId::VDEV_START;
 const RESTART: MessageId = MessageId::VDEV_RESTART;
@@ -39,6 +42,7 @@ pub(crate) const fn is_command(id: MessageId) -> bool {
             | MessageId::VDEV_STOP
             | MessageId::VDEV_DOWN
             | MessageId::VDEV_SET_PARAM
+            | MessageId::VDEV_SET_WMM_PARAMS
             | MessageId::BEACON_TEMPLATE
     )
 }

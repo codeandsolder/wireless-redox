@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Stock PDEV programming for the native 2.4 GHz AP start transaction.
+//! Stock AP programming before the native VDEV start.
 
 use super::{CommandFrame, Error, Purpose, Reservation, Transport, VifTarget};
 use crate::{ce_hw::Chip, htc::Endpoint, regulatory, vdev, wmi, wmi_init::BandLimits, wmi_vdev};
@@ -91,7 +91,7 @@ fn encode(pdev: u32, step: ApPowerStep, value: u32, output: &mut [u8]) {
 }
 
 impl Transport {
-    fn ap_power_route(&self, target: VifTarget) -> Result<(Endpoint, NonZeroU64), Error> {
+    fn ap_setup_route(&self, target: VifTarget) -> Result<(Endpoint, NonZeroU64), Error> {
         let ready = self.regulatory_idle()?;
         if target.radio != ready.radio() {
             return Err(Error::WrongRadioPlan);
@@ -111,12 +111,12 @@ impl Transport {
         Ok((ready.plan().endpoint(), program.serial))
     }
 
-    pub(super) fn validate_ap_power_publication(
+    pub(super) fn validate_ap_setup_publication(
         &self,
         reservation: &Reservation,
     ) -> Result<(), Error> {
-        if let Purpose::ApPower { target, program } = reservation.purpose
-            && self.ap_power_route(target)? != (reservation.header.endpoint, program)
+        if let Purpose::ApSetup { target, program } = reservation.purpose
+            && self.ap_setup_route(target)? != (reservation.header.endpoint, program)
         {
             return Err(regulatory::Error::Stale.into());
         }
@@ -137,7 +137,7 @@ impl Transport {
         profile: wmi_vdev::StartProfile,
         step: ApPowerStep,
     ) -> Result<CommandFrame<{ COMMAND_BYTES + 8 }, ApPowerStep>, Error> {
-        let (endpoint, program) = self.ap_power_route(target)?;
+        let (endpoint, program) = self.ap_setup_route(target)?;
         let ready = self.runtime_radio()?;
         let plan = ready.plan();
         let band = plan.radio().band(Band::Ghz2).ok_or(Error::ApPower)?;
@@ -148,7 +148,7 @@ impl Transport {
             .ok_or(Error::ApPower)?;
         let value = value(step, plan.chip(), band, profile, firmware_max_dbm)?;
         let mut reservation = self.reserve(endpoint, COMMAND_BYTES)?;
-        reservation.purpose = Purpose::ApPower { target, program };
+        reservation.purpose = Purpose::ApSetup { target, program };
         let mut frame = [0; COMMAND_BYTES + 8];
         frame[..8].copy_from_slice(&reservation.header.to_wire());
         encode(target.radio.firmware_pdev, step, value, &mut frame[8..]);
@@ -156,6 +156,31 @@ impl Transport {
             frame,
             reservation,
             ticket: step,
+        })
+    }
+
+    /// Reserve stock WMM programming for the original inactive AP VDEV.
+    /// The caller serializes and revalidates the signed grant used to
+    /// compute the queues. This command has no firmware response.
+    ///
+    /// # Errors
+    /// Stale radio, no active firmware regulatory program, another active
+    /// RF owner, wrong VDEV phase or insufficient negotiated WMI credits.
+    pub fn prepare_ap_wmm(
+        &mut self,
+        target: VifTarget,
+        edca: wmi_vdev::ApEdca,
+    ) -> Result<CommandFrame<{ wmi_vdev::ApEdca::COMMAND_BYTES + 8 }, VifTarget>, Error> {
+        let (endpoint, program) = self.ap_setup_route(target)?;
+        let mut reservation = self.reserve(endpoint, wmi_vdev::ApEdca::COMMAND_BYTES)?;
+        reservation.purpose = Purpose::ApSetup { target, program };
+        let mut frame = [0; wmi_vdev::ApEdca::COMMAND_BYTES + 8];
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        frame[8..].copy_from_slice(&edca.encode(target));
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket: target,
         })
     }
 }

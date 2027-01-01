@@ -2033,6 +2033,25 @@ impl<P: Protocol> Controller<P> {
         profile: wireless_ath12k::wmi_vdev::StartProfile,
         step: transport::ApPowerStep,
     ) -> core::result::Result<Pending, PrepareError> {
+        self.prepare_ap_setup(|transport| transport.prepare_ap_power(target, profile, step))
+    }
+
+    /// Map the conditional signed-grant WMM command for this inactive AP.
+    pub(crate) fn prepare_ap_wmm(
+        &self,
+        target: VifTarget,
+        edca: wireless_ath12k::wmi_vdev::ApEdca,
+    ) -> core::result::Result<Pending, PrepareError> {
+        self.prepare_ap_setup(|transport| transport.prepare_ap_wmm(target, edca))
+    }
+
+    fn prepare_ap_setup<const N: usize, T: Copy>(
+        &self,
+        prepare: impl FnOnce(
+            &mut transport::Transport,
+        )
+            -> core::result::Result<transport::CommandFrame<N, T>, transport::Error>,
+    ) -> core::result::Result<Pending, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
@@ -2044,7 +2063,7 @@ impl<P: Protocol> Controller<P> {
                 .binding(ready.plan().endpoint())
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
-            (pipe, transport.prepare_ap_power(target, profile, step)?)
+            (pipe, prepare(transport)?)
         };
         let mapped = self.map(frame.bytes());
         self.finish_mapping(pipe, None, frame.into_reservation(), mapped)
