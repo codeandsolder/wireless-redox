@@ -298,6 +298,55 @@ impl Binding {
                 .amsdu_present()
     }
 
+    /// Validate one native AP subframe and determine its required RX BA TID.
+    ///
+    /// Hardware retains both the original `QoS` A-MSDU bit and a parser
+    /// indication. This path requires Native Wi-Fi decapsulation.
+    ///
+    /// # Errors
+    /// Rejects inconsistent compact metadata, missing parts, and aggregate
+    /// candidates outside authorized, pairwise CCMP-128 Native Wi-Fi.
+    pub fn native_ap_amsdu(
+        &self,
+        metadata: &Metadata,
+        port: Port,
+        retained: u16,
+    ) -> Result<Option<Tid>, Error> {
+        let split = self.aggregate();
+        if !split
+            && !metadata.mpdu.amsdu_present()
+            && metadata.msdu.first()
+            && metadata.msdu.last()
+            && !metadata.msdu.amsdu_address_mismatch()
+        {
+            return Ok(None);
+        }
+        let ordinal = if metadata.msdu.first() { 0 } else { retained };
+        if !split
+            || !metadata.mpdu.amsdu_present()
+            || metadata.mpdu.raw_mpdu()
+            || metadata.msdu.mesh()
+            || rx_decap::Format::from_code(metadata.msdu.decap()) != rx_decap::Format::NativeWifi
+            || metadata.msdu.amsdu_address_mismatch()
+            || u16::from(metadata.msdu.number()) != ordinal
+            || metadata.msdu.first() != (ordinal == 0)
+            || self.mpdu != metadata.mpdu
+        {
+            return Err(Error::InvalidBoundary);
+        }
+        if !port.authorized
+            || self.exception().is_some()
+            || !matches!(self.security, Security::Protected { key, .. }
+                if key.algorithm() == Algorithm::Ccmp128
+                    && matches!(key.identity().scope, Scope::Pairwise { .. }))
+        {
+            return Err(Error::InvalidProtection);
+        }
+        self.block_ack_domain()
+            .map(|domain| Some(domain.tid))
+            .ok_or(Error::InvalidHeader)
+    }
+
     /// Captured authenticated sequence number.
     #[must_use = "retain the original authenticated sequence number"]
     pub const fn sequence(&self) -> Sequence {
@@ -639,6 +688,7 @@ fn same_mpdu(first: &Binding, other: &Binding) -> bool {
         && first.mpdu.ppdu_id == other.mpdu.ppdu_id
         && first.mpdu.frame_control == other.mpdu.frame_control
         && first.mpdu.sequence_control == other.mpdu.sequence_control
+        && first.mpdu.amsdu_present() == other.mpdu.amsdu_present()
         && (!control.qos_data() || first.mpdu.qos_control == other.mpdu.qos_control)
         && first.mpdu.addresses[..3] == other.mpdu.addresses[..3]
         && (!control.four_address() || first.mpdu.addresses[3] == other.mpdu.addresses[3])

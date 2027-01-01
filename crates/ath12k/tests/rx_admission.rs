@@ -170,7 +170,15 @@ fn with_registry(test: impl FnOnce(&mut Registry<'_>, Scope, Scope) -> TestResul
     test(&mut registry, pair, group)
 }
 fn install(keys: &mut Keys<[u8; 32]>, algorithm: Algorithm) -> TestResult {
-    let mut material = Some([0x59; 32]);
+    install_material(keys, algorithm, [0x59; 32])
+}
+
+fn install_material<const N: usize>(
+    keys: &mut Keys<[u8; N]>,
+    algorithm: Algorithm,
+    material: [u8; N],
+) -> TestResult {
+    let mut material = Some(material);
     let mut retired = None;
     let Install::Program(operation) =
         check(keys.stage(0, algorithm, None, &mut material, &mut retired))?
@@ -218,6 +226,18 @@ fn descriptor_status(
     pn: u64,
     terminal: ((bool, bool), u32),
 ) -> Result<Metadata, String> {
+    let bytes = descriptor_bytes(device, cipher, aggregate, format, length, pn, terminal)?;
+    check(Metadata::decode(&bytes, &bytes))
+}
+fn descriptor_bytes(
+    device: u8,
+    cipher: u8,
+    aggregate: bool,
+    format: u8,
+    length: usize,
+    pn: u64,
+    terminal: ((bool, bool), u32),
+) -> Result<[u8; 128], String> {
     let mut bytes = [0; 128];
     let ((first, last), status) = terminal;
     bytes[10..12].copy_from_slice(
@@ -237,7 +257,7 @@ fn descriptor_status(
     let header = header(device, cipher, aggregate);
     bytes[96..120].copy_from_slice(&header[..24]);
     bytes[126..128].copy_from_slice(&header[24..]);
-    check(Metadata::decode(&bytes, &bytes))
+    Ok(bytes)
 }
 fn ethernet(device: u8, protocol: u16) -> Vec<u8> {
     let mut frame = DA.to_vec();
@@ -262,9 +282,9 @@ fn route(device: u8, metadata: Metadata, peer: u32) -> Result<Route, String> {
         MetadataVersion::V0,
     ))
 }
-fn part<'a>(
+fn part<'a, K>(
     registry: &Registry<'_>,
-    tables: &KeyTables<'_, [u8; 32]>,
+    tables: &KeyTables<'_, K>,
     device: u8,
     metadata: Metadata,
     bytes: Span<'a>,
@@ -286,8 +306,8 @@ fn part<'a>(
     })
 }
 struct Verify;
-impl MichaelVerifier<[u8; 32]> for Verify {
-    fn verify_stripped(&mut self, _part: &Part<'_>, _key: &[u8; 32]) -> MichaelStatus {
+impl<K> MichaelVerifier<K> for Verify {
+    fn verify_stripped(&mut self, _part: &Part<'_>, _key: &K) -> MichaelStatus {
         MichaelStatus::Unavailable
     }
 }
@@ -367,6 +387,183 @@ fn split_mpdu_commits_once_across_mlo_and_rejects_stale_epoch() -> TestResult {
         Ok(())
     })
 }
+fn native_ap_subframe(destination: [u8; 6], protocol: u16) -> Vec<u8> {
+    // Stock ath12k restores the stripped QoS field after pulling this
+    // decapsulated three-address header. The compact prefix still has
+    // the original MPDU's complete QoS header.
+    let mut native = header(0, 6, false)[..24].to_vec();
+    native[0] = 0x08;
+    native[16..22].copy_from_slice(&destination);
+    native.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0]);
+    native.extend_from_slice(&protocol.to_be_bytes());
+    native.extend_from_slice(b"payload");
+    native
+}
+
+fn native_ap_descriptor(
+    length: usize,
+    position: (bool, bool),
+    ordinal: u8,
+    status: u32,
+    format: u8,
+    present: bool,
+) -> Result<Metadata, String> {
+    let mut bytes = descriptor_bytes(0, 6, true, format, length, 7, (position, status))?;
+    bytes[20] = ordinal;
+    // QCN9274-family compact MPDU-start INFO6 is at offset 92.
+    bytes[95] = u8::from(present) << 6;
+    check(Metadata::decode(&bytes, &bytes))
+}
+
+#[test]
+fn native_ap_amsdu_requires_contiguous_original_parts_and_pairwise_authorization() -> TestResult {
+    with_registry(|registry, scope, _| {
+        let mut keys = Keys::new(scope, false);
+        install_material(&mut keys, Algorithm::Ccmp128, [0x59; 16])?;
+        let tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let bytes = native_ap_subframe(DA, 0x0800);
+        let first = native_ap_descriptor(bytes.len(), (true, false), 0, 0, 1, true)?;
+        let last = native_ap_descriptor(bytes.len(), (false, true), 1, 0, 1, true)?;
+        for (metadata, retained) in [(first, 0), (last, 1)] {
+            let frame = part(registry, &tables, 0, metadata, Span::linear(&bytes))?;
+            assert_eq!(
+                check(
+                    frame
+                        .binding
+                        .native_ap_amsdu(&metadata, POLICY.port, retained)
+                )?
+                .map(wireless_ieee80211::qos::Tid::get),
+                Some(7)
+            );
+        }
+        let closed = wireless_mac80211::rx_data::Port {
+            authorized: false,
+            ..POLICY.port
+        };
+        let frame = part(registry, &tables, 0, first, Span::linear(&bytes))?;
+        assert_eq!(
+            frame.binding.native_ap_amsdu(&first, closed, 0),
+            Err(Error::InvalidProtection)
+        );
+
+        for (ordinal, status, format, present) in [
+            (0, 0, 1, true),
+            (2, 0, 1, true),
+            (1, 1 << 22, 1, true),
+            (1, 0, 0, true),
+            (1, 0, 2, true),
+            (1, 0, 1, false),
+        ] {
+            let metadata =
+                native_ap_descriptor(bytes.len(), (false, true), ordinal, status, format, present)?;
+            let frame = part(registry, &tables, 0, metadata, Span::linear(&bytes))?;
+            assert_eq!(
+                frame.binding.native_ap_amsdu(&metadata, POLICY.port, 1),
+                Err(Error::InvalidBoundary)
+            );
+        }
+        let plain = descriptor(0, 6, false, 1, bytes.len(), 7, (true, true))?;
+        let frame = part(registry, &tables, 0, plain, Span::linear(&bytes))?;
+        assert_eq!(
+            frame.binding.native_ap_amsdu(&plain, POLICY.port, 0),
+            Ok(None)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn native_ap_amsdu_commits_one_replay_and_rejects_bad_subframes_atomically() -> TestResult {
+    use wireless_mac80211::rx_data::DeliveryFrame;
+
+    with_registry(|registry, scope, _| {
+        let mut keys = Keys::new(scope, false);
+        install_material(&mut keys, Algorithm::Ccmp128, [0x59; 16])?;
+        let mut tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let a = native_ap_subframe(DA, 0x0800);
+        let b = native_ap_subframe(B, 0x86dd);
+        let sentinel = native_ap_subframe([0xaa, 0xaa, 3, 0, 0, 0], 0x0800);
+        let control = native_ap_subframe(B, 0x888e);
+        let first = native_ap_descriptor(a.len(), (true, false), 0, 0, 1, true)?;
+        let last = native_ap_descriptor(b.len(), (false, true), 1, 0, 1, true)?;
+        let mut output = [None; 2];
+        for (a, b) in [(&sentinel, &b), (&a, &control)] {
+            let parts = [
+                part(registry, &tables, 0, first, Span::linear(a))?,
+                part(registry, &tables, 0, last, Span::linear(b))?,
+            ];
+            assert_eq!(
+                rx_admission::admit(
+                    registry,
+                    &parts,
+                    &mut tables,
+                    POLICY,
+                    &mut Verify,
+                    &mut output
+                )
+                .err(),
+                Some(Error::Normalize(
+                    wireless_ath12k::rx_decap::Error::InvalidEthernet
+                ))
+            );
+            assert_eq!(output, [None; 2]);
+        }
+
+        let parts = [
+            part(registry, &tables, 0, first, Span::linear(&a))?,
+            part(registry, &tables, 0, last, Span::linear(&b))?,
+        ];
+        let result = check(rx_admission::admit(
+            registry,
+            &parts,
+            &mut tables,
+            POLICY,
+            &mut Verify,
+            &mut output,
+        ))?;
+        let Admitted::Protected(proof) = result else {
+            return Err("missing replay proof".to_owned());
+        };
+        assert_eq!(proof.range(), (number(7)?, number(7)?));
+        for (received, (destination, protocol)) in
+            output.into_iter().zip([(DA, 0x0800), (B, 0x86dd)])
+        {
+            let mut frames = check(
+                received
+                    .ok_or("missing subframe")?
+                    .deliveries(AggregateFormat::Plain),
+            )?;
+            let Some(DeliveryFrame::Ethernet(frame)) = check(frames.next().transpose())? else {
+                return Err("missing Ethernet subframe".to_owned());
+            };
+            assert_eq!(frame.header.destination, destination);
+            assert_eq!(frame.header.source, A);
+            assert_eq!(frame.header.protocol, protocol);
+            assert!(frames.next().is_none());
+        }
+        output.fill(None);
+        assert!(
+            rx_admission::admit(
+                registry,
+                &parts,
+                &mut tables,
+                POLICY,
+                &mut Verify,
+                &mut output
+            )
+            .is_err()
+        );
+        assert_eq!(output, [None; 2]);
+        Ok(())
+    })
+}
+
 #[test]
 fn hardware_split_assembly_is_bounded_and_transactional() -> TestResult {
     use core::num::{NonZeroU16, NonZeroU32};

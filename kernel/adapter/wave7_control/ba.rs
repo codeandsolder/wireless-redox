@@ -319,13 +319,16 @@ impl ApPeer {
     ///
     /// # Safety
     /// The caller holds the affected TID's original RX producer fence.
-    pub(crate) unsafe fn receive_block_ack<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+    pub(crate) unsafe fn receive_block_ack<
+        P: htc::Protocol,
+        I: ProfileSource,
+        R: PolicyProvider,
+    >(
         &mut self,
         ap: &Ap,
         runtime: &Runtime<'_, P>,
         authority: &mut Authority<'_, '_, '_, I, R>,
         qualified: QualifiedAction,
-        receive_amsdu: bool,
     ) -> Outcome<Received> {
         self.check_live_port(ap, runtime, authority)?;
         if self.identity() != qualified.witness.peer
@@ -356,6 +359,7 @@ impl ApPeer {
                 start,
                 extension,
             } => {
+                let receive_amsdu = self.receive_amsdu(ap, runtime);
                 let extension = extension.map(Extension::to_element);
                 let elements = extension.as_ref().map_or(&[][..], |bytes| &bytes[..]);
                 let request = AddRequest {
@@ -408,6 +412,20 @@ impl ApPeer {
             }
             ActionOwned::Ignored => Ok(Received::Ignored),
         }
+    }
+
+    fn receive_amsdu<P: htc::Protocol>(&self, ap: &Ap, runtime: &Runtime<'_, P>) -> bool {
+        let he = self.association.as_ref().is_some_and(|association| {
+            let flags = association.parameters.parameters().flags;
+            flags.wme && flags.basic & Flags::HE != 0 && flags.extended & Flags::EHT == 0
+        });
+        he && ap.tuning.as_ref().is_some_and(|tuning| {
+            // check_live_port has already joined the actual VDEV start
+            // profile to this AP's still-current bound RF grant.
+            runtime.controller.radio_ready().is_ok_and(|ready| {
+                ready.is_some_and(|ready| ready.native_ap_amsdu(&tuning.profile))
+            })
+        })
     }
 
     /// Start RX BA only for the original live associated station.

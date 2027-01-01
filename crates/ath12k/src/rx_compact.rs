@@ -178,6 +178,18 @@ impl Msdu {
         ((self.protocol >> 8) & 3) as u8
     }
 
+    /// Zero-based MSDU ordinal within the original MPDU.
+    #[must_use = "detect missing or repeated hardware-split subframes"]
+    pub const fn number(self) -> u8 {
+        self.protocol.to_le_bytes()[0]
+    }
+
+    /// Whether hardware detected an invalid aggregate address relative to the DS roles.
+    #[must_use = "reject an A-MSDU whose addresses disagree with its original MPDU"]
+    pub const fn amsdu_address_mismatch(self) -> bool {
+        self.status & (1 << 22) != 0
+    }
+
     /// Whether hardware reports mesh-control data.
     #[must_use = "handle mesh-control bytes during decapsulation"]
     pub const fn mesh(self) -> bool {
@@ -368,6 +380,7 @@ pub struct Mpdu {
     pub peer_id: u16,
     validity: u32,
     info5: u32,
+    info6: u32,
     /// Captured 802.11 frame control, subject to validity.
     pub frame_control: u16,
     /// Captured 802.11 duration field, subject to validity.
@@ -391,6 +404,18 @@ impl Mpdu {
     #[must_use = "retain crypto key and decap metadata"]
     pub const fn info5(self) -> u32 {
         self.info5
+    }
+
+    /// Independent A-MSDU indication in MPDU-start INFO6.
+    #[must_use = "check the compact descriptor against the captured QoS header"]
+    pub const fn amsdu_present(self) -> bool {
+        self.info6 & (1 << 30) != 0
+    }
+
+    /// Whether hardware returned the original raw wireless MPDU.
+    #[must_use = "reject raw storage when receiving hardware-split Native Wi-Fi"]
+    pub const fn raw_mpdu(self) -> bool {
+        self.info5 & (1 << 30) != 0
     }
 
     /// HAL encryption selector, or OPEN when crypto metadata is invalid.
@@ -515,6 +540,7 @@ impl Metadata {
             peer_id: le16(first, 82)?,
             validity: le32(first, 84)?,
             info5: le32(first, 88)?,
+            info6: le32(first, 92)?,
             frame_control: le16(first, 96)?,
             duration: le16(first, 98)?,
             addresses: [
