@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Run physical actions only under the campaign's exclusive Wyse lease.
+# The caller holds exclusive access to Wyse during physical actions.
 set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 source "$here/lib.sh"
@@ -21,6 +21,21 @@ boot_selection() {
         (map(select(.isSelected)) | length == 1 and .[0].id==$selected)
     ' "$1" >/dev/null
 }
+# Read the first terminal event after a request. Keep the stream open across
+# requests so extra completions remain visible to the final count checks.
+await_terminal() {
+    local expected=$1 event
+    while IFS= read -r -t 5 -u "$scan_fd" event; do
+        printf '%s\n' "$event" >> "$eventlog"
+        case "$event" in
+            *"scan finished:"*|*"scan aborted:"*)
+                [[ $event == *"scan $expected:"* ]] && return 0
+                break ;;
+        esac
+    done
+    cat "$eventlog" >&2
+    return 1
+}
 if [[ ${1:-} == self-test ]]; then
     tmp=$(mktemp -d)
     trap 'rm -rf -- "$tmp"' EXIT
@@ -32,6 +47,14 @@ JSON
     if boot_selection "$tmp/boot.json" wifi7-lab.conf; then die "Wrong selected entry accepted"; fi
     jq 'map(.isDefault=true)' "$tmp/boot.json" > "$tmp/wrong.json"
     if boot_selection "$tmp/wrong.json" wireless-redox-wyse.conf; then die "Multiple defaults accepted"; fi
+    eventlog="$tmp/events"
+    exec {scan_fd}<<<$'scan started\nscan finished: 2412\nscan aborted: 5180\nscan aborted: 5955'
+    await_terminal finished
+    await_terminal aborted
+    if await_terminal finished 2>/dev/null; then die "Wrong scan terminal accepted"; fi
+    if await_terminal aborted 2>/dev/null; then die "Closed event stream accepted"; fi
+    exec {scan_fd}<&-
+    [[ $(rg -c 'scan (finished|aborted):' "$eventlog") == 3 ]] || die "Event stream lost"
     echo "WYSE SMOKE SELF-TEST PASS"
     exit
 fi
@@ -220,7 +243,9 @@ REMOTE
         trap cleanup_transfer EXIT
         ssh -o BatchMode=yes acer "ssh -o BatchMode=yes wyse-eth 'cat > /tmp/$remote/driver.ko'" < "$module"
         ssh -o BatchMode=yes acer "ssh -o BatchMode=yes wyse-eth 'cat > /tmp/$remote/dependencies.txt'" < "$root/dependency-payloads.txt"
-        wyse "$remote" "$hash" "$driver" "$bdf" "$release" "$deps_hash" "$action" 2>&1 <<'REMOTE' | tee "$root/physical-bind.log"
+        {
+            declare -f await_terminal
+            cat <<'REMOTE'
 set -euo pipefail
 export LC_ALL=C
 module="/tmp/$1/driver.ko"
@@ -371,6 +396,11 @@ sudo -n insmod "$module"
 check_bound
 printf 'FIRST_BIND_PASS\n'
 if [[ $7 == scan || $7 == installation ]]; then
+    eventlog="/tmp/$1/scan-events.log"
+    : > "$eventlog"
+    coproc SCAN_EVENTS { exec timeout 240s sudo -n stdbuf -oL iw event -t 2>&1; }
+    monitor=$SCAN_EVENTS_PID
+    exec {scan_fd}<&"${SCAN_EVENTS[0]}"
     phy=$(basename /sys/class/ieee80211/*)
     sudo -n iw phy "$phy" interface add wrscan0 type managed
     sudo -n udevadm settle --timeout=10
@@ -392,46 +422,15 @@ if [[ $7 == scan || $7 == installation ]]; then
         exit 1
     fi
     echo ACTIVE_SCAN_REJECTED
-    eventlog="/tmp/$1/scan-events.log"
-    timeout 240s sudo -n stdbuf -oL iw event -t > "$eventlog" 2>&1 &
-    monitor=$!
-    sleep 0.3
-    kill -0 "$monitor"
     # iw scan returns success even for an asynchronous scan abort.
-    # Require exactly the expected terminal event for every request.
-    terminal_count() {
-        rg -c 'scan (finished|aborted):' "$eventlog" || true
-    }
-    await_terminal() {
-        local before=$1 expected=$2 after i
-        for ((i=0;i<100;i++)); do
-            after=$(terminal_count)
-            if (( after > before )); then
-                if (( after == before + 1 )) &&
-                    rg 'scan (finished|aborted):' "$eventlog" | tail -1 | rg -q "scan $expected:"; then
-                    return 0
-                fi
-                break
-            fi
-            sleep .05
-        done
-        cat "$eventlog"
-        return 1
-    }
     finish_scan() {
-        local before
-        before=$(terminal_count)
-        before=${before:-0}
         timeout 15s sudo -n iw dev "$netdev" scan freq "$@" passive
-        await_terminal "$before" finished
+        await_terminal finished
     }
     abort_scan() {
-        local before
-        before=$(terminal_count)
-        before=${before:-0}
         sudo -n iw dev "$netdev" scan trigger freq 2412 2437 2462 5500 5520 5745 5765 passive
         sudo -n iw dev "$netdev" scan abort
-        await_terminal "$before" aborted
+        await_terminal aborted
     }
     finish_scan 2412 2437 2462
     echo NATIVE_SCAN_24_PASS
@@ -460,10 +459,12 @@ if [[ $7 == scan || $7 == installation ]]; then
         fi
         printf 'NATIVE_SCAN_CYCLE %03d PASS\n' "$i"
     done
-    cat "$eventlog"
-    kill "$monitor" 2>/dev/null || true
+    kill "$monitor"
     wait "$monitor" || true
     monitor=
+    cat <&"$scan_fd" >> "$eventlog"
+    exec {scan_fd}<&-
+    cat "$eventlog"
     sudo -n ip link set "$netdev" down
     echo NATIVE_SCAN_WRAP_PASS
 fi
@@ -486,6 +487,7 @@ no_family
 test "$(cat /sys/class/net/eno1/carrier)" = 1
 printf 'FINAL_UNLOAD_PASS\n'
 REMOTE
+        } | wyse "$remote" "$hash" "$driver" "$bdf" "$release" "$deps_hash" "$action" 2>&1 | tee "$root/physical-bind.log"
         if [[ $action == scan || $action == installation ]]; then
             for marker in NATIVE_INTERFACE_PASS ACTIVE_SCAN_REJECTED NATIVE_SCAN_24_PASS NATIVE_SCAN_5_PASS NATIVE_SCAN_LOW5_PASS NATIVE_SCAN_6_PASS NATIVE_SCAN_CANCEL_RESTART_PASS NATIVE_SCAN_WRAP_PASS; do
                 rg -Fxq "$marker" "$root/physical-bind.log" || die "Missing $marker"
