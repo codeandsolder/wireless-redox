@@ -45,14 +45,7 @@ fn stock_ap_pmf_uses_original_clean_wmi_event_and_association() -> Result<(), St
             beacon_required: false,
             encrypted_association: false,
         };
-        let mut frame = [0; 44];
-        frame[..2].copy_from_slice(&[0xd0, 0x40]);
-        frame[4..10].copy_from_slice(&local);
-        frame[10..16].copy_from_slice(&remote);
-        frame[16..22].copy_from_slice(&local);
-        frame[24..32].copy_from_slice(&[1, 0, 0, 0x20, 0, 0, 0, 0]);
-        frame[32..36].copy_from_slice(&[8, 0, 1, 2]);
-        frame[36..].fill(0x5a);
+        let frame = protected_sa_query(local, remote);
 
         let dirty = protected_wmi_event(wmi, target, 0x10, &frame)?;
         let Inbound::ManagementRx(dirty) =
@@ -127,6 +120,18 @@ fn stock_ap_pmf_uses_original_clean_wmi_event_and_association() -> Result<(), St
         );
         Ok(())
     })
+}
+
+fn protected_sa_query(local: [u8; 6], remote: [u8; 6]) -> [u8; 44] {
+    let mut frame = [0; 44];
+    frame[..2].copy_from_slice(&[0xd0, 0x40]);
+    frame[4..10].copy_from_slice(&local);
+    frame[10..16].copy_from_slice(&remote);
+    frame[16..22].copy_from_slice(&local);
+    frame[24..32].copy_from_slice(&[1, 0, 0, 0x20, 0, 0, 0, 0]);
+    frame[32..36].copy_from_slice(&[8, 0, 1, 2]);
+    frame[36..].fill(0x5a);
+    frame
 }
 
 fn pmf_peer(
