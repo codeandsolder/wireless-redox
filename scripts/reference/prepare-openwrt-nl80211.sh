@@ -32,7 +32,7 @@ cached() (
     archive="$root/backports-$archive_sha.tar.zst"
     exec {lock}>"$root/.lock"
     flock -x "$lock"
-    if verify_cached "$prepared"; then
+    if [[ $2 == --cached ]] && verify_cached "$prepared"; then
         printf 'Verified cached OpenWrt reference inputs.\n' >&2
         printf '%s\n' "$prepared"
         exit
@@ -45,6 +45,10 @@ cached() (
         verify_archive "$staging/archive"
         mv -Tf -- "$staging/archive" "$archive"
     fi
+    if [[ $2 == --archive ]]; then
+        printf '%s\n' "$archive"
+        exit
+    fi
     mkdir "$staging/tree"
     "$here/prepare-openwrt-nl80211.sh" --prepare "$archive" "$staging/tree" --download >&2
     verify_cached "$staging/tree"
@@ -53,8 +57,8 @@ cached() (
     mv -T -- "$staging/tree" "$prepared"
     printf '%s\n' "$prepared"
 )
-if (( $# == 2 )) && [[ "$1" == --cached ]]; then
-    cached "$2"
+if (( $# == 2 )) && [[ "$1" == --cached || "$1" == --archive ]]; then
+    cached "$2" "$1"
     exit
 fi
 if (( $# == 2 )) && [[ "$1" == --verify ]]; then
@@ -64,7 +68,7 @@ fi
 if (( $# != 4 )) || [[ "$1" != --prepare ]]; then
     echo "usage: $0 --prepare BACKPORTS_ARCHIVE EMPTY_OUTPUT_DIR OPENWRT_CHECKOUT|--download" >&2
     echo "       $0 --verify REFERENCE_DIR" >&2
-    echo "       $0 --cached CACHE_ROOT" >&2
+    echo "       $0 --cached|--archive CACHE_ROOT" >&2
     exit 2
 fi
 archive=$(realpath "$2")
