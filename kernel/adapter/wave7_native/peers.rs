@@ -539,7 +539,7 @@ impl Lease<'_> {
             }
             let data = device.data.as_deref_mut().ok_or(Denied::NO_DEVICE)?;
             if let Some(packet) = data
-                .drain_key_owner(self.target.id(), Some(identity))
+                .drain_key_owner(self.target.id(), data::DrainOwner::Closed(identity))
                 .map_err(crate::wave7_datapath::Failure::dispatch)?
             {
                 return Ok(DeleteStep::Software(packet));

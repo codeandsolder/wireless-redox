@@ -229,14 +229,15 @@ fn key(peer: &mut TestPeer) -> Test {
     check(peer.select_key(Some(0)))
 }
 
-fn clear_control_round(
+fn publish_clear_control(
     radio: &mut TestRadio,
     live: &TestLink<'_>,
     control: tx::Route<tx::ApSource>,
-) -> Test {
+    cookie: NonZeroU64,
+    now_us: u64,
+) -> Test<(Skb, tx::Publication<tx::ApSource>)> {
     let skb = packet(0x888e);
     let ptr = skb.as_ptr();
-    let cookie = nz(4)?;
     check(radio.enqueue_ap_control(
         live,
         control,
@@ -245,7 +246,7 @@ fn clear_control_round(
         ControlOptions {
             no_encrypt: true,
             cookie: Some(cookie),
-            now_us: 0,
+            now_us,
         },
     ))?;
     let q = selected(radio)?;
@@ -270,7 +271,17 @@ fn clear_control_round(
             ))
         },
     ))?;
-    check(radio.return_queue(q, 1))?;
+    check(radio.return_queue(q, now_us + 1))?;
+    Ok((skb, pub1))
+}
+
+fn clear_control_round(
+    radio: &mut TestRadio,
+    live: &TestLink<'_>,
+    control: tx::Route<tx::ApSource>,
+) -> Test {
+    let cookie = nz(4)?;
+    let (skb, pub1) = publish_clear_control(radio, live, control, cookie, 0)?;
     let done = check(radio.complete(pub1, Completion::Unmeasured, 2))?;
     assert_eq!(done.status(), Some((control.erase(), cookie, true)));
     assert!(done.ethernet().is_none());
@@ -482,6 +493,126 @@ fn firmware_sleep_owner_accepts_original_unicast_but_not_foreign_destinations() 
     check(radio.complete(p, Completion::Unmeasured, 2))?;
     drop(skb);
     assert_eq!(radio.pending_us(), 0);
+    Ok(())
+}
+
+#[test]
+fn pairwise_install_waits_for_the_published_eapol_completion() -> Test {
+    use wireless_mac80211::{
+        runtime::tx::queues::LinkQueues,
+        tx_scheduler::{PriorityInput, Wmm},
+    };
+
+    let (mut ap, id) = ap()?;
+    let mut pool = pool()?;
+    let mut radio = radio()?;
+    let (peer, ps) = peer(&mut ap, &mut pool, &mut radio, FIRMWARE)?;
+    let port = check(Port::new(
+        peer.association(),
+        peer.lifetime(),
+        peer.policy(),
+    ))?;
+    let live = link(&ap, &peer, &ps, &port, id);
+    let mut queues = check(LinkQueues::new_ap(&live, false, vec![None; 2]))?;
+    check(queues.populate_ap(&mut radio, &live))?;
+    let control = check(queues.select(true, PriorityInput::Default, Wmm::default(), None))?;
+    let (first, old) = publish_clear_control(&mut radio, &live, control, nz(4)?, 0)?;
+    let done = check(radio.complete(old, Completion::Unmeasured, 2))?;
+    assert_eq!(done.status(), Some((control.erase(), nz(4)?, true)));
+    drop(first);
+
+    let cookie = nz(5)?;
+    let (pending, current) = publish_clear_control(&mut radio, &live, control, cookie, 3)?;
+    let pause = check(radio.pause_ap(&peer))?;
+    // The software FIFO is empty, but the device still owns message 3.
+    assert!(check(queues.drain_paused_ap(&mut radio, &peer, pause))?.is_none());
+    assert!(!check(radio.ap_pause_drained(&peer, pause))?);
+    assert!(radio.complete(old, Completion::Unmeasured, 5).is_err());
+    assert!(!check(radio.ap_pause_drained(&peer, pause))?);
+    let done = check(radio.complete(current, Completion::Unmeasured, 6))?;
+    assert_eq!(done.status(), Some((control.erase(), cookie, true)));
+    drop(pending);
+    assert!(radio.complete(current, Completion::Unmeasured, 7).is_err());
+    assert!(check(radio.ap_pause_drained(&peer, pause))?);
+    check(radio.resume_ap(&peer, pause, 8))?;
+    assert!(queues.contains(control));
+    Ok(())
+}
+
+#[test]
+fn pairwise_install_drains_only_the_current_pause_and_preserves_ap_queues() -> Test {
+    use wireless_mac80211::{
+        runtime::tx::queues::LinkQueues,
+        tx_scheduler::{PriorityInput, Wmm},
+    };
+
+    for (qos, count) in [(true, 16), (false, 2)] {
+        let (mut ap, id) = ap()?;
+        let mut pool = pool()?;
+        let mut radio = radio()?;
+        let (mut peer, ps) = peer(&mut ap, &mut pool, &mut radio, FIRMWARE)?;
+        let mut port = check(Port::new(
+            peer.association(),
+            peer.lifetime(),
+            peer.policy(),
+        ))?;
+        let l = link(&ap, &peer, &ps, &port, id);
+        let mut queues = check(LinkQueues::new_ap(&l, qos, vec![None; count]))?;
+        check(queues.populate_ap(&mut radio, &l))?;
+        let control = check(queues.select(true, PriorityInput::Default, Wmm::default(), None))?;
+        let data = check(queues.select(false, PriorityInput::Default, Wmm::default(), None))?;
+
+        // The usual first PTK install has no packets left to drain.
+        let first = check(radio.pause_ap(&peer))?;
+        assert!(matches!(
+            queues.drain_ap(&mut radio, &peer),
+            Err(Error::Admission)
+        ));
+        assert!(check(queues.drain_paused_ap(&mut radio, &peer, first))?.is_none());
+        check(radio.resume_ap(&peer, first, 1))?;
+
+        let skb = packet(0x888e);
+        let pointer = skb.as_ptr();
+        let cookie = nz(5)?;
+        check(radio.enqueue_ap_control(
+            &l,
+            control,
+            skb,
+            header,
+            ControlOptions {
+                no_encrypt: true,
+                cookie: Some(cookie),
+                now_us: 2,
+            },
+        ))?;
+        let second = check(radio.pause_ap(&peer))?;
+        assert!(!check(radio.ap_pause_drained(&peer, second))?);
+        assert!(queues.drain_paused_ap(&mut radio, &peer, first).is_err());
+        assert!(queues.retire_ap(&mut radio, &peer).is_err());
+        let drained = check(queues.drain_paused_ap(&mut radio, &peer, second))?
+            .ok_or("lost pending control packet")?;
+        let (returned, terminal) = drained.retire();
+        assert_eq!(returned.as_ptr(), pointer);
+        assert_eq!(terminal.status(), Some((control.erase(), cookie, false)));
+        assert!(check(radio.ap_pause_drained(&peer, second))?);
+
+        key(&mut peer)?;
+        check(radio.resume_ap(&peer, second, 3))?;
+        check(port.authorize(peer.association(), true, peer.keys(), peer.selected_key()))?;
+        assert!(queues.contains(control) && queues.contains(data));
+        check(radio.enqueue_ap(
+            &link(&ap, &peer, &ps, &port, id),
+            data,
+            packet(0x800),
+            header,
+            4,
+        ))?;
+        assert!(queues.drain_paused_ap(&mut radio, &peer, second).is_err());
+        check(queues.close(&mut radio))?;
+        assert!(queues.drain_paused_ap(&mut radio, &peer, second).is_err());
+        let drained = check(queues.drain_ap(&mut radio, &peer))?.ok_or("lost post-key data")?;
+        assert_eq!(drained.retire().1.ethernet(), Some((data.erase(), false)));
+    }
     Ok(())
 }
 

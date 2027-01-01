@@ -20,6 +20,7 @@ use wireless_mac80211::{
     ap::{lifecycle::LinkIdentity, port::Port, power_save::Station},
     runtime::tx::queues::LinkQueues,
     rx_security::Keys,
+    tx_scheduler::PeerPause,
 };
 
 pub(crate) use super::unicast::Pairwise;
@@ -170,6 +171,17 @@ impl<M> Owner<M> {
             queues.close(radio).map_err(mac_error)?;
         }
         Ok(())
+    }
+
+    /// Drain a reversible key transition without retiring the association.
+    pub(crate) fn drain_paused(
+        &self,
+        radio: &mut wireless_core::Radio<HostSkb>,
+        pause: PeerPause,
+    ) -> DResult<Option<mac::Packet<HostSkb>>> {
+        self.queues()?
+            .drain_paused_ap(radio, self.peer()?, pause)
+            .map_err(mac_error)
     }
 
     /// Return one original software packet for the terminal/status join.

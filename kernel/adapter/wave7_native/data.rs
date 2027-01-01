@@ -29,7 +29,7 @@ use wireless_cfg80211::{
 };
 use wireless_mac80211::{
     runtime::tx::{self as mac, queues::LINK_QUEUES},
-    tx_scheduler::{Ac, Policy, PriorityInput, Wmm},
+    tx_scheduler::{Ac, PeerPause, Policy, PriorityInput, Wmm},
 };
 
 use crate::{
@@ -347,6 +347,12 @@ pub(super) struct Data {
     reo_restore: Option<recovery::Cursor>,
     rf: Option<KBox<ActiveRf<NativePolicy>>>,
     closed: bool,
+}
+
+pub(super) enum DrainOwner {
+    Group,
+    Paused(Single, PeerPause),
+    Closed(Single),
 }
 
 pub(super) struct PeerResources<'a> {
@@ -749,12 +755,12 @@ impl Data {
     pub(super) fn drain_key_owner(
         &mut self,
         id: InterfaceId,
-        identity: Option<Single>,
+        target: DrainOwner,
     ) -> TxOutcome<Option<Option<HostSkb>>> {
         if self.retirement.empty() {
             let radio = &mut self.radio;
             let has_packet = self.retirement.take(|| {
-                if let Some(identity) = identity {
+                if let DrainOwner::Paused(identity, _) | DrainOwner::Closed(identity) = target {
                     let owner = self
                         .accounting
                         .peers
@@ -762,6 +768,12 @@ impl Data {
                         .flatten()
                         .find(|peer| peer.control.identity() == identity)
                         .and_then(|peer| peer.data.as_deref());
+                    if let DrainOwner::Paused(_, pause) = target {
+                        return owner
+                            .ok_or(dispatch::Error::STALE)?
+                            .drain_paused(radio, pause)
+                            .map_err(Into::into);
+                    }
                     return owner.map_or(Ok(None), |owner| owner.drain(radio).map_err(Into::into));
                 }
                 let owner = self
@@ -1458,7 +1470,7 @@ impl Data {
             return Err(dispatch::Error::STALE);
         }
         if let Some(packet) = self
-            .drain_key_owner(host.id, None)
+            .drain_key_owner(host.id, DrainOwner::Group)
             .map_err(tx::Failure::dispatch)?
         {
             return Ok(Drain::Packet(packet));
