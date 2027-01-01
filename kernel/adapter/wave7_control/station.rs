@@ -89,6 +89,19 @@ impl ApPeer {
         Ok((mask, set))
     }
 
+    // Finish copying the owned intent before negotiating radio parameters.
+    #[inline(never)]
+    fn merge_intent(&self, request: Peer<'_>) -> Outcome<(KBox<Intent>, Change, Option<bool>)> {
+        let Mutation {
+            intent,
+            change,
+            authorize,
+        } = self.intent.merge(request).map_err(Failure::Dispatch)?;
+        let intent =
+            KBox::new(intent, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
+        Ok((intent, change, authorize))
+    }
+
     /// Apply a partial station request against the retained original
     /// parameters. No transient netlink borrow survives this call.
     pub(crate) fn station_request<P: htc::Protocol, I: ProfileSource, R: PolicyProvider, B>(
@@ -104,13 +117,7 @@ impl ApPeer {
         if self.closing || self.pending_station.is_some() || self.key_request.is_some() {
             return Err(Failure::State(ApError::Busy));
         }
-        let Mutation {
-            intent,
-            change,
-            authorize,
-        } = self.intent.merge(request).map_err(Failure::Dispatch)?;
-        let intent =
-            KBox::new(intent, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))?;
+        let (intent, change, authorize) = self.merge_intent(request)?;
         match change {
             Change::Retain => {
                 ap.data_grant(runtime, authority)?;

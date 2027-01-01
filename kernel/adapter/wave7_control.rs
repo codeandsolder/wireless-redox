@@ -823,36 +823,25 @@ impl ApPeer {
         band: wireless_ieee80211::channel::Band,
         eht: bool,
     ) -> Outcome<KBox<wireless_ath12k::radio_profile::BandProfile>> {
-        let caps = runtime
-            .controller
-            .phy_capabilities()
-            .map_err(|_| Failure::Kernel(EIO))?
-            .ok_or(Failure::Kernel(ENODEV))?;
-        let radio = wireless_ath12k::radio_profile::BandProfile::new(&caps, band, eht)
-            .map_err(|_| Failure::Kernel(EINVAL))?
-            .ok_or(Failure::Kernel(ENODEV))?;
+        let radio = super::regulatory_control::ap_band_profile(runtime, band, eht)
+            .map_err(Failure::Kernel)?;
         KBox::new(radio, GFP_KERNEL).map_err(|error| Failure::Kernel(error.into()))
     }
 
     #[inline(never)]
-    fn negotiate_association<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+    fn negotiate_association<P: htc::Protocol>(
         &self,
         ap: &Ap,
         runtime: &Runtime<'_, P>,
-        authority: &mut Authority<'_, '_, '_, I, R>,
+        band: wireless_ieee80211::channel::Band,
         request: wireless_cfg80211::dispatch::operations::Peer<'_>,
     ) -> Outcome<KBox<wireless_ath12k::wmi_assoc::SingleAssociation>> {
-        let grant = ap.data_grant(runtime, authority)?;
         let start = runtime
             .controller
             .vdev_started(self.target)
             .map_err(Failure::Prepare)?
             .ok_or(Failure::State(ApError::Stale))?;
-        let radio = Self::association_radio(
-            runtime,
-            grant.request.channel.primary().band,
-            start.channel.mode >= 24,
-        )?;
+        let radio = Self::association_radio(runtime, band, start.channel.mode >= 24)?;
         let intent = ap.intent.ok_or(Failure::State(ApError::Stale))?;
         let security = intent.security();
         let parameters = wireless_ath12k::wmi_assoc::ap::negotiate(
@@ -897,7 +886,15 @@ impl ApPeer {
         if self.closing || self.association.is_some() {
             return Err(Failure::State(ApError::Busy));
         }
-        let parameters = self.negotiate_association(ap, runtime, authority, request)?;
+        // Validate while holding the same Core and RF owners, before allocating
+        // the negotiation frame on the synchronous netlink caller's stack.
+        let band = ap
+            .data_grant(runtime, authority)?
+            .request
+            .channel
+            .primary()
+            .band;
+        let parameters = self.negotiate_association(ap, runtime, band, request)?;
         let aid = wireless_mac80211::ap::Aid::new(
             u16::try_from(parameters.aid()).map_err(|_| Failure::Kernel(EINVAL))?,
         )
