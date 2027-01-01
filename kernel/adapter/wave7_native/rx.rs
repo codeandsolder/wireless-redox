@@ -485,6 +485,9 @@ impl super::Device {
             pairwise: Some(pairwise),
             group: Some(group),
         };
+        // This terminal MSDU can contribute rate metadata only if the
+        // collector and the original association admit the whole MPDU.
+        let rate = raw.metadata.msdu.rate_sample();
         let Some(publication) = deliver(
             raw,
             version,
@@ -505,7 +508,7 @@ impl super::Device {
         let bytes = u32::try_from(publication.report().ethernet_bytes)
             .map_err(|_| dispatch::Error::PROTOCOL)?;
         if bytes != 0 {
-            measurements.receive(bytes);
+            measurements.receive(bytes, rate);
         }
         Ok(Some(publication))
     }

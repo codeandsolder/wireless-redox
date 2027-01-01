@@ -17,7 +17,7 @@ use wireless_cfg80211::{
 
 use super::{
     super::{genl, host_skb::HostSkb, production_core::Core, tx_skb, wireless_core},
-    DataCharge, Failure, Terminal, mac, status,
+    DataCharge, Failure, Terminal, status,
     terminal::{FinishFailure, Sink, StatusPass},
 };
 
@@ -216,7 +216,7 @@ pub(crate) struct CoreSink<I, F, G, H> {
     #[pin]
     status: Mutex<StatusPublisher>,
     #[pin]
-    joined: Mutex<Option<(HostSkb, mac::Terminal, bool)>>,
+    joined: Mutex<Option<status::Joined>>,
 }
 
 impl<I: ProfileSource, F, G, H: Signals> CoreSink<I, F, G, H> {
@@ -353,8 +353,8 @@ where
         let now = u64::try_from(Monotonic::ktime_get() / NSEC_PER_USEC).unwrap_or_default();
         let result = target.core.terminal(target.id, |frontend, _| {
             let data = target.owner(frontend)?;
-            let (skb, receipt, acked) = terminal.join(data.radio, data.statuses, now)?;
-            match status::complete(data.statuses, data.accounting, skb, receipt, acked) {
+            let (skb, receipt, outcome) = terminal.join(data.radio, data.statuses, now)?;
+            match status::complete(data.statuses, data.accounting, skb, receipt, outcome) {
                 Ok(packet) => Ok(packet),
                 Err(retained) => {
                     *joined = Some(retained);
@@ -385,8 +385,8 @@ where
             if joined.is_some() {
                 let result = target.core.terminal(target.id, |frontend, _| {
                     let data = target.owner(frontend)?;
-                    let (skb, receipt, acked) = joined.take().ok_or(Failure::Ownership)?;
-                    match status::complete(data.statuses, data.accounting, skb, receipt, acked) {
+                    let (skb, receipt, outcome) = joined.take().ok_or(Failure::Ownership)?;
+                    match status::complete(data.statuses, data.accounting, skb, receipt, outcome) {
                         Ok(packet) => Ok(packet),
                         Err(retained) => {
                             *joined = Some(retained);

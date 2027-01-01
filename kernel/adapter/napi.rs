@@ -27,6 +27,7 @@ use wireless_ath12k::{
 };
 
 const COUNT: usize = GROUPS as usize;
+pub(super) const POLL_WEIGHT: u16 = 64;
 
 unsafe extern "C" {
     fn wireless_redox_napi_create(
@@ -480,7 +481,7 @@ impl<S: Service> Irqs<S> {
             }
             let group = Group::new(inventory.chip(), index).map_err(|_| EINVAL)?;
             let worker = Worker::new(index, group, shared.clone())?;
-            *slot = Some(Registration::new(worker, 64)?);
+            *slot = Some(Registration::new(worker, c_int::from(POLL_WEIGHT))?);
         }
         {
             let mut state = shared.state.lock();

@@ -15,6 +15,7 @@ use wireless_cfg80211::{
     inventory::{self, ProfileSource},
     regulatory::{Grant, PolicyProvider},
 };
+use wireless_ieee80211::msdu::EthernetHeader;
 use wireless_mac80211::{
     runtime::tx::{key::KeyAuthority, queues::LinkQueues},
     tx_scheduler::{Ac, Cancel, QosMap, QueueId, Selection, Wmm},
@@ -29,8 +30,8 @@ pub(crate) enum Queues<'a> {
 }
 
 /// Admit the original normalized Ethernet skb into the common scheduler.
-/// The frontend resolves the actual destination peer before calling this
-/// function. Rejection retains the original CPU packet for endpoint retry.
+/// The frontend supplies the header it read from this original packet to
+/// resolve the destination peer. Rejection retains the CPU packet for retry.
 pub(crate) fn enqueue<
     I: ProfileSource,
     R: PolicyProvider,
@@ -48,7 +49,7 @@ pub(crate) fn enqueue<
     queues: Queues<'_>,
     wmm: Wmm,
     qos_map: Option<QosMap<'_>>,
-    packet: HostSkb,
+    (packet, header): (HostSkb, EthernetHeader),
 ) -> core::result::Result<(), wireless_cfg80211::runtime::station::Rejected<HostSkb>> {
     use wireless_cfg80211::runtime::station::{Rejected, mac_error};
     let (observed, expected) = activation;
@@ -60,7 +61,6 @@ pub(crate) fn enqueue<
         {
             return Err(dispatch::Error::STALE);
         }
-        let header = packet.header().ok_or(dispatch::Error::PROTOCOL)?;
         let route = match (link, &queues) {
             (Link::Station(link), Queues::Station(queues)) => {
                 if observed.route() != link.shared.binding.activation() {
@@ -77,7 +77,13 @@ pub(crate) fn enqueue<
                     .erase()
             }
             (Link::Ap(link), Queues::Ap(queues)) => link
-                .select(queues, (header.protocol, false), packet.priority(), wmm, qos_map)?
+                .select(
+                    queues,
+                    (header.protocol, false),
+                    packet.priority(),
+                    wmm,
+                    qos_map,
+                )?
                 .erase(),
             (Link::Group(link), Queues::Group) => link
                 .shared
@@ -129,7 +135,7 @@ pub(crate) fn enqueue<
                     &link.shared,
                     route,
                     packet,
-                    HostSkb::header,
+                    |_| Some(header),
                     authorities.clock.1,
                 )
                 .map_err(Into::into)
@@ -143,7 +149,7 @@ pub(crate) fn enqueue<
             }
             authorities
                 .radio
-                .enqueue_group(&link.shared, packet, HostSkb::header, authorities.clock.1)
+                .enqueue_group(&link.shared, packet, |_| Some(header), authorities.clock.1)
                 .map_err(Into::into)
         }
     }

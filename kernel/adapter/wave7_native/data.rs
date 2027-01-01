@@ -305,7 +305,7 @@ impl status::Accounting for Accounting {
         route: mac::Route<mac::Source>,
         bytes: u32,
         published: bool,
-        acked: bool,
+        outcome: status::TxOutcome,
     ) -> bool {
         if let Some(stats) = self
             .bsses
@@ -325,7 +325,7 @@ impl status::Accounting for Accounting {
         };
         stats.record(bytes, published);
         if published {
-            peer.measurements.transmit(bytes, acked);
+            peer.measurements.transmit(bytes, outcome);
         }
         true
     }
@@ -958,9 +958,9 @@ impl Data {
             }
             let header = packet.header().ok_or(dispatch::Error::PROTOCOL)?;
             let (link, queues, wmm) = self.accounting.ethernet(bss, header.destination)?;
-            Ok((expected, link, queues, wmm))
+            Ok((expected, link, queues, wmm, header))
         })();
-        let (expected, link, queues, wmm) = match result {
+        let (expected, link, queues, wmm, header) = match result {
             Ok(value) => value,
             Err(reason) => return Err(Rejected { reason, packet }),
         };
@@ -991,7 +991,7 @@ impl Data {
             queues,
             wmm,
             None,
-            packet,
+            (packet, header),
         )
     }
 

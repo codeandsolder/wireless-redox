@@ -1104,7 +1104,7 @@ impl<M: Copy> Terminal<M> {
         radio: &mut wireless_core::Radio<HostSkb>,
         statuses: &status::Queue,
         now: u64,
-    ) -> core::result::Result<(HostSkb, mac::Terminal, bool), Failure> {
+    ) -> core::result::Result<status::Joined, Failure> {
         let packet = self.packet.as_ref().ok_or(Failure::Ownership)?;
         let publication = self.station.publication;
         statuses.awaiting(publication.route(), publication.status_cookie())?;
@@ -1114,7 +1114,17 @@ impl<M: Copy> Terminal<M> {
             radio.complete(publication, Completion::Unmeasured, now)?
         };
         let packet = self.packet.take().ok_or(Failure::Ownership)?;
+        let legacy_bitrate = packet
+            .status()
+            .and_then(wireless_ath12k::wbm::Completion::legacy_ack_bitrate);
         let (packet, _, acknowledged, _) = packet.into_parts();
-        Ok((packet, terminal, acknowledged))
+        Ok((
+            packet,
+            terminal,
+            status::TxOutcome {
+                acked: acknowledged,
+                legacy_bitrate,
+            },
+        ))
     }
 }

@@ -141,6 +141,189 @@ fn four_hardware_formats_produce_identical_ethernet_for_every_split() -> Result<
     Ok(())
 }
 
+const NATIVE_IPV4_TCP: u32 = (1 << 8) | (1 << 10) | (1 << 12) | (1 << 19) | (1 << 21) | (6 << 24);
+const NATIVE_IPV6_UDP: u32 = (1 << 8) | (1 << 11) | (1 << 13) | (1 << 19) | (1 << 21) | (17 << 24);
+
+fn native_checksum_packet(protocol: u16, body: &[u8]) -> Vec<u8> {
+    let mut frame = wireless_header(true, false)[..24].to_vec();
+    frame[0] &= !0x80; // The DMA payload header has its QoS field stripped.
+    frame.extend_from_slice(&llc(RFC1042, protocol, body));
+    frame
+}
+
+const NATIVE_CHECKSUM_ADMISSION: Admission = Admission {
+    verified_cipher: Cipher::Ccmp128,
+    ..ADMISSION
+};
+
+const fn native_ip_packets() -> ([u8; 40], [u8; 48]) {
+    let mut ipv4 = [0; 40];
+    ipv4[0] = 0x45;
+    ipv4[3] = 40;
+    ipv4[9] = 6;
+    ipv4[32] = 0x50;
+    let mut ipv6 = [0; 48];
+    ipv6[0] = 0x60;
+    ipv6[5] = 8;
+    ipv6[6] = 17;
+    ipv6[45] = 8;
+    ipv6[47] = 1;
+    (ipv4, ipv6)
+}
+
+#[test]
+fn protected_native_wifi_uses_completed_checksum_evidence_across_buffer_splits()
+-> Result<(), String> {
+    let (mut ipv4, ipv6) = native_ip_packets();
+    ipv4[6] = 0x40; // Don't Fragment is compatible with checksum offload.
+    for (protocol, body, parser) in [
+        (0x0800, ipv4.as_slice(), NATIVE_IPV4_TCP),
+        (0x86dd, ipv6.as_slice(), NATIVE_IPV6_UDP),
+    ] {
+        let frame = native_checksum_packet(protocol, body);
+        let mut first = descriptor(1, frame.len(), 6, false)?;
+        let mut last = [0; 128];
+        last[..48].copy_from_slice(&first[..48]);
+        last[20..24].copy_from_slice(&parser.to_le_bytes());
+        first[..48].fill(0xff); // First-buffer MSDU-end fields are not evidence.
+        let metadata = check(Metadata::decode(&first, &last))?;
+        for split in 0..=frame.len() {
+            let slices = [&frame[..split], &[][..], &frame[split..]];
+            let received = check(rx_decap::normalize_verified(
+                metadata,
+                check(Span::new(&slices))?,
+                NATIVE_CHECKSUM_ADMISSION,
+            ))?;
+            assert!(received.checksum_verified, "split at {split}");
+            let (header, delivered) = single(received)?;
+            assert_eq!(header.protocol, protocol);
+            assert_eq!(
+                delivered.chunks().flatten().copied().collect::<Vec<_>>(),
+                body
+            );
+        }
+    }
+    Ok(())
+}
+
+fn native_checksum_verified(
+    protocol: u16,
+    body: &[u8],
+    parser: u32,
+    error_status: u32,
+) -> Result<bool, String> {
+    let frame = native_checksum_packet(protocol, body);
+    let mut desc = descriptor(1, frame.len(), 6, false)?;
+    desc[20..24].copy_from_slice(&parser.to_le_bytes());
+    desc[40..44].copy_from_slice(&error_status.to_le_bytes());
+    Ok(check(rx_decap::normalize_verified(
+        check(Metadata::decode(&desc, &desc))?,
+        Span::linear(&frame),
+        NATIVE_CHECKSUM_ADMISSION,
+    ))?
+    .checksum_verified)
+}
+
+#[test]
+fn protected_native_wifi_keeps_software_checks_for_unqualified_packets() -> Result<(), String> {
+    let (mut ipv4, mut ipv6) = native_ip_packets();
+    for incomplete_parser in [
+        NATIVE_IPV4_TCP ^ (1 << 10),                  // No IP version.
+        NATIVE_IPV4_TCP | (1 << 11),                  // Conflicting IP versions.
+        NATIVE_IPV4_TCP ^ (1 << 12),                  // No transport protocol.
+        NATIVE_IPV4_TCP | (1 << 13),                  // Conflicting transport protocols.
+        NATIVE_IPV4_TCP | (1 << 14),                  // Hardware reports fragmentation.
+        NATIVE_IPV4_TCP ^ (1 << 19),                  // No fixed IP header result.
+        NATIVE_IPV4_TCP ^ (1 << 21),                  // No transport header result.
+        (NATIVE_IPV4_TCP & 0x00ff_ffff) | (17 << 24), // Conflicting next header.
+    ] {
+        assert!(!native_checksum_verified(
+            0x0800,
+            &ipv4,
+            incomplete_parser,
+            0
+        )?);
+    }
+    for error_status in [1 << 18, 1 << 19] {
+        assert!(!native_checksum_verified(
+            0x0800,
+            &ipv4,
+            NATIVE_IPV4_TCP,
+            error_status
+        )?);
+    }
+    for protocol in [0x8100, 0x88a8, 0x0806, 0x888e] {
+        assert!(!native_checksum_verified(
+            protocol,
+            &ipv4,
+            NATIVE_IPV4_TCP,
+            0
+        )?);
+    }
+    assert!(!native_checksum_verified(
+        0x86dd,
+        &ipv4,
+        NATIVE_IPV6_UDP,
+        0
+    )?);
+    assert!(!native_checksum_verified(
+        0x0800,
+        &ipv4[..39],
+        NATIVE_IPV4_TCP,
+        0
+    )?);
+    ipv4[6] = 0x20; // Actual fragment with a missing descriptor flag.
+    assert!(!native_checksum_verified(
+        0x0800,
+        &ipv4,
+        NATIVE_IPV4_TCP,
+        0
+    )?);
+    ipv4[6] = 0;
+    ipv4[9] = 4; // Nested IPv4.
+    assert!(!native_checksum_verified(
+        0x0800,
+        &ipv4,
+        NATIVE_IPV4_TCP,
+        0
+    )?);
+    for next in [0, 44, 41] {
+        // Hop-by-Hop, Fragment, nested IPv6.
+        ipv6[6] = next;
+        assert!(!native_checksum_verified(
+            0x86dd,
+            &ipv6,
+            NATIVE_IPV6_UDP,
+            0
+        )?);
+    }
+    ipv6[6] = 17;
+    ipv6[45] = 9; // UDP declares a larger extent than IP.
+    assert!(!native_checksum_verified(
+        0x86dd,
+        &ipv6,
+        NATIVE_IPV6_UDP,
+        0
+    )?);
+    ipv6[45] = 8;
+    ipv6[47] = 0;
+    assert!(!native_checksum_verified(
+        0x86dd,
+        &ipv6,
+        NATIVE_IPV6_UDP,
+        0
+    )?);
+    ipv4[9] = 6;
+    ipv4[32] = 0x60; // TCP options are outside the packet extent.
+    assert!(!native_checksum_verified(
+        0x0800,
+        &ipv4,
+        NATIVE_IPV4_TCP,
+        0
+    )?);
+    Ok(())
+}
+
 #[test]
 fn raw_cipher_overhead_is_removed_only_after_admission() -> Result<(), String> {
     for (code, cipher) in [

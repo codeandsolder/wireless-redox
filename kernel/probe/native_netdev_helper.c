@@ -202,10 +202,9 @@ void wireless_redox_netdev_carrier(struct net_device *dev, bool connected)
 void wireless_redox_netdev_rx_result(struct net_device *dev, u32 bytes,
 				    bool accepted)
 {
-	if (!accepted) {
-		DEV_STATS_INC(dev, rx_dropped);
+	/* netif_rx() already accounts a rejected enqueue to this netdev. */
+	if (!accepted)
 		return;
-	}
 	local_bh_disable();
 	dev_sw_netstats_rx_add(dev, bytes);
 	local_bh_enable();

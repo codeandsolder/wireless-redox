@@ -6,6 +6,8 @@
 #![no_std]
 #![deny(missing_docs)]
 
+use core::num::NonZeroU16;
+
 pub mod ap_control;
 pub mod board_data;
 pub mod broadcast_ttlm;
@@ -140,3 +142,14 @@ pub mod wmi_suspend;
 pub mod wmi_tpc;
 pub mod wmi_vdev;
 pub mod wsi_load;
+
+fn legacy_data_bitrate(packet_type: u8, code: u8) -> Option<NonZeroU16> {
+    // See the pinned ath12k hw.h and mac.c legacy rate table. Both CCK
+    // preambles report the same nominal rate for a given modulation.
+    let rate = match packet_type {
+        0 => *[480, 240, 120, 60, 540, 360, 180, 90].get(usize::from(code))?,
+        1 => *[110, 55, 20, 10, 110, 55, 20].get(usize::from(code))?,
+        _ => return None,
+    };
+    NonZeroU16::new(rate)
+}

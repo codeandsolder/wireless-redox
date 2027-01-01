@@ -72,6 +72,34 @@ fn terminal(
 }
 
 #[test]
+fn station_bitrate_requires_an_acknowledged_valid_legacy_completion() -> Result<(), String> {
+    let mut raw = [0; 8];
+    raw[3] = 1 << 31; // software release details valid
+    raw[5] = 1 | (7 << 12); // valid, OFDM, code 7 = 9 Mbps
+    let rate = |words| -> Result<Option<_>, String> {
+        Ok(check(Completion::parse(&bytes(words)))?
+            .legacy_ack_bitrate()
+            .map(NonZeroU16::get))
+    };
+    assert_eq!(rate(raw)?, Some(90));
+    for (word, bits) in [
+        (2, 1 << 31), // internal error
+        (2, 3),       // firmware completion
+        (2, 2 << 13), // terminal without ACK
+        (3, 1 << 31), // details invalid
+        (5, 1),       // rate invalid
+        (5, 1 << 1),  // legacy outside normal 20 MHz
+        (5, 2 << 4),  // HT without an NSS value
+        (5, 1 << 16), // OFDMA
+    ] {
+        let mut invalid = raw;
+        invalid[word] ^= bits;
+        assert_eq!(rate(invalid)?, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn all_release_reasons_and_source_dependent_details() -> Result<(), String> {
     let cookie = check(Cookie::new(77, 511))?;
     for source in 0..8 {
