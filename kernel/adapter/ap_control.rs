@@ -303,9 +303,8 @@ impl Owner {
         let Some(step) = self.power_next else {
             return Ok(None);
         };
-        if !(2400..=2500).contains(&profile.channel.primary_mhz) {
-            return Ok(None);
-        }
+        // The already qualified board profile determines the supported PDEV
+        // sequence; an unsupported band must fail before any VDEV start.
         if let Some(pending) = self.mapped.as_mut() {
             if !runtime
                 .controller

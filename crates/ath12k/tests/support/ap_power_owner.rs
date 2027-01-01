@@ -29,6 +29,8 @@ use wireless_mac80211::ap::{
 };
 
 const HE20_2G: u8 = 21;
+const HE20_5G: u8 = 16;
+const CHANNEL_36_MHZ: u32 = 5180;
 const HT20_2G: u8 = 5;
 const TIM: &[u8] = &[5, 4, 0, 2, 0, 0];
 type Link = ApLink<(), BeaconTemplate<'static>>;
@@ -194,7 +196,7 @@ fn native_he20_ap_applies_stock_ba_mode_after_up_before_data() -> Result<(), Str
 
 #[test]
 fn native_ap_power_uses_original_wmi_credits_and_program() -> Result<(), String> {
-    let (mut transport, wmi) = vdev_runtime_unprogrammed()?;
+    let (mut transport, wmi) = integrated_runtime()?;
     let ap = check(transport.allocate_vdev())?;
     let create = check(transport.prepare_vdev(vdev_create(ap), None))?;
     check(transport.published(create.into_reservation(), None))?;
@@ -284,6 +286,173 @@ fn native_ap_power_uses_original_wmi_credits_and_program() -> Result<(), String>
     Ok(())
 }
 
+#[test]
+fn companion_power_uses_the_original_pdev_and_unshifted_5ghz_chain_masks() -> Result<(), String> {
+    let (mut transport, wmi, ap) = inactive_companion_ap()?;
+    let profile = start_5ghz(ap)?.profile();
+    let ready = transport.radio_ready().ok_or("original radio")?;
+    assert_eq!(ready.plan().radio().hw_link(), 1);
+    assert_eq!(ap.radio.firmware_pdev, 42);
+    assert_eq!(
+        transport
+            .prepare_ap_power(ap, profile, ApPowerStep::TxChains)
+            .err(),
+        Some(Error::RegulatoryState(regulatory::Error::NotProgrammed))
+    );
+    program_5ghz(&mut transport, wmi, ap.radio)?;
+
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut ce = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let mut step = Some(ApPowerStep::TxChains);
+    for (number, expected) in [(1, 0x55), (2, 0x15), (4, 24)] {
+        let current = step.ok_or("step")?;
+        let available = transport.available(wmi);
+        let frame = check(transport.prepare_ap_power(ap, profile, current))?;
+        assert_eq!(frame.ticket(), current);
+        let wire = [0x4003, 0x0052_000c, 42, number, expected];
+        let payload = &frame.bytes()[8..];
+        assert_eq!(payload, wire.map(u32::to_le_bytes).as_flattened());
+        assert_eq!(
+            transport.prepare(wmi, payload).err(),
+            Some(Error::ControlState)
+        );
+        let mut pending = [vdev_packet(frame, number)?];
+        if current == ApPowerStep::PowerLimit {
+            backend.fail(true);
+            assert_eq!(
+                ce.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
+                Err(IoError::Io("write"))
+            );
+            assert!(pending[0].is_some());
+            assert_eq!(transport.available(wmi), available - 1);
+            backend.fail(false);
+        }
+        assert_eq!(
+            check(ce.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
+            1
+        );
+        assert!(pending[0].is_none());
+        assert_eq!(
+            check(ce.submit_htc(HTC_PIPE, &mut transport, &mut [], None))?,
+            0
+        );
+        step = current.next();
+    }
+    assert_eq!(step, None);
+    Ok(())
+}
+
+#[test]
+fn companion_power_rejects_an_unsupported_profile_or_replaced_program() -> Result<(), String> {
+    let (mut transport, wmi, ap) = inactive_companion_ap()?;
+    program_5ghz(&mut transport, wmi, ap.radio)?;
+    let profile = start_5ghz(ap)?.profile();
+    let original_credits = transport.available(wmi);
+    let different_pdev = VifTarget {
+        radio: Radio {
+            firmware_pdev: 1,
+            ..ap.radio
+        },
+        ..ap
+    };
+    assert_eq!(
+        transport
+            .prepare_ap_power(different_pdev, profile, ApPowerStep::TxChains)
+            .err(),
+        Some(Error::WrongRadioPlan)
+    );
+    let channel = profile.channel;
+    for channel in [
+        wireless_ath12k::wmi_vdev::Channel {
+            mode: 18,
+            ..channel
+        }, // HE80
+        wireless_ath12k::wmi_vdev::Channel {
+            center_mhz: 5190,
+            ..channel
+        },
+        wireless_ath12k::wmi_vdev::Channel {
+            primary_mhz: 5200,
+            center_mhz: 5200,
+            ..channel
+        },
+        wireless_ath12k::wmi_vdev::Channel {
+            primary_mhz: 5955,
+            center_mhz: 5955,
+            ..channel
+        },
+        wireless_ath12k::wmi_vdev::Channel {
+            flags: 1 << 10,
+            ..channel
+        },
+        wireless_ath12k::wmi_vdev::Channel {
+            flags: 1 << 7,
+            ..channel
+        },
+        wireless_ath12k::wmi_vdev::Channel {
+            max_power: 0,
+            ..channel
+        },
+        wireless_ath12k::wmi_vdev::Channel {
+            max_reg_power: 0xff,
+            ..channel
+        },
+    ] {
+        let invalid = wireless_ath12k::wmi_vdev::StartProfile { channel, ..profile };
+        assert_eq!(
+            transport
+                .prepare_ap_power(ap, invalid, ApPowerStep::PowerLimit)
+                .err(),
+            Some(Error::ApPower)
+        );
+    }
+    let mut wrong_streams = profile;
+    wrong_streams.streams.tx -= 1;
+    assert_eq!(
+        transport
+            .prepare_ap_power(ap, wrong_streams, ApPowerStep::TxChains)
+            .err(),
+        Some(Error::ApPower)
+    );
+    assert_eq!(transport.available(wmi), original_credits);
+
+    let replaced = check(transport.prepare_ap_power(ap, profile, ApPowerStep::PowerLimit))?;
+    program_5ghz(&mut transport, wmi, ap.radio)?;
+    let failure = transport
+        .published(replaced.into_reservation(), None)
+        .err()
+        .ok_or("stale set")?;
+    assert_eq!(
+        failure.reason,
+        Error::RegulatoryState(regulatory::Error::Stale)
+    );
+    check(transport.cancel(failure.reservation, None))?;
+    assert_eq!(transport.reserved(wmi), 0);
+    Ok(())
+}
+
+#[test]
+fn companion_power_requires_original_he_service() -> Result<(), String> {
+    let (transport, wmi) = vdev_runtime_unprogrammed()?;
+    let (mut transport, wmi, ap) = create_inactive_ap(transport, wmi)?;
+    program_5ghz(&mut transport, wmi, ap.radio)?;
+    let profile = start_5ghz(ap)?.profile();
+    assert_eq!(
+        transport
+            .prepare_ap_power(ap, profile, ApPowerStep::TxChains)
+            .err(),
+        Some(Error::ApPower)
+    );
+    assert_eq!(transport.reserved(wmi), 0);
+    Ok(())
+}
+
 fn wmm_fixture() -> Result<ApEdca, String> {
     let limits = |cw_min, cw_max, aifsn, cot| Edca {
         cw_min,
@@ -307,11 +476,8 @@ fn wmm_fixture() -> Result<ApEdca, String> {
 }
 
 fn inactive_ap() -> Result<(Transport, Endpoint, VifTarget), String> {
-    let (mut transport, wmi) = integrated_runtime()?;
-    let ap = check(transport.allocate_vdev())?;
-    let create = check(transport.prepare_vdev(vdev_create(ap), None))?;
-    check(transport.published(create.into_reservation(), None))?;
-    Ok((transport, wmi, ap))
+    let (transport, wmi) = integrated_runtime()?;
+    create_inactive_ap(transport, wmi)
 }
 
 #[test]
@@ -469,7 +635,6 @@ fn program_2ghz(transport: &mut Transport, wmi: Endpoint, radio: Radio) -> Resul
         ],
     );
     check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(wmi, &rules)?, None))?;
-    let revision = transport.regulatory_rules().ok_or("rules")?.revision;
     let channels = [ScanChannel {
         channel: Channel {
             band: Band::Ghz2,
@@ -480,6 +645,21 @@ fn program_2ghz(transport: &mut Transport, wmi: Endpoint, radio: Radio) -> Resul
         antenna_gain: 12,
         ..regulatory_fixture::channel(36)
     }];
+    publish_ap_program(transport, radio, channels)
+}
+
+fn program_5ghz(transport: &mut Transport, wmi: Endpoint, radio: Radio) -> Result<(), String> {
+    let rules = regulatory_fixture::event(wmi, 0, *b"PL", 0)?;
+    check(transport.receive(PIPE.boot, 2, &rules, None))?;
+    publish_ap_program(transport, radio, [regulatory_fixture::channel(36)])
+}
+
+fn publish_ap_program(
+    transport: &mut Transport,
+    radio: Radio,
+    channels: [ScanChannel; 1],
+) -> Result<(), String> {
+    let revision = transport.regulatory_rules().ok_or("rules")?.revision;
     let list = check(ChannelList::new(radio, channels))?;
     let host = check(transport.revoke_regulatory(None))?;
     let program = check(transport.begin_scan_program(host, revision, Policy::MONITOR, list))?;
@@ -487,6 +667,59 @@ fn program_2ghz(transport: &mut Transport, wmi: Endpoint, radio: Radio) -> Resul
     let batch = check(transport.prepare_scan_batch(&program, &mut scratch))?.ok_or("program")?;
     check(transport.published(batch.into_reservation(), None))?;
     Ok(())
+}
+
+fn inactive_companion_ap() -> Result<(Transport, Endpoint, VifTarget), String> {
+    let (transport, _) = companion_initialized()?;
+    let (transport, wmi) = vdev_runtime_from(transport)?;
+    create_inactive_ap(transport, wmi)
+}
+
+fn companion_initialized() -> Result<(Transport, Endpoint), String> {
+    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let mut fixed = [0; 32];
+    fixed[9] = 4;
+    fixed[14] = 30;
+    let mut services = [0; 32];
+    services[24] = 4; // HE service 98.
+    let base = wmi_fixture::event(
+        MessageId::SERVICE_READY,
+        &[
+            wmi_fixture::record(Tag::SERVICE_READY, &fixed)?,
+            wmi_fixture::record(Tag::ARRAY_U32, &services)?,
+        ],
+    );
+    let [_, phy] = wmi_fixture::discovery_events_with_pdev(1, 42)?;
+    for event in [base, phy] {
+        let wire = wmi_fixture::htc_event(wmi, &event)?;
+        check(transport.receive(PIPE.boot, 2, &wire, None))?;
+    }
+    let plan = check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
+        .ok_or("companion plan")?;
+    radio_initialized_with_plan(transport, wmi, plan)
+}
+
+fn create_inactive_ap(
+    mut transport: Transport,
+    wmi: Endpoint,
+) -> Result<(Transport, Endpoint, VifTarget), String> {
+    let target = check(transport.allocate_vdev())?;
+    let create = check(transport.prepare_vdev(vdev_create(target), None))?;
+    check(transport.published(create.into_reservation(), None))?;
+    Ok((transport, wmi, target))
+}
+
+fn start_5ghz(target: VifTarget) -> Result<Start<'static>, String> {
+    let vdev::Command::Start(mut start) = vdev_start(target) else {
+        return Err("start fixture".into());
+    };
+    start.channel.center_mhz = CHANNEL_36_MHZ;
+    start.channel.mode = HE20_5G;
+    start.channel.max_power = 12;
+    start.channel.max_reg_power = 15;
+    start.streams.tx = 4;
+    start.streams.rx = 3;
+    Ok(start)
 }
 
 fn start_2ghz(target: VifTarget) -> Result<Start<'static>, String> {
@@ -535,17 +768,55 @@ pub fn live_integrated_ap() -> Result<(Transport, Endpoint, VifTarget), String> 
     Ok((transport, endpoint, ap))
 }
 
+fn live_companion_ap() -> Result<(Transport, Endpoint, VifTarget), String> {
+    let (mut transport, endpoint, ap) = inactive_companion_ap()?;
+    program_5ghz(&mut transport, endpoint, ap.radio)?;
+    let start = start_5ghz(ap)?;
+    let profile = start.profile();
+    let mut step = Some(ApPowerStep::TxChains);
+    while let Some(current) = step {
+        let frame = check(transport.prepare_ap_power(ap, profile, current))?;
+        check(transport.published(frame.into_reservation(), None))?;
+        step = current.next();
+    }
+    let start = check(transport.prepare_vdev(vdev::Command::Start(start), None))?;
+    check(transport.published(start.into_reservation(), None))?;
+    let started = vdev_response(
+        endpoint,
+        MessageId::VDEV_STARTED,
+        40,
+        &[ap.vdev, 0, 0, 0, 3, 0, ap.radio.firmware_pdev, 4, 3, 20],
+    )?;
+    check(transport.receive(PIPE.boot, 2, &started, None))?;
+    beacon_owner::publish_fixture(&mut transport, ap)?;
+    publish_vdev_up(&mut transport, ap)?;
+    Ok((transport, endpoint, ap))
+}
+
 fn receive_tpc(
     transport: &mut Transport,
     endpoint: Endpoint,
     pdev: u32,
     index: u32,
 ) -> Result<(), String> {
+    receive_tpc_with_config(
+        transport,
+        endpoint,
+        pdev,
+        index,
+        &[55, 2412, 6, 0, 80, 0, 40, 588, 2, 0, 0, 0],
+    )
+}
+
+fn receive_tpc_with_config(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    pdev: u32,
+    index: u32,
+    config: &[u32; 12],
+) -> Result<(), String> {
     let mut records = match index {
-        0 => wmi_fixture::record(
-            Tag::TPC_STATS_CONFIG_EVENT,
-            &[55, 2412, 6, 0, 80, 0, 40, 588, 2, 0, 0, 0],
-        )?,
+        0 => wmi_fixture::record(Tag::TPC_STATS_CONFIG_EVENT, config)?,
         1 | 2 => wmi_fixture::record(Tag::TPC_STATS_RATES_ARRAY, &[index - 1, 2])?,
         _ => wmi_fixture::record(
             Tag::TPC_STATS_CTL_PWR_TABLE_EVENT,
@@ -637,6 +908,62 @@ fn tpc_qsdk_echoes_the_command_pdev_and_cannot_switch_layout() -> Result<(), Str
             receive_tpc(&mut transport, endpoint, pdev - 1, 1)?;
         }
         assert_eq!(transport.finish_ap_tpc(), Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn companion_tpc_matches_pdev_channel_and_active_chains_without_cck() -> Result<(), String> {
+    let config = [
+        55,
+        CHANNEL_36_MHZ,
+        u32::from(HE20_5G),
+        0,
+        60,
+        0,
+        48,
+        588,
+        4,
+        0,
+        0,
+        0,
+    ];
+    let (mut transport, endpoint, ap) = live_companion_ap()?;
+    let query = check(transport.prepare_ap_tpc(ap))?.ok_or("companion TPC")?;
+    assert_eq!(&query.bytes()[8..], &wmi_tpc::query(42, RequestType::Su));
+    check(transport.published(query.into_reservation(), None))?;
+    for index in 0..4 {
+        receive_tpc_with_config(&mut transport, endpoint, 41, index, &config)?;
+    }
+    let Some(TpcSample::Complete(report)) = transport.finish_ap_tpc() else {
+        return Err("unreported companion TPC".into());
+    };
+    assert_eq!(report.config.channel_mhz, CHANNEL_36_MHZ);
+    assert_eq!(report.config.power_limit, 48);
+    assert_eq!(report.config.tx_chains, 4);
+    assert_eq!(report.reg_power_quarter_dbm, [82, 74]);
+    assert_eq!(report.cck_0x100_quarter_dbm, [None; 2]);
+    assert!(check(transport.prepare_ap_tpc(ap))?.is_none());
+
+    let mut wrong_channel = config;
+    wrong_channel[1] = 2412;
+    let mut wrong_chains = config;
+    wrong_chains[8] = 2;
+    for (pdev, config) in [
+        (0, config),
+        (42, config),
+        (41, wrong_channel),
+        (41, wrong_chains),
+    ] {
+        let (mut transport, endpoint, ap) = live_companion_ap()?;
+        let query = check(transport.prepare_ap_tpc(ap))?.ok_or("companion TPC")?;
+        check(transport.published(query.into_reservation(), None))?;
+        receive_tpc_with_config(&mut transport, endpoint, pdev, 0, &config)?;
+        assert_eq!(transport.finish_ap_tpc(), Some(TpcSample::InvalidReport));
+        assert_eq!(
+            transport.control_phase(),
+            wireless_ath12k::transport::ControlPhase::Running
+        );
     }
     Ok(())
 }

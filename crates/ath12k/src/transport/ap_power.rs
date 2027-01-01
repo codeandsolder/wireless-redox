@@ -2,24 +2,37 @@
 //! Stock AP programming before the native VDEV start.
 
 use super::{CommandFrame, Error, Purpose, Reservation, Transport, VifTarget};
-use crate::{ce_hw::Chip, htc::Endpoint, regulatory, vdev, wmi, wmi_init::BandLimits, wmi_vdev};
+use crate::{
+    ce_hw::Chip,
+    htc::Endpoint,
+    radio_profile::HE_SERVICE,
+    regulatory, vdev, wmi,
+    wmi_init::{BandLimits, Plan, Startup},
+    wmi_vdev,
+};
 use core::num::NonZeroU64;
 use wireless_ieee80211::channel::Band;
 
 const COMMAND: u32 = 0x4003;
 const PARAMETER_TAG: wmi::Tag = wmi::Tag(0x52);
 const COMMAND_BYTES: usize = 20;
+const TX_CHAIN_MASK: u32 = 1;
+const RX_CHAIN_MASK: u32 = 2;
+const TXPOWER_LIMIT2G: u32 = 3;
+const TXPOWER_LIMIT5G: u32 = 4;
+const CHANNEL_36_MHZ: u32 = 5180;
+const MODE_11AX_HE20: u8 = 16;
+const ALLOW_HE: u32 = 1 << 17;
 
 /// A PDEV setting selected by the native AP start owner in this order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
 pub enum ApPowerStep {
     /// Program the original selected TX chain mask.
-    TxChains = 1,
+    TxChains,
     /// Program the original selected RX chain mask.
-    RxChains = 2,
+    RxChains,
     /// Program the original admitted channel power ceiling in half dBm.
-    PowerLimit2G = 3,
+    PowerLimit,
 }
 
 impl ApPowerStep {
@@ -28,8 +41,65 @@ impl ApPowerStep {
     pub const fn next(self) -> Option<Self> {
         match self {
             Self::TxChains => Some(Self::RxChains),
-            Self::RxChains => Some(Self::PowerLimit2G),
-            Self::PowerLimit2G => None,
+            Self::RxChains => Some(Self::PowerLimit),
+            Self::PowerLimit => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum PowerBand {
+    Integrated,
+    Companion,
+}
+
+impl PowerBand {
+    pub(super) const fn select(chip: Chip, profile: wmi_vdev::StartProfile) -> Option<Self> {
+        let channel = profile.channel;
+        match chip {
+            Chip::Ipq5332 if channel.primary_mhz >= 2400 && channel.primary_mhz <= 2500 => {
+                Some(Self::Integrated)
+            }
+            Chip::Qcn6432
+                if channel.primary_mhz == CHANNEL_36_MHZ
+                    && channel.center_mhz == CHANNEL_36_MHZ
+                    && channel.mode == MODE_11AX_HE20
+                    && channel.flags & !ALLOW_HE == 0
+                    && profile.cac_duration_ms == 0
+                    && profile.punct_bitmap == u32::MAX
+                    && i8::from_le_bytes([channel.max_power]) > 0
+                    && i8::from_le_bytes([channel.max_reg_power]) > 0 =>
+            {
+                Some(Self::Companion)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn limits(self, plan: &Plan, startup: &Startup) -> Option<BandLimits> {
+        let radio = plan.radio();
+        match self {
+            Self::Integrated => radio.band(Band::Ghz2),
+            // Stock passes the discovered PDEV as a u8. The PHY projection
+            // also requires HE service and at most eight streams per mask.
+            Self::Companion
+                if (1..=u16::from(u8::MAX)).contains(&radio.pdev())
+                    && startup.supports_service(HE_SERVICE) =>
+            {
+                radio
+                    .band(Band::Ghz5)
+                    .filter(|limits| limits.streams().is_some_and(|s| s.tx <= 8 && s.rx <= 8))
+            }
+            Self::Companion => None,
+        }
+    }
+
+    const fn parameter(self, step: ApPowerStep) -> u32 {
+        match (self, step) {
+            (_, ApPowerStep::TxChains) => TX_CHAIN_MASK,
+            (_, ApPowerStep::RxChains) => RX_CHAIN_MASK,
+            (Self::Integrated, ApPowerStep::PowerLimit) => TXPOWER_LIMIT2G,
+            (Self::Companion, ApPowerStep::PowerLimit) => TXPOWER_LIMIT5G,
         }
     }
 }
@@ -47,13 +117,15 @@ pub(super) fn owns_command(id: wmi::MessageId, payload: &[u8]) -> bool {
                 .value
                 .get(4..)
                 .and_then(<[u8]>::first_chunk::<4>)
-                .is_some_and(|word| matches!(u32::from_le_bytes(*word), 1..=3))
+                .is_some_and(|word| {
+                    matches!(u32::from_le_bytes(*word), TX_CHAIN_MASK..=TXPOWER_LIMIT5G)
+                })
     })
 }
 
 fn value(
     step: ApPowerStep,
-    chip: Chip,
+    power_band: PowerBand,
     band: BandLimits,
     profile: wmi_vdev::StartProfile,
     firmware_max_dbm: u32,
@@ -62,7 +134,7 @@ fn value(
     if !band.contains(channel.primary_mhz)
         || !band.contains(channel.center_mhz)
         || band.streams() != Some(profile.streams)
-        || (chip == Chip::Ipq5332 && band.tx_chains.count_ones() != 2)
+        || (power_band == PowerBand::Integrated && band.tx_chains.count_ones() != 2)
         || firmware_max_dbm == 0
     {
         return Err(Error::ApPower);
@@ -72,18 +144,18 @@ fn value(
         ApPowerStep::RxChains => band.rx_chains,
         // Stock uses a zero lower bound because the firmware's advertised
         // minimum can mirror its maximum. The VDEV fields are whole dBm.
-        ApPowerStep::PowerLimit2G => {
+        ApPowerStep::PowerLimit => {
             2 * u32::from(channel.max_power.min(channel.max_reg_power)).min(firmware_max_dbm)
         }
     })
 }
 
-fn encode(pdev: u32, step: ApPowerStep, value: u32, output: &mut [u8]) {
+fn encode(pdev: u32, parameter: u32, value: u32, output: &mut [u8]) {
     for (bytes, word) in output.as_chunks_mut::<4>().0.iter_mut().zip([
         COMMAND,
         (u32::from(PARAMETER_TAG.0) << 16) | 0x000c,
         pdev,
-        step as u32,
+        parameter,
         value,
     ]) {
         *bytes = word.to_le_bytes();
@@ -124,8 +196,9 @@ impl Transport {
     }
 
     /// Reserve one stock PDEV setup command for an exact, inactive AP.
-    /// The caller must pass the currently admitted VDEV channel and publish
-    /// the chain commands and power ceiling before the original VDEV START.
+    /// The caller must pass the currently admitted, board-qualified VDEV
+    /// profile and publish the chain commands and power ceiling before START.
+    /// Companion setup accepts only HE20 on the original 5180 MHz channel.
     /// The PDEV command has no command-specific firmware response.
     ///
     /// # Errors
@@ -140,18 +213,22 @@ impl Transport {
         let (endpoint, program) = self.ap_setup_route(target)?;
         let ready = self.runtime_radio()?;
         let plan = ready.plan();
-        let band = plan.radio().band(Band::Ghz2).ok_or(Error::ApPower)?;
-        let firmware_max_dbm = self
-            .discovery
-            .as_ref()
-            .and_then(crate::wmi_init::Startup::max_tx_power)
-            .ok_or(Error::ApPower)?;
-        let value = value(step, plan.chip(), band, profile, firmware_max_dbm)?;
+        let power_band = PowerBand::select(plan.chip(), profile).ok_or(Error::ApPower)?;
+        let startup = self.discovery.as_ref().ok_or(Error::ApPower)?;
+        let band = power_band.limits(plan, startup).ok_or(Error::ApPower)?;
+        let firmware_max_dbm = startup.max_tx_power().ok_or(Error::ApPower)?;
+        let value = value(step, power_band, band, profile, firmware_max_dbm)?;
         let mut reservation = self.reserve(endpoint, COMMAND_BYTES)?;
         reservation.purpose = Purpose::ApSetup { target, program };
         let mut frame = [0; COMMAND_BYTES + 8];
         frame[..8].copy_from_slice(&reservation.header.to_wire());
-        encode(target.radio.firmware_pdev, step, value, &mut frame[8..]);
+        // The original WMI PDEV is distinct from the host ring and LMAC index.
+        encode(
+            target.radio.firmware_pdev,
+            power_band.parameter(step),
+            value,
+            &mut frame[8..],
+        );
         Ok(CommandFrame {
             frame,
             reservation,
@@ -219,8 +296,8 @@ mod tests {
             let mut command = [0; COMMAND_BYTES];
             encode(
                 2,
-                current,
-                value(current, Chip::Ipq5332, band, profile, 30)?,
+                PowerBand::Integrated.parameter(current),
+                value(current, PowerBand::Integrated, band, profile, 30)?,
                 &mut command,
             );
             assert_eq!(
@@ -234,8 +311,8 @@ mod tests {
         assert_eq!(step, None);
         let cap = |profile, firmware_max| {
             value(
-                ApPowerStep::PowerLimit2G,
-                Chip::Ipq5332,
+                ApPowerStep::PowerLimit,
+                PowerBand::Integrated,
                 band,
                 profile,
                 firmware_max,
@@ -254,7 +331,7 @@ mod tests {
         assert_eq!(
             value(
                 ApPowerStep::TxChains,
-                Chip::Ipq5332,
+                PowerBand::Integrated,
                 one_chain,
                 single_stream,
                 30

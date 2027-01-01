@@ -265,7 +265,7 @@ impl Assembler {
     }
 }
 
-/// Single-user config and regulatory values reported for two active TX chains.
+/// Single-user config and regulatory values for the first two chain counts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Summary {
     /// Firmware-reported channel, hardware and power configuration.
@@ -273,7 +273,7 @@ pub struct Summary {
     /// Firmware regulatory ceilings for the first two chain counts, in quarter dBm.
     pub reg_power_quarter_dbm: [i16; 2],
     /// Stock debugfs SU CCK 0x100 targets for one and two chains, in quarter dBm.
-    /// Missing entries are printed as NA by stock.
+    /// Absent on the companion 5 GHz band or when stock would print NA.
     pub cck_0x100_quarter_dbm: [Option<i8>; 2],
 }
 
@@ -300,6 +300,7 @@ impl SummaryAssembler {
         bytes: &[u8],
         pdev: NonZeroU32,
         channel_mhz: u32,
+        expected_tx_chains: Option<u32>,
     ) -> Result<Option<Summary>, Error> {
         let pdev = ReplyPdev {
             compact: pdev.get() - 1,
@@ -310,7 +311,9 @@ impl SummaryAssembler {
             Segment::Regulatory { config, power } => {
                 // Pinned debugfs indexes these entries by chain-count minus one.
                 let &[a, b, c, d] = power.first_chunk::<4>().ok_or(Error::Dimensions)?;
-                if config.channel_mhz != channel_mhz {
+                if config.channel_mhz != channel_mhz
+                    || expected_tx_chains.is_some_and(|chains| chains != config.tx_chains)
+                {
                     return Err(Error::Context);
                 }
                 self.summary = Some(Summary {
@@ -320,13 +323,15 @@ impl SummaryAssembler {
                 });
             }
             Segment::Rates1(data) => {
-                // The first legacy array entry is CCK 0x100. Its low byte is SU power.
-                self.cck_rate_power = *data.first().ok_or(Error::Coverage)?;
+                // Stock skips the CCK slots outside 2.4 GHz even if present.
+                if channel_mhz <= 2483 {
+                    self.cck_rate_power = *data.first().ok_or(Error::Coverage)?;
+                }
             }
             Segment::Rates2(_) => {}
             Segment::Ctl { data, fixed } => {
                 let mut summary = self.summary.ok_or(Error::Coverage)?;
-                if summary.config.tx_chains > 1 {
+                if channel_mhz <= 2483 && summary.config.tx_chains > 1 {
                     summary.cck_0x100_quarter_dbm = cck_targets(
                         fixed,
                         data,
