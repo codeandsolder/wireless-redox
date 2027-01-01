@@ -49,7 +49,7 @@ fn publish_ap_step(
     regulatory_fixture::credits(transport, endpoint, credits)
 }
 
-fn ba_command(target: VifTarget) -> vdev::Command<'static> {
+const fn ba_command(target: VifTarget) -> vdev::Command<'static> {
     vdev::Command::SetParam(SetParam {
         target,
         parameter: Parameter::HeBlockAck,
