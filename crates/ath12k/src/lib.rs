@@ -7,6 +7,7 @@
 #![deny(missing_docs)]
 
 use core::num::NonZeroU16;
+use wireless_ieee80211::phy::Guard;
 
 pub mod ap_control;
 pub mod board_data;
@@ -152,4 +153,19 @@ fn legacy_data_bitrate(packet_type: u8, code: u8) -> Option<NonZeroU16> {
         _ => return None,
     };
     NonZeroU16::new(rate)
+}
+
+// Both RX MSDU_END and WBM TX_RATE_STATS use the hardware SGI codes.
+// Code 1 represents 400 ns, which is not an HE guard interval.
+const fn he_mcs_gi(mcs: u8, sgi: u8) -> Option<(u8, Guard)> {
+    if mcs > 11 {
+        return None;
+    }
+    let gi = match sgi {
+        0 => Guard::Ns800,
+        2 => Guard::Ns1600,
+        3 => Guard::Ns3200,
+        _ => return None,
+    };
+    Some((mcs, gi))
 }

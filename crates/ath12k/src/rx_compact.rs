@@ -294,17 +294,10 @@ impl RateSample {
     /// stream bitmap for downlink MU-MIMO reception.
     #[must_use = "retain only observed HE receive PHY fields"]
     pub const fn he20_mcs_gi(self) -> Option<(u8, Guard)> {
-        let mcs = self.mcs();
-        if self.packet_type() != 4 || self.bandwidth() != 0 || self.reception() != 0 || mcs > 11 {
+        if self.packet_type() != 4 || self.bandwidth() != 0 || self.reception() != 0 {
             return None;
         }
-        let gi = match self.guard_interval() {
-            0 => Guard::Ns800,
-            2 => Guard::Ns1600,
-            3 => Guard::Ns3200,
-            _ => return None,
-        };
-        Some((mcs, gi))
+        crate::he_mcs_gi(self.mcs(), self.guard_interval())
     }
 
     const fn reception(self) -> u8 {
