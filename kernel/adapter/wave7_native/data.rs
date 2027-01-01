@@ -1026,15 +1026,21 @@ impl Data {
             }
             let bss = self.accounting.bss(target.id())?;
             let host = bss.host().ok_or(dispatch::Error::NOT_CONNECTED)?;
-            let link = self
-                .accounting
-                .resolve(request.route())
-                .map_err(tx::Failure::dispatch)?;
-            Ok((binding, &host.net, link))
+            Ok((binding, &host.net))
         })();
-        let (binding, net, link) = match result {
+        let (binding, net) = match result {
             Ok(value) => value,
             Err(reason) => return Err(Rejected { reason, packet }),
+        };
+        // Keep only one resolved link on the control-port stack.
+        let link = match self.accounting.resolve(request.route()) {
+            Ok(link) => link,
+            Err(failure) => {
+                return Err(Rejected {
+                    reason: failure.dispatch(),
+                    packet,
+                });
+            }
         };
         let Some(active) = self.rf.as_mut() else {
             return Err(Rejected {

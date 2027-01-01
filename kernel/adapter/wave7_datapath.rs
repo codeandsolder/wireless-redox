@@ -394,7 +394,7 @@ pub(crate) struct GroupLink<'a, C, T> {
     pub(crate) binding: ap::Binding,
     pub(crate) vdev: data_vdev::Binding,
     pub(crate) peer: &'a data_peer::Owner,
-    programmed: GroupTxKey,
+    programmed: &'a GroupTxKey,
 }
 
 impl<C: Borrow<Grant>, T> GroupLink<'_, C, T> {

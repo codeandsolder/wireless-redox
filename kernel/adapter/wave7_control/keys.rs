@@ -500,7 +500,7 @@ impl Ap {
         Some(GroupData {
             keys: &self.group.data,
             selected: epoch,
-            programmed: self.group.programmed_data,
+            programmed: &self.group.programmed_data,
         })
     }
 
@@ -527,7 +527,7 @@ impl Ap {
 pub(crate) struct GroupData<'a> {
     pub(crate) keys: &'a Keys<Key>,
     pub(crate) selected: Option<KeyEpoch>,
-    pub(crate) programmed: GroupTxKey,
+    pub(crate) programmed: &'a GroupTxKey,
 }
 
 /// Sole per-AP local transmitter key tables. The pairwise table is not here.
