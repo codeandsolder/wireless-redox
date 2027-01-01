@@ -11,10 +11,236 @@ use wireless_ath12k::{
         self, Completion, Frequency, Intent, LinkSelection, Mapped, Mapping, Prefix, Slot, Status,
         Table,
     },
+    peer::{LinkId, Registry},
     transport::{self, ControlPhase, Inbound, Transport, VifTarget},
     wmi::{MessageId, Tag},
     wmi_mgmt,
 };
+use wireless_mac80211::rx_security::Keys;
+
+#[test]
+fn stock_ap_pmf_uses_original_clean_wmi_event_and_association() -> Result<(), String> {
+    use wireless_ath12k::wmi_mgmt::ApRoute;
+    use wireless_ieee80211::channel::{Band, Channel};
+    use wireless_mac80211::{crypto::Engine, pmf::Peer};
+    let (mut transport, wmi, target) = super::ap_power_owner::live_integrated_ap()?;
+    let ready = transport.radio_ready().ok_or("radio")?;
+    let local = [2, 1, 2, 3, 4, 5];
+    super::with_peer_registry(|peers| {
+        let (link, mut keys) = pmf_peer(&mut transport, wmi, target, peers)?;
+        let key = keys.live(0).ok_or("pairwise key")?;
+        let remote = [2, 0, 0, 0, 0, 1];
+        let route = ApRoute {
+            target,
+            channel: Channel {
+                band: Band::Ghz2,
+                number: 1,
+            },
+            bssid: local,
+        };
+        let policy = Peer::Known {
+            associated: true,
+            pmf: true,
+            pairwise_required: true,
+            beacon_required: false,
+            encrypted_association: false,
+        };
+        let mut frame = [0; 44];
+        frame[..2].copy_from_slice(&[0xd0, 0x40]);
+        frame[4..10].copy_from_slice(&local);
+        frame[10..16].copy_from_slice(&remote);
+        frame[16..22].copy_from_slice(&local);
+        frame[24..32].copy_from_slice(&[1, 0, 0, 0x20, 0, 0, 0, 0]);
+        frame[32..36].copy_from_slice(&[8, 0, 1, 2]);
+        frame[36..].fill(0x5a);
+
+        let dirty = protected_wmi_event(wmi, target, 0x10, &frame)?;
+        let Inbound::ManagementRx(dirty) =
+            check(transport.receive(PIPE.boot, 2, &dirty, Some(peers)))?
+        else {
+            return Err("management event".into());
+        };
+        assert_eq!(
+            route
+                .associated(
+                    peers,
+                    link,
+                    dirty.radio,
+                    dirty.received.metadata(),
+                    dirty.received.bytes()
+                )
+                .err(),
+            Some(wmi_mgmt::Error::ReceiveStatus)
+        );
+
+        let wire = protected_wmi_event(wmi, target, 0, &frame)?;
+        let Inbound::ManagementRx(ingress) =
+            check(transport.receive(PIPE.boot, 2, &wire, Some(peers)))?
+        else {
+            return Err("management event".into());
+        };
+        let routed = || {
+            route.associated(
+                peers,
+                link,
+                ingress.radio,
+                ingress.received.metadata(),
+                ingress.received.bytes(),
+            )
+        };
+        let mut engine = Engine::new(ManagementPrimitive);
+        let incompatible = super::radio_initialized()?
+            .0
+            .radio_ready()
+            .ok_or("foreign radio")?;
+        assert_eq!(
+            check(routed())?
+                .admit_native_ap_wmi(&incompatible, policy, &mut keys, &mut engine, &mut [0; 4])
+                .err(),
+            Some(wmi_mgmt::Error::UnsupportedProtectedFormat)
+        );
+        let mut scratch = [0; 4];
+        let admitted = check(check(routed())?.admit_native_ap_wmi(
+            &ready,
+            policy,
+            &mut keys,
+            &mut engine,
+            &mut scratch,
+        ))?;
+        assert_eq!(admitted.admitted().body, &[8, 0, 1, 2]);
+        assert_eq!(
+            admitted
+                .admitted()
+                .proof
+                .as_ref()
+                .ok_or("replay witness")?
+                .identity(),
+            key
+        );
+        let mut delivered = [0; 28];
+        assert_eq!(
+            admitted
+                .admitted()
+                .copy_frame(&mut delivered)
+                .ok_or("delivered frame")?[1],
+            0x40
+        );
+        Ok(())
+    })
+}
+
+fn pmf_peer(
+    transport: &mut Transport,
+    wmi: Endpoint,
+    target: VifTarget,
+    peers: &mut Registry<'_>,
+) -> Result<(LinkId, Keys<[u8; 16]>), String> {
+    use wireless_ath12k::{peer::Command, wmi_assoc::Association};
+    use wireless_mac80211::rx_security::{Algorithm, Install, Outcome, Scope};
+    regulatory_fixture::credits(transport, wmi, 8)?;
+    let link = super::mapped_association_peer(transport, peers, target)?;
+    let mut command = [0; wireless_ath12k::wmi_assoc::MAX_BYTES];
+    let parameters = Association {
+        nss: 1,
+        new_assoc: true,
+        legacy_rates: &[2, 4, 11, 22],
+        ..Association::default()
+    };
+    let associated = check(transport.prepare_peer(
+        peers,
+        Command::Associate {
+            link,
+            parameters: &parameters,
+        },
+        &mut command,
+    ))?;
+    check(transport.published(associated.into_reservation(), Some(peers)))?;
+    let reply = super::vdev_response(
+        wmi,
+        MessageId::PEER_ASSOCIATED,
+        434,
+        &[target.vdev, 2, 0x0100],
+    )?;
+    check(transport.receive(PIPE.boot, 2, &reply, Some(peers)))?;
+    let scope = Scope::Pairwise {
+        peer: check(peers.mapped_link(link))?.station.generation(),
+    };
+    let mut keys = Keys::new(scope, false);
+    let Install::Program(operation) =
+        check(keys.stage(0, Algorithm::Ccmp128, None, &mut Some([1; 16]), &mut None))?
+    else {
+        return Err("key install".into());
+    };
+    check(keys.finish_install(operation, Outcome::Accepted))?;
+    Ok((link, keys))
+}
+
+fn protected_wmi_event(
+    wmi: Endpoint,
+    target: VifTarget,
+    status: u32,
+    frame: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut fields = [0; 17];
+    fields[0] = 1;
+    fields[4] = check(u32::try_from(frame.len()))?;
+    fields[5] = status;
+    fields[15] = target.radio.firmware_pdev;
+    fields[16] = 2412;
+    let payload = wmi_fixture::event(
+        MessageId::MGMT_RX,
+        &[
+            wmi_fixture::record(Tag::MGMT_RX_HEADER, &fields)?,
+            wmi_fixture::tlv(Tag::ARRAY_BYTE, frame)?,
+        ],
+    );
+    wmi_fixture::htc_event(wmi, &payload)
+}
+
+#[derive(Debug)]
+struct ManagementPrimitive;
+
+impl wireless_mac80211::crypto::Provider<[u8; 16]> for ManagementPrimitive {
+    type Error = ();
+
+    fn aead(
+        &mut self,
+        _: &[u8; 16],
+        _: wireless_mac80211::rx_security::Algorithm,
+        _: &wireless_mac80211::crypto::aead::Input,
+        body: &mut [&mut [u8]],
+        tag: &mut [u8],
+        direction: wireless_mac80211::crypto::Direction,
+    ) -> Result<(), ()> {
+        let [body] = body else { return Err(()) };
+        if direction != wireless_mac80211::crypto::Direction::Seal || *body != [8, 0, 1, 2] {
+            return Err(());
+        }
+        tag.fill(0x5a);
+        Ok(())
+    }
+
+    fn bip(
+        &mut self,
+        _: &[u8; 16],
+        _: wireless_mac80211::rx_security::BipAlgorithm,
+        _: &wireless_mac80211::bip::Input<'_>,
+    ) -> Result<[u8; 16], ()> {
+        Err(())
+    }
+
+    fn arc4(&mut self, _: &[u8; 16], _: &mut [&mut [u8]], _: &mut [u8; 4]) -> Result<(), ()> {
+        Err(())
+    }
+
+    fn crc32(&mut self, state: u32, _: &[u8]) -> u32 {
+        state
+    }
+
+    fn erase(&mut self, bytes: &mut [u8]) {
+        bytes.fill(0);
+    }
+}
 
 fn runtime() -> Result<(Transport, Endpoint, VifTarget), String> {
     let (mut transport, endpoint) = vdev_runtime()?;

@@ -184,7 +184,7 @@ fn integrated_runtime() -> Result<(Transport, Endpoint), String> {
     vdev_runtime_from(transport)
 }
 
-fn live_integrated_ap() -> Result<(Transport, Endpoint, VifTarget), String> {
+pub(super) fn live_integrated_ap() -> Result<(Transport, Endpoint, VifTarget), String> {
     let (mut transport, endpoint) = integrated_runtime()?;
     let ap = check(transport.allocate_vdev())?;
     program_2ghz(&mut transport, endpoint, ap.radio)?;

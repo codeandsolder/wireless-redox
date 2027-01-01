@@ -21,11 +21,15 @@ use wireless_cfg80211::{
 use wireless_ieee80211::{frame::Frame, management::Header, security::rsn::ManagementProtection};
 use wireless_mac80211::{
     bip::Crypto,
-    pmf::{self, Decrypt},
+    crypto::Engine,
+    pmf,
     rx_security::{BipAlgorithm, KeyEpoch, Keys, Scope},
 };
 
-use super::super::{crypto::Key, streaming::CpuPacket};
+use super::super::{
+    crypto::{Key, Workspace},
+    streaming::CpuPacket,
+};
 use super::{Ap, ApPeer, Authority, Failure, Runtime, htc, now_ms};
 use htc::management::{ErrorKind, Packet, Pending, Retired};
 
@@ -179,7 +183,7 @@ impl Ap {
             witness.policy,
             sequence,
         )
-            .map_err(Error::Policy)?;
+        .map_err(Error::Policy)?;
         Ok(Qualified {
             witness,
             plan,
@@ -211,7 +215,7 @@ impl ApPeer {
         metadata: Metadata,
         frame: &'a [u8],
         keys: &mut Keys<Key>,
-        crypto: &mut (impl Crypto<Key> + Decrypt<Key>),
+        crypto: &mut Engine<Workspace>,
         scratch: &'a mut [u8],
     ) -> core::result::Result<AssociatedAdmission<'a>, ReceiveError> {
         let routed = self
@@ -239,7 +243,12 @@ impl ApPeer {
             encrypted_association: false,
         };
         if routed.protected() {
-            routed.admit_encrypted(policy, keys, crypto, scratch)
+            let ready = runtime
+                .controller
+                .radio_ready()
+                .map_err(|_| ReceiveError::Route(Failure::Kernel(EIO)))?
+                .ok_or(ReceiveError::Route(Failure::Kernel(ENODEV)))?;
+            routed.admit_native_ap_wmi(&ready, policy, keys, crypto, scratch)
         } else {
             routed.admit_clear(policy, None, crypto)
         }
