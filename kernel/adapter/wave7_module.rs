@@ -285,6 +285,10 @@ impl Published {
         self.0.hardware.bands.bands()
     }
 
+    pub(crate) fn rf(&self) -> wireless_ath12k::radio_profile::Wave7Rf {
+        self.0.hardware.binding.rf
+    }
+
     /// Prepare a native scan list from actual board limits. Wave7 is
     /// firmware self-managed: the global regdb report is not its domain.
     /// The original firmware country transaction selects the radio rules.

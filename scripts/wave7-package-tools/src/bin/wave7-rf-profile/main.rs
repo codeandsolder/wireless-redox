@@ -18,9 +18,10 @@ mod tests;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const RECORD_BYTES: usize = 76;
+const COMPANION_RECORD_BYTES: usize = 84;
 const MAX_REVIEW: u64 = 16 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 enum Phy {
     #[serde(rename = "HT20")]
     Ht,
@@ -137,13 +138,20 @@ fn package(review: &Path, evidence: &Path, output: &Path, root: Option<&Path>) -
             if io::copy(&mut regular(evidence)?, &mut hash)? == 0 {
                 return Err("empty RF measurements".into());
             }
-            Review::encode(&original, &format!("{:x}", hash.finalize()))?
+            Review::encode(&original, &format!("{:x}", hash.finalize()))?.to_vec()
         }
         stock::SCHEMA => stock::encode(
             &original,
             evidence,
             root.ok_or("stock controller requires --firmware-root ROOT")?,
-        )?,
+        )?
+        .to_vec(),
+        stock::COMPANION_SCHEMA => stock::encode_companion(
+            &original,
+            evidence,
+            root.ok_or("stock controller requires --firmware-root ROOT")?,
+        )?
+        .to_vec(),
         _ => return Err("unsupported Wave7 RF profile schema".into()),
     };
     let mut temp = NamedTempFile::new_in(output.parent().ok_or("missing output directory")?)?;

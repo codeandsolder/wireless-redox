@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Source from the package verifier and pin extractor. Do not follow
 # arbitrary paths found inside an acceptance receipt on the host.
+wave7_ap_record_kind() {
+    local scripts
+    scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")") || return 1
+    bash "$scripts/physical-wireless/wave7-smoke-remote.sh" coldboot-ap-record-kind "$1"
+}
+
 wave7_ap_receipt_manifest() (
     cd -- "$1" || return 1
     local file
@@ -41,6 +47,7 @@ wave7_ap_receipt_check() (
     # .config. Only the embedded one will match /proc/config.gz.
     local ram_config
     ram_config=$(sed -n '5p' "$evidence/inputs.sha256") || return 1
+    wave7_ap_record_kind "$profile" >/dev/null || return 1
     for file in "$@" "$profile"; do
         [[ -f $file && ! -L $file ]] || return 1
         line=$(sha256sum -- "$file") || return 1

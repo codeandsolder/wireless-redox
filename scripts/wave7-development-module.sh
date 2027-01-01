@@ -81,7 +81,7 @@ if (( ap )); then
     root=${original%/lib/modules/"$release/$original_name.ko"}
     [[ $root != "$original" ]] || fail 'original AP module must be in the admitted RAM root'
     rf_profile="$root/lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin"
-    [[ -f $rf_profile && ! -L $rf_profile && $(stat -c %s "$rf_profile") == 76 ]] ||
+    wave7_ap_record_kind "$rf_profile" >/dev/null ||
         fail 'original AP RF profile missing'
     rf=$(cat "$admission/wave7-rf.sha256")
     [[ $rf =~ ^[0-9a-f]{64}$ ]] &&

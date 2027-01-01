@@ -140,7 +140,7 @@ module_rf_pin() {
     local root=$1 ko=$2 file hash
     file="$root/lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin"
     if [[ -e $file || -L $file ]]; then
-        [[ -f $file && ! -L $file && $(stat -c %s "$file") == 76 ]] || return 1
+        bash "$remote" coldboot-ap-record-kind "$file" >/dev/null || return 1
         hash=$(digest "$file") || return 1
         hash_value "$hash" || return 1
         modinfo -F wave7_rf_sha256 "$ko" | cmp -s - <(printf '%s\n' "$hash") || return 1
@@ -907,16 +907,31 @@ measurement_pins() (
     local -a args=("$stock" "$id" "$release" "$knote" "$module" "$modhash" "$mnote" "$confighash" "$payload" "${replacement[@]}")
     printf '%s\n' "${args[*]}"
 )
+# Match the sealed physical radio to the selected single-link band.
+ap_rf_selection() {
+    local parent=$1 ipq=$2 qcn=$3 freq=$4 country=$5 mode=$6
+    [[ -n $ipq && -n $qcn && $ipq != "$qcn" ]] || return 1
+    case "$freq" in
+        5180) [[ $parent == "$qcn" && $country == PL && $mode == HE20 ]] ;;
+        24[0-9][0-9])
+            [[ $parent == "$ipq" && ( $mode == HT20 || $mode == HE20 ) ]] &&
+                ((freq >= 2412 && freq <= 2472 && (freq - 2407) % 5 == 0))
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 # Read-only readiness observation, separate from RF configuration or
 # encrypted traffic acceptance. The original boot is still held.
 ap_preflight() (
     [[ $# == 9 ]] || usage
     local campaign=$1 worker=$2 lease=$3 pins=$4 running=$5 phy=$6 freq=$7 country=$8 out=$9
-    local hold values stock_boot boot
+    local hold values stock_boot boot mode=HT20
     local -a args
     if ! { [[ $country =~ ^[A-Z]{2}$ ]] && uint "$freq" && token "$phy"; }; then
         die 'explicit wiphy, center frequency and country required'
     fi
+    [[ $freq != 5180 ]] || mode=HE20
     lease_check "$worker" "$lease"
     hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
     [[ $hold == "$(cat "$running/hold.json")" ]] || die 'running observation recovery hold changed'
@@ -946,7 +961,10 @@ ap_preflight() (
        $(field "$out/preflight.txt" width_mhz) == 20 &&
        $(field "$out/preflight.txt" country) == "$country" &&
        $(rg -Fxc COLD_BOOT_AP_PREFLIGHT_PASS "$out/preflight.txt") == 1 ]] &&
-        cmp -s "$running/observation.sha256" "$out/running.sha256"; }; then
+        cmp -s "$running/observation.sha256" "$out/running.sha256" &&
+        ap_rf_selection "$(field "$out/preflight.txt" physical_parent)" \
+            "$(field "$running/observation.txt" ipq5332)" "$(field "$running/observation.txt" qcn6432)" \
+            "$freq" "$country" "$mode"; }; then
         die 'AP preflight identity or admission changed'
     fi
     ap_preflight_seal "$out" >"$out/preflight.sha256"
@@ -1001,6 +1019,9 @@ ap_configure() (
     phy=$(field "$preflight/preflight.txt" wiphy_name)
     freq=$(field "$preflight/preflight.txt" frequency_mhz)
     country=$(field "$preflight/preflight.txt" country)
+    ap_rf_selection "$(field "$preflight/preflight.txt" physical_parent)" \
+        "$(field "$running/observation.txt" ipq5332)" "$(field "$running/observation.txt" qcn6432)" \
+        "$freq" "$country" "$mode" || die 'AP mode or physical radio does not match the preflight'
     [[ $(field "$preflight/preflight.txt" ap_preflight_boot) == "$boot" &&
        $(field "$preflight/preflight.txt" width_mhz) == 20 &&
        $(rg -Fxc COLD_BOOT_AP_PREFLIGHT_PASS "$preflight/preflight.txt") == 1 ]] ||
@@ -1144,8 +1165,8 @@ ap_config_result() (
     parent=$(field "$report" physical_parent)
     ipq=$(field "$report" ipq5332)
     qcn=$(field "$report" qcn6432)
-    [[ $ipq != "$qcn" && ( $parent == "$ipq" || $parent == "$qcn" ) ]] ||
-        die 'configured AP not on original radio group'
+    ap_rf_selection "$parent" "$ipq" "$qcn" "$(field "$report" frequency_mhz)" \
+        "$(field "$report" country)" "$mode" || die 'configured AP mode or physical radio differs'
     # The running observation has the original physical group, not just
     # a path supplied by the subsequent AP configuration.
     [[ $ipq == "$(field "$running/observation.txt" ipq5332)" &&
@@ -1154,9 +1175,6 @@ ap_config_result() (
     if [[ -e $running/development-pins.txt || -L $running/development-pins.txt ]]; then
         [[ $(field "$report" loaded_development_sha256) == "$(field "$running/development-pins.txt" module_sha256)" ]] ||
             die 'configured replacement differs'
-        if [[ $(field "$running/development-pins.txt" profile) == coldboot-ap ]]; then
-            [[ $parent == "$ipq" ]] || die 'AP replacement must use the original integrated radio'
-        fi
     elif rg -q '^loaded_development_sha256=' "$report"; then
         die 'unexpected configured replacement'
     fi
@@ -2675,6 +2693,27 @@ REG
     reject bash "$remote" coldboot-ap-country-test "$tmp/ap-reg-info" 2 PL
     sed 's/phy#0 (self-managed)/phy#0/' "$tmp/ap-reg-info" >"$tmp/ap-reg-unmanaged"
     reject bash "$remote" coldboot-ap-country-test "$tmp/ap-reg-unmanaged" 0 PL
+    cat >"$tmp/companion-phy-info" <<'COMPANION_PHY'
+Wiphy phy1
+    wiphy index: 1
+    Supported interface modes:
+        * AP
+    Frequencies:
+        * 2412 MHz [1] (disabled)
+        * 5180 MHz [36] (14.0 dBm)
+        * 5200 MHz [40] (23.0 dBm) (no IR)
+        * 5975 MHz [5] (disabled)
+COMPANION_PHY
+    bash "$remote" coldboot-ap-channel-test "$tmp/companion-phy-info" phy1 1 5180 companion
+    sed 's/ (no IR)//' "$tmp/companion-phy-info" >"$tmp/companion-multiple"
+    reject bash "$remote" coldboot-ap-channel-test "$tmp/companion-multiple" phy1 1 5180 companion
+    sed 's/\[36\]/[37]/' "$tmp/companion-phy-info" >"$tmp/companion-channel"
+    reject bash "$remote" coldboot-ap-channel-test "$tmp/companion-channel" phy1 1 5180 companion
+    ap_rf_selection /fixture/qcn /fixture/ipq /fixture/qcn 5180 PL HE20
+    reject ap_rf_selection /fixture/ipq /fixture/ipq /fixture/qcn 5180 PL HE20
+    reject ap_rf_selection /fixture/qcn /fixture/ipq /fixture/qcn 5180 PL HT20
+    reject ap_rf_selection /fixture/qcn /fixture/ipq /fixture/qcn 5180 US HE20
+    reject ap_rf_selection /fixture/qcn /fixture/ipq /fixture/qcn 5975 PL HE20
     cat >"$tmp/ap-preflight-campaign" <<'FIXTURE'
 #!/bin/bash
 set -eu
@@ -3191,6 +3230,18 @@ MOUNTS
     truncate -s 76 "$ap_profile"
     printf '\n' >>"$ap_selector"
     reject bash "$remote" coldboot-policy-manifest "$policy_root"
+    printf 'W7RF\003\002\044\001PL\123\000W7\001\001' >"$ap_profile"
+    truncate -s 84 "$ap_profile"
+    printf '%s  IPQ5332/hw1.0/wave7-rf-v1.bin\n' "$(digest "$ap_profile")" >"$ap_selector"
+    [[ $(bash "$remote" coldboot-ap-record-kind "$ap_profile") == companion ]]
+    "${waveform[@]}" 5180 PL HE20
+    reject "${waveform[@]}" 5180 PL HT20
+    reject "${waveform[@]}" 5180 US HE20
+    reject "${waveform[@]}" 5200 PL HE20
+    reject "${waveform[@]}" 5975 PL HE20
+    reject "${waveform[@]}" 2412 PL HE20
+    truncate -s 76 "$ap_profile"
+    reject bash "$remote" coldboot-ap-record-kind "$ap_profile"
     rm "$ap_helper" "$ap_selector" "$ap_profile"
     ln -s invalid "$ap_helper"
     reject bash "$remote" coldboot-policy-manifest "$policy_root"

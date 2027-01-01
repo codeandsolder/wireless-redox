@@ -115,7 +115,49 @@ for target in "${inputs[@]}" "$root/$helper" "$evidence/status" "$evidence/openw
 done
 join_image
 cmp "$work/receipt" "$evidence/ap-package.sha256"
-truncate -s 0 "$root/$file"
+printf 'W7RF\001' >"$root/$file"
 truncate -s 76 "$root/$file"
 reject blob 'differs from build'
+
+# The 5 GHz selector is distinct from the original AP profiles. The
+# values below are synthetic and do not qualify a physical radio.
+firmware=$root/lib/firmware/ath12k
+mkdir -p "$firmware/QCN6432/hw1.0"
+while read -r name; do
+    printf 'synthetic %s\n' "$name" >"$firmware/$name"
+done < <(
+    awk '$2 ~ /^(IPQ5332|QCN6432)\/hw1\.0\// { print $2 }' \
+        "$tree/scripts/wave7/firmware.sha256"
+    printf '%s\n' IPQ5332/hw1.0/qdss_trace_umacnoc.bin
+)
+{
+    printf '%s\n' wave7-qcn6432-stock-v3 factory=000102030405000203040506 \
+        'QCN6432 0x53 PL ETSI 5180 20MHz HE20' 'POWER 23 23 0' \
+        'TPC 55 5180 46 92 2 588' 'MASKS 3 3 NSS 2 2'
+    (cd "$firmware" && find IPQ5332/hw1.0 QCN6432/hw1.0 -type f ! -name wave7-rf-v1.bin -print |
+        LC_ALL=C sort | xargs sha256sum)
+    printf 'complete\n'
+} >"$work/measurements"
+hash=$(sha256sum "$work/measurements")
+jq -n --arg hash "${hash%% *}" '{
+    schema:"wave7-qcn6432-stock-v3", stock_sha256:$hash, maximum_phy:"HE20",
+    controller_dbm:14, installation_environment:"indoor"
+}' >"$work/review"
+rm "$root/$file"
+"$here/../wave7-package-tool.sh" "$work" wave7-rf-profile --firmware-root "$root" \
+    "$work/review" "$work/measurements" "$root/$file" >/dev/null
+hash=$(sha256sum "$root/$file")
+hash=${hash%% *}
+printf '%s\n' CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot_ap=y \
+    CONFIG_WAVE7_NATIVE_RF_5GHZ=y "CONFIG_WAVE7_COLD_BOOT_AP_RF_SHA256=\"$hash\"" >"$work/config"
+"$tree/scripts/wave7/stage-firmware.sh" ap-manifest "$work/config" >"$driver/$selector"
+cp -p "$driver/$selector" "$root/$selector"
+[[ $(verify) == "$hash" ]]
+cp "$work/config" "$work/config-5g"
+sed 's/_RF_5GHZ=y/_RF_6GHZ=y/' "$work/config-5g" >"$work/config"
+reject switch 'companion AP RF profile requires the 5 GHz switch position'
+cp "$work/config-5g" "$work/config"
+printf 'changed calibration\n' >>"$firmware/QCN6432/hw1.0/caldata_1.bin"
+reject calibration 'failed to replay AP RF profile'
+
 printf 'Wave7 AP profile replay and substitution tests passed\n'

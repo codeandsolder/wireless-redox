@@ -573,6 +573,10 @@ impl Services {
         self.factory.ipq5332_key()
     }
 
+    pub(crate) fn companion_key(&self) -> [u8; 16] {
+        self.factory.qcn6432_key()
+    }
+
     fn key(&self, binding: Binding) -> RadioKey {
         use wireless_ath12k::ce_hw::Chip;
         RadioKey(match binding.rf.chip() {

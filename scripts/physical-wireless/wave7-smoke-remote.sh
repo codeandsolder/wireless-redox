@@ -680,6 +680,20 @@ coldboot_cmdline() {
       }' "$1"
 }
 
+# Screen the envelope version and length before using its selector. The
+# installed digest and the driver's original board checks still apply.
+coldboot_ap_record_kind() {
+    local file="$1" size header
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    size=$(stat -c %s "$file") || return 1
+    header=$(hexdump -v -n 16 -e '1/1 "%02x"' "$file") || return 1
+    case "$size:$header" in
+        76:573752460[12]*) printf 'integrated\n' ;;
+        84:5737524603022401504c530057370101) printf 'companion\n' ;;
+        *) return 1 ;;
+    esac
+}
+
 # AP selection is atomic. The userspace and firmware trees already cover
 # the helper and binary. Include their exact installed selector under /etc
 # only for an AP root so that previous diagnostic identities stay intact.
@@ -700,7 +714,7 @@ coldboot_rf_manifest() (
         fi
     done
     [ "$present" -ne 0 ] || return 0
-    [ "$present" -eq 3 ] && [ "$(stat -c %s "$profile")" = 76 ] || return 1
+    [ "$present" -eq 3 ] && coldboot_ap_record_kind "$profile" >/dev/null || return 1
     actual=$(digest "$profile") || return 1
     printf '%s  %s\n' "$actual" "$relative" | cmp -s - "$selector" || return 1
     sha256sum "$selector"
@@ -1196,17 +1210,21 @@ coldboot_diagnose() (
 # AP trial, not a regulatory grant. Do not select a DFS/no-IR channel
 # or infer AP capability from a generic interface combination.
 coldboot_ap_channel() {
-    local info="$1" phy="$2" index="$3" freq="$4"
-    awk -v phy="$phy" -v idx="$index" -v freq="$freq" '
+    local info="$1" phy="$2" index="$3" freq="$4" scope="${5:-}"
+    awk -v phy="$phy" -v idx="$index" -v freq="$freq" -v scope="$scope" '
         $1=="Wiphy" {nw++; if (NF!=2 || $2!=phy) bad=1}
         $1=="wiphy" && $2=="index:" {ni++; if (NF!=3 || $3!=idx) bad=1}
         /^[[:space:]]*Supported interface modes:[[:space:]]*$/ {modes=1; nm++; next}
         modes && $1=="*" {if (NF==2 && $2=="AP") nap++; next}
         {modes=0}
-        $1=="*" && $2 ~ /^[0-9]+([.]0+)?$/ && $3=="MHz" && $2+0==freq+0 {
-            nc++; line=$0
-            if ($4 !~ /^\[[0-9]+\]$/ || $0 !~ /\(-?[0-9]+([.][0-9]+)? dBm\)/ ||
-                tolower($0) ~ /disabled|no ir|passive scan|radar detection|no 20[[:space:]]*mhz/) bad=1
+        $1=="*" && $2 ~ /^[0-9]+([.]0+)?$/ && $3=="MHz" {
+            available=($4 ~ /^\[[0-9]+\]$/ && $0 ~ /\(-?[0-9]+([.][0-9]+)? dBm\)/ &&
+                tolower($0) !~ /disabled|no ir|passive scan|radar detection|no 20[[:space:]]*mhz/)
+            if (scope=="companion" && available && $2+0!=freq+0) bad=1
+            if ($2+0==freq+0) {
+                nc++; line=$0
+                if (!available || (scope=="companion" && $4!="[36]")) bad=1
+            }
         }
         END {
             if (bad || nw!=1 || ni!=1 || nm!=1 || nap!=1 || nc!=1) exit 1;
@@ -1230,7 +1248,7 @@ coldboot_ap_preflight() (
     local stock="$1" id="$2" release="$3" knote="$4" module="$5"
     local modhash="$6" mnote="$7" config="$8" payload="$9"
     shift 9
-    local phy freq country replacement_hash="" replacement_note="" info reg index parent ipq qcn channel changes
+    local phy freq country replacement_hash="" replacement_note="" info reg index parent ipq qcn channel changes scope waveform
     case "$#" in
         3) phy="$1"; freq="$2"; country="$3" ;;
         5) replacement_hash="$1"; replacement_note="$2"; phy="$3"; freq="$4"; country="$5" ;;
@@ -1245,14 +1263,21 @@ coldboot_ap_preflight() (
     qcn=$(coldboot_platform /sys qcom,qcn6432-wifi) || return 1
     [ -L "/sys/class/ieee80211/$phy/device" ] || die 'selected wiphy lacks physical parent'
     parent=$(readlink -f "/sys/class/ieee80211/$phy/device") || return 1
-    case "$parent" in "$ipq"|"$qcn") ;; *) die 'selected wiphy is foreign' ;; esac
+    scope=$(coldboot_ap_record_kind /lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin) ||
+        die 'missing Wave7 AP RF profile'
+    case "$scope/$parent" in
+        "integrated/$ipq") waveform=HT20 ;;
+        "companion/$qcn") waveform=HE20 ;;
+        *) die 'selected wiphy differs from the original AP RF owner' ;;
+    esac
+    coldboot_ap_waveform / "$freq" "$country" "$waveform" || die 'selection differs from the original AP RF profile'
     index=$(cat "/sys/class/ieee80211/$phy/index") || return 1
     case "$index" in ''|*[!0-9]*) die 'invalid wiphy index' ;; esac
     [ "$(cat "/sys/class/ieee80211/$phy/name")" = "$phy" ] || die 'wiphy name mismatch'
     info=$(iw phy "$phy" info) || return 1
     reg=$(iw reg get) || return 1
     printf '%s\n' '--- selected wiphy ---' "$info" '--- live regulatory report ---' "$reg"
-    channel=$(printf '%s\n' "$info" | coldboot_ap_channel /dev/stdin "$phy" "$index" "$freq") ||
+    channel=$(printf '%s\n' "$info" | coldboot_ap_channel /dev/stdin "$phy" "$index" "$freq" "$scope") ||
         die 'selected wiphy does not report AP capability and an available non-DFS 20 MHz channel'
     printf '%s\n' "$reg" | coldboot_ap_country /dev/stdin "$index" "$country" ||
         die 'selected self-managed regulatory country mismatch'
@@ -1412,7 +1437,8 @@ coldboot_ap_config_binding() {
 # netdev. Used both at setup completion and at each traffic boundary.
 coldboot_ap_active_state() (
     local ap="$1" phy="$2" freq="$3" country="$4" identity="$5"
-    local status net info parsed expected mac index report reg ssid group_rekey
+    local status net info parsed expected mac index report reg ssid group_rekey scope=integrated
+    [ "$freq" != 5180 ] || scope=companion
     [ "$ap" = wave7-diag-ap0 ] || die 'not the original configured AP'
     [ -d /tmp/wave7-coldboot-ap-configure ] && [ ! -L /tmp/wave7-coldboot-ap-configure ] &&
         [ -d /tmp/wave7-coldboot-ap-attempt ] && [ ! -L /tmp/wave7-coldboot-ap-attempt ] ||
@@ -1458,7 +1484,7 @@ coldboot_ap_active_state() (
         END {if(ni!=1||np!=1||na!=1||nw!=1)exit 1;print i,p,a,w}') || return 1
     [ "$parsed" = "$expected" ] || die 'AP owner changed during active-state observation'
     report=$(iw phy "$phy" info) || return 1
-    printf '%s\n' "$report" | coldboot_ap_channel /dev/stdin "$phy" "$index" "$freq" >/dev/null ||
+    printf '%s\n' "$report" | coldboot_ap_channel /dev/stdin "$phy" "$index" "$freq" "$scope" >/dev/null ||
         die 'active AP channel not admitted'
     reg=$(iw reg get) || return 1
     printf '%s\n' "$reg" | coldboot_ap_country /dev/stdin "$index" "$country" ||
@@ -1503,10 +1529,14 @@ coldboot_ap_active_identity() (
 # independently checks board identity, country acknowledgement and power.
 coldboot_ap_waveform() (
     local root="$1" freq="$2" country="$3" mode="$4"
-    local file=lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin max channel header expected
+    local file=lib/firmware/ath12k/IPQ5332/hw1.0/wave7-rf-v1.bin max channel header expected scope
     cd "$root" || return 1
     coldboot_rf_manifest . >/dev/null || return 1
-    [ -s "$file" ] || return 1
+    scope=$(coldboot_ap_record_kind "$file") || return 1
+    if [ "$scope" = companion ]; then
+        [ "$freq/$country/$mode" = 5180/PL/HE20 ]
+        return
+    fi
     case "$country" in [A-Z][A-Z]) ;; *) return 1 ;; esac
     max=$(hexdump -s 5 -n 1 -e '1/1 "%u"' "$file") || return 1
     case "$max/$mode" in 1/HT20|2/HT20|2/HE20) ;; *) return 1 ;; esac
@@ -1530,7 +1560,8 @@ coldboot_ap_configure() (
     local modhash="$6" mnote="$7" config="$8" payload="$9"
     shift 9
     local phy freq country mode preflight_key replacement_hash="" replacement_note="" replacement_rf=""
-    local preflight channel channel_line current_channel wired network_hash attempt=/tmp/wave7-coldboot-ap-configure
+    local preflight channel channel_line current_channel wired network_hash compat scope
+    local attempt=/tmp/wave7-coldboot-ap-configure
     local ap=wave7-diag-ap0 result index parent host_status _ net_status enabled=0 staged=0
     case "$#" in
         5) phy="$1"; freq="$2"; country="$3"; mode="$4"; preflight_key="$5" ;;
@@ -1563,10 +1594,14 @@ coldboot_ap_configure() (
         die 'invalid observed AP channel'
     index=$(printf '%s\n' "$preflight" | awk -F= '$1=="wiphy_index"{print $2}')
     parent=$(printf '%s\n' "$preflight" | awk -F= '$1=="physical_parent"{print $2}')
+    case "$freq" in
+        5180) compat=qcom,qcn6432-wifi; scope=companion ;;
+        *) compat=qcom,ipq5332-wifi; scope=integrated ;;
+    esac
     if ! { { [ -z "$replacement_hash" ] || coldboot_ap_rf_matches / "$replacement_rf"; } &&
-        [ "$parent" = "$(coldboot_platform /sys qcom,ipq5332-wifi)" ] &&
+        [ "$parent" = "$(coldboot_platform /sys "$compat")" ] &&
         coldboot_ap_waveform / "$freq" "$country" "$mode"; }; then
-        die 'AP selection outside the original integrated RF profile'
+        die 'AP selection outside the original RF profile'
     fi
     coldboot_ap_policy "" || die 'qualified retained netifd owner absent'
     [ ! -e /tmp/wave7-coldboot-ap-attempt ] && [ ! -L /tmp/wave7-coldboot-ap-attempt ] ||
@@ -1618,7 +1653,7 @@ coldboot_ap_configure() (
         coldboot_ap_config_idle && coldboot_ap_policy "" >/dev/null &&
         [ ! -e /tmp/wave7-coldboot-ap-attempt ] && [ ! -L /tmp/wave7-coldboot-ap-attempt ] ||
         die 'diagnostic AP admission changed before configuration publication'
-    current_channel=$(iw phy "$phy" info | coldboot_ap_channel /dev/stdin "$phy" "$index" "$freq") ||
+    current_channel=$(iw phy "$phy" info | coldboot_ap_channel /dev/stdin "$phy" "$index" "$freq" "$scope") ||
         die 'live AP channel no longer admitted'
     if ! { [ "$current_channel" = "$channel_line" ] &&
         { [ -z "$replacement_rf" ] || coldboot_ap_rf_matches / "$replacement_rf"; } &&
@@ -1742,8 +1777,12 @@ case "${1:-}" in
         [ "$#" -eq 5 ] || die 'coldboot-ap-waveform ROOT FREQ COUNTRY MODE'
         coldboot_ap_waveform "$2" "$3" "$4" "$5"
         ;;
+    coldboot-ap-record-kind)
+        [ "$#" -eq 2 ] || die 'coldboot-ap-record-kind FILE'
+        coldboot_ap_record_kind "$2"
+        ;;
     coldboot-ap-channel-test)
-        [ "$#" -eq 5 ] || die 'coldboot-ap-channel-test INFO PHY INDEX FREQ'
+        { [ "$#" -eq 5 ] || [ "$#" -eq 6 ]; } || die 'coldboot-ap-channel-test INFO PHY INDEX FREQ [SCOPE]'
         shift
         coldboot_ap_channel "$@"
         ;;
