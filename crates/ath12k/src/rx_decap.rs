@@ -390,22 +390,69 @@ fn native_payload(
     })
 }
 
-const fn checksum(metadata: Metadata, format: Format, payload: Payload<'_>) -> bool {
-    let Payload::Ethernet { header, .. } = payload else {
+fn checksum(metadata: Metadata, format: Format, payload: Payload<'_>) -> bool {
+    let Payload::Ethernet { header, body } = payload else {
         return false;
     };
-    if !matches!(format, Format::EthernetII | Format::Ethernet8023) {
+    if format == Format::Raw {
         return false;
     }
     let protocol = metadata.msdu.protocol();
     let version = (protocol >> 10) & 3;
+    let transport = (protocol >> 12) & 3;
     matches!((header.protocol, version), (0x0800, 1) | (0x86dd, 2))
-        && matches!((protocol >> 12) & 3, 1 | 2)
+        && matches!(transport, 1 | 2)
         && protocol & (1 << 14) == 0
         && protocol & (1 << 19) != 0
         && protocol & (1 << 21) != 0
         && !metadata.msdu.ip_checksum_failed()
         && !metadata.msdu.l4_checksum_failed()
+        && (format != Format::NativeWifi
+            || native_checksum_geometry(body, version, transport, (protocol >> 24) as u8))
+}
+
+/// Native Wi-Fi decapsulation changes only L2. Confirm that the reported
+/// hardware checks correspond to the same outer IP packet that Linux sees.
+fn native_checksum_geometry(body: Span<'_>, version: u32, transport: u32, next: u8) -> bool {
+    let (ip_bytes, valid_ip) = match version {
+        1 => (
+            20,
+            body.read::<10>(0).is_ok_and(|ip| {
+                // Require ordinary IPv4 with no options or fragments.
+                ip[0] == 0x45
+                    && u16::from_be_bytes([ip[6], ip[7]]) & !0x4000 == 0
+                    && ip[9] == next
+                    && body.len() == usize::from(u16::from_be_bytes([ip[2], ip[3]]))
+            }),
+        ),
+        2 => (
+            40,
+            body.read::<7>(0).is_ok_and(|ip| {
+                // An IPv6 extension or nested packet needs software checking.
+                ip[0] >> 4 == 6
+                    && ip[6] == next
+                    && body.len() == 40 + usize::from(u16::from_be_bytes([ip[4], ip[5]]))
+            }),
+        ),
+        _ => return false,
+    };
+    if !valid_ip {
+        return false;
+    }
+    let Some(transport_bytes) = body.len().checked_sub(ip_bytes) else {
+        return false;
+    };
+    match (transport, next) {
+        (1, 6) => body.read::<1>(ip_bytes + 12).is_ok_and(|[offset]| {
+            let header_bytes = usize::from(offset >> 4) * 4;
+            (20..=transport_bytes).contains(&header_bytes)
+        }),
+        (2, 17) => body.read::<8>(ip_bytes).is_ok_and(|udp| {
+            usize::from(u16::from_be_bytes([udp[4], udp[5]])) == transport_bytes
+                && [udp[6], udp[7]] != [0, 0]
+        }),
+        _ => false,
+    }
 }
 
 /// Normalize the exact packet span returned by the RX assembler.
