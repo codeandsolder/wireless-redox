@@ -12,7 +12,7 @@ use crate::{
     genl::{RequestBuffer, Scratch},
     hif_start::Runtime,
     monitor_control::now_ms,
-    wave7_control::station::Progress,
+    wave7_control::station::{Authorization, Progress},
 };
 use kernel::{
     prelude::*,
@@ -406,7 +406,10 @@ impl Lease<'_> {
     }
 
     fn finish_authorization(&self, identity: Single, open: bool) -> DResult<()> {
-        self.drive(|| self.authorization(identity).map(Next::Done))?;
+        let result = self.drive(|| self.authorization(identity).map(Next::Done))?;
+        if matches!(result, Authorization::ProtectionRequired) {
+            return Err(platform(EACCES));
+        }
         if open {
             self.observe(Stage::StationAuthorized);
         }
@@ -453,7 +456,7 @@ impl Lease<'_> {
         })
     }
 
-    fn authorization(&self, identity: Single) -> DResult<()> {
+    fn authorization(&self, identity: Single) -> DResult<Authorization> {
         self.step(|runtime, device, registry| {
             let data = device.data.as_deref_mut().ok_or(Denied::NO_DEVICE)?;
             let parts = data

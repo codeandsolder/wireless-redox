@@ -3,12 +3,12 @@ use core::num::NonZeroU64;
 use wireless_mac80211::{
     ap::{
         Aid,
-        lifecycle::{AccessPoint, ApLink, Role},
+        lifecycle::{AccessPoint, ApLink, Association, Role},
         port::Port,
     },
     runtime::tx::{Error, PortPolicy, Protection},
     rx_data::Cleartext,
-    rx_security::{Algorithm, Install, Keys, Outcome, Scope},
+    rx_security::{Algorithm, Install, KeyEpoch, Keys, Outcome, Scope},
 };
 
 const POLICY: PortPolicy = PortPolicy {
@@ -106,6 +106,37 @@ fn association_and_key_epochs_control_ap_data_admission() -> Result<(), String> 
         port.authorize(replacement, true, &keys, None),
         Err(Error::Stale)
     );
+
+    verify_replacement(replacement, foreign, epoch)
+}
+
+fn verify_replacement(
+    replacement: Association,
+    mut new_keys: Keys<[u8; 16]>,
+    previous: KeyEpoch,
+) -> Result<(), String> {
+    let mut new_port = check(Port::new(replacement, NonZeroU64::MAX, POLICY))?;
+    assert!(!new_port.allows_keyless_authorization());
+    assert!(!check(new_port.receive(replacement))?.0.authorized);
+    assert_eq!(
+        new_port.transmit(replacement, POLICY.ethertype, false, &new_keys, None),
+        Ok(Protection::Clear)
+    );
+    assert_eq!(
+        new_port.authorize(replacement, true, &new_keys, Some(previous)),
+        Err(Error::Protection)
+    );
+    let mut fresh_material = Some([6u8; 16]);
+    let Install::Program(operation) =
+        check(new_keys.stage(0, Algorithm::Ccmp128, None, &mut fresh_material, &mut None))?
+    else {
+        return Err("unexpected replacement key".into());
+    };
+    check(new_keys.finish_install(operation, Outcome::Accepted))?;
+    assert!(!check(new_port.receive(replacement))?.0.authorized);
+    let new_epoch = new_keys.epoch(0).ok_or("missing replacement epoch")?;
+    check(new_port.authorize(replacement, true, &new_keys, Some(new_epoch)))?;
+    assert!(check(new_port.receive(replacement))?.0.authorized);
     Ok(())
 }
 
@@ -127,6 +158,7 @@ fn open_association_still_requires_explicit_host_authorization() -> Result<(), S
         },
     ))?;
     let keys = Keys::<[u8; 16]>::new(SCOPE, false);
+    assert!(port.allows_keyless_authorization());
     assert_eq!(
         port.transmit(association, 0x800, false, &keys, None),
         Err(Error::Admission)

@@ -69,6 +69,13 @@ impl Port {
         Ok(())
     }
 
+    /// Whether an explicit authorization request on a fresh association can
+    /// be honored before that association has its own pairwise key.
+    #[must_use = "keep protected ports closed until their own pairwise key is installed"]
+    pub const fn allows_keyless_authorization(&self) -> bool {
+        !self.policy.protected_data
+    }
+
     /// Apply the explicit authorization request after the adapter has
     /// validated the live associated peer. Closing requires no key.
     ///

@@ -881,7 +881,7 @@ impl ApPeer {
         pool: &mut wireless_core::ApPackets<B>,
         request: wireless_cfg80211::dispatch::operations::Peer<'_>,
         policy: wireless_mac80211::ap::power_save::StationPolicy,
-    ) -> Outcome<()> {
+    ) -> Outcome<&Port> {
         self.check(ap)?;
         if self.closing || self.association.is_some() {
             return Err(Failure::State(ApError::Busy));
@@ -935,12 +935,12 @@ impl ApPeer {
                 return Err(invalid(error));
             }
         };
-        self.association = Some(PeerAssociation {
+        let association = self.association.insert(PeerAssociation {
             port,
             parameters,
             station,
         });
-        Ok(())
+        Ok(&association.port)
     }
 
     /// Advance the original WMI/REO owner using immutable retained
