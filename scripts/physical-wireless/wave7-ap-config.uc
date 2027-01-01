@@ -15,17 +15,11 @@ require(length(ARGV) == 6 && match(phy, /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/) &&
 frequency = int(frequency);
 channel = int(channel);
 let band;
-if (channel <= 13 && frequency == 2407 + channel * 5)
+if (channel <= 13 && frequency == 2407 + channel * 5 && (mode == 'HT20' || mode == 'HE20'))
 	band = '2g';
-else if (channel >= 182 && channel <= 196 && frequency == 4000 + channel * 5)
+else if (frequency == 5180 && channel == 36 && country == 'PL' && mode == 'HE20')
 	band = '5g';
-else if (frequency >= 5005 && frequency <= 5895 && frequency == 5000 + channel * 5)
-	band = '5g';
-else if ((channel == 2 && frequency == 5935) ||
-	(channel <= 233 && frequency == 5950 + channel * 5))
-	band = '6g';
-require(band && (mode == 'HE20' || (mode == 'HT20' && band != '6g')),
-	'unsupported single-link channel/mode combination');
+require(band, 'unsupported single-link channel/mode combination');
 let input;
 try {
 	input = json(fs.readfile('/dev/stdin'));

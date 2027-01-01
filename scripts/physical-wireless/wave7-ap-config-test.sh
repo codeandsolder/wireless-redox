@@ -64,8 +64,7 @@ run() {
     qemu-aarch64 "$root/lib/ld-musl-aarch64.so.1" --library-path "$root/lib:$root/usr/lib" \
         "$root/usr/bin/ucode" -L "$root/usr/lib/ucode" "$here/wave7-ap-config.uc" "$@"
 }
-for spec in '2412 1 HT20 2g' '2412 1 HE20 2g' '2472 13 HE20 2g' '5180 36 HT20 5g' \
-    '4910 182 HT20 5g' '5955 1 HE20 6g' '5935 2 HE20 6g'; do
+for spec in '2412 1 HT20 2g' '2412 1 HE20 2g' '2472 13 HE20 2g' '5180 36 HE20 5g'; do
     read -r freq channel mode band <<<"$spec"
     dir="/tmp/ap-$freq-$mode"
     rendered=$(run "$dir" phy0 "$freq" "$channel" PL "$mode" <"$fixture/credentials.json")
@@ -116,8 +115,8 @@ for seconds in 60 86400; do
     [[ $(uci get wireless.diag_bss.wpa_group_rekey) == "$seconds" ]]
 done
 reject() {
-    local name=$1 freq=$2 channel=$3 mode=$4 value=$5
-    if printf '%s' "$value" | run "/tmp/reject-$name" phy0 "$freq" "$channel" PL "$mode" >/tmp/rejected 2>&1; then
+    local name=$1 freq=$2 channel=$3 mode=$4 value=$5 country=${6:-PL}
+    if printf '%s' "$value" | run "/tmp/reject-$name" phy0 "$freq" "$channel" "$country" "$mode" >/tmp/rejected 2>&1; then
         echo "unexpected renderer success: $name" >&2; exit 1
     fi
     [[ ! -e /tmp/reject-$name ]]
@@ -125,7 +124,11 @@ reject() {
 }
 valid='{"ssid":"fixture","key":"synthetic-fixture-key"}'
 reject wrong-channel 2412 2 HT20 "$valid"
-reject wrong-6g-mode 5955 1 HT20 "$valid"
+reject wrong-5g-mode 5180 36 HT20 "$valid"
+reject wrong-5g-country 5180 36 HE20 "$valid" US
+reject other-5g-channel 5200 40 HE20 "$valid"
+reject public-safety 4910 182 HT20 "$valid"
+reject wrong-6g-mode 5955 1 HE20 "$valid"
 reject width 2412 1 HT40 "$valid"
 reject missing 2412 1 HT20 '{"ssid":"fixture"}'
 reject extra 2412 1 HT20 '{"ssid":"fixture","key":"synthetic-fixture-key","mlo":true}'

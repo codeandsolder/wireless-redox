@@ -708,7 +708,7 @@ check_coldboot_ap_profile() (
     local tree=$1 revision=$2 root=$3 driver=$4 config=$5 scratch=$6 review=$7 measurements=$8
     local selector=etc/wave7/native-radio-firmware-ap.sha256 helper=lib/functions/wave7-native-ap.sh
     local relative=IPQ5332/hw1.0/wave7-rf-v1.bin
-    local profile="$root/lib/firmware/ath12k/$relative" file path tools pin digest
+    local profile="$root/lib/firmware/ath12k/$relative" file path tools pin digest scope
     tools=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
     pin=$("$tree/scripts/wave7/stage-firmware.sh" selected-ap-rf-sha256 "$config") ||
         fail 'AP build is missing the exact RF pin'
@@ -724,8 +724,11 @@ check_coldboot_ap_profile() (
         cmp -s - "$root/$helper" || fail 'AP helper differs from committed OpenWrt source'
     printf '%s  %s\n' "$pin" "$relative" | cmp -s - "$root/$selector" ||
         fail 'installed AP selector differs from configured RF pin'
-    [[ -f $profile && ! -L $profile && $(stat -c %s "$profile") == 76 ]] ||
-        fail 'missing original AP RF binary'
+    scope=$(wave7_ap_record_kind "$profile") || fail 'invalid original AP RF binary'
+    if [[ $scope == companion ]]; then
+        [[ $("$tree/scripts/wave7/stage-firmware.sh" selected-band "$config") == 5g ]] ||
+            fail 'companion AP RF profile requires the 5 GHz switch position'
+    fi
     digest=$(sha256sum "$profile") || return 1
     [[ ${digest%% *} == "$pin" ]] || fail 'installed AP RF binary differs from build'
     "$tools/wave7-package-tool.sh" "$scratch" wave7-rf-profile --firmware-root "$root" \

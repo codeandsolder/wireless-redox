@@ -51,7 +51,7 @@ fn base() -> Result<Vec<u8>, String> {
     ))
 }
 
-fn extension() -> Result<Vec<u8>, String> {
+fn extension(masks: [u32; 2]) -> Result<Vec<u8>, String> {
     let mut phy = [0; 59];
     phy[0] = 4;
     phy[1] = 0x0080_002a;
@@ -67,8 +67,7 @@ fn extension() -> Result<Vec<u8>, String> {
     phy[15] = 0x18bf;
     phy[16] = 0x31ff_f88a;
     phy[18] = 0x1122_3344;
-    phy[20] = 0x55;
-    phy[21] = 0xa2;
+    phy[20..22].copy_from_slice(&masks);
     phy[22] = 0x7654_32fe;
     phy[25] = 0x1234_56fe;
     phy[50] = 0x0000_cafe;
@@ -149,6 +148,14 @@ fn extension2(kind: u8) -> Result<Vec<u8>, String> {
 }
 
 pub fn inventory(kind: u8, upper_5g: bool) -> Result<Capabilities, String> {
+    inventory_with_masks(kind, upper_5g, [0x55, 0xa2])
+}
+
+pub fn inventory_with_masks(
+    kind: u8,
+    upper_5g: bool,
+    masks: [u32; 2],
+) -> Result<Capabilities, String> {
     let boot = BootIdentity {
         device: NonZeroU64::MIN,
         generation: NonZeroU64::MIN,
@@ -165,7 +172,7 @@ pub fn inventory(kind: u8, upper_5g: bool) -> Result<Capabilities, String> {
             record(Tag::ARRAY_U32, &[0, 2])?,
         ],
     );
-    for event in [base()?, services, extension()?] {
+    for event in [base()?, services, extension(masks)?] {
         check(startup.receive(boot, endpoint, check(Message::parse(&event))?))?;
         assert!(startup.capabilities().is_none());
     }

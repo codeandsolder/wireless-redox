@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Reproduce the original integrated 2.4 GHz firmware power program.
+//! Reproduce the original firmware power program for the qualified waveform.
 //! Accept only the reference inventory produced by wave7-stock-rf.sh.
-use super::{MAX_REVIEW, Phy, RECORD_BYTES, Result, regular, validate_factory};
+use super::{
+    COMPANION_RECORD_BYTES, MAX_REVIEW, Phy, RECORD_BYTES, Result, regular, validate_factory,
+};
 
 #[cfg(test)]
 mod tests;
@@ -13,6 +15,7 @@ use std::{
 };
 
 pub const SCHEMA: &str = "wave7-ipq5332-stock-v2";
+pub const COMPANION_SCHEMA: &str = "wave7-qcn6432-stock-v3";
 
 // Firmware names come exclusively from the supported stock image layout.
 // Never use a path supplied in a private observation as an input filename.
@@ -50,6 +53,24 @@ const FIRMWARE: [&str; 31] = [
     "regdb.bin",
 ];
 const DIRECTORY: &str = "lib/firmware/ath12k/IPQ5332/hw1.0";
+const COMPANION_DIRECTORY: &str = "lib/firmware/ath12k/QCN6432/hw1.0";
+const COMPANION_FIRMWARE: [&str; 15] = [
+    "board.bin",
+    "caldata_1.bin",
+    "fw_ini_cfg.bin",
+    "iu_fw.b00",
+    "iu_fw.b01",
+    "iu_fw.b02",
+    "iu_fw.mbn",
+    "iu_fw.mdt",
+    "q6_fw2.b00",
+    "q6_fw2.b01",
+    "q6_fw2.b02",
+    "q6_fw2.mbn",
+    "q6_fw2.mdt",
+    "qdss_trace_config.bin",
+    "regdb.bin",
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +79,16 @@ struct Request {
     stock_sha256: String,
     maximum_phy: Phy,
     controller_dbm: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompanionRequest {
+    schema: String,
+    stock_sha256: String,
+    maximum_phy: Phy,
+    controller_dbm: u8,
+    installation_environment: String,
 }
 
 fn factory(line: &str) -> Result<[u8; 12]> {
@@ -86,46 +117,65 @@ fn verify(reference: &str, root: &Path) -> Result<[u8; 12]> {
     {
         return Err("unsupported Wave7 radio or controller settings".into());
     }
-    let directory = root.join(DIRECTORY);
+    verify_firmware(&mut lines, &root.join(DIRECTORY), &FIRMWARE, "")?;
+    verify_end(lines)?;
+    Ok(key)
+}
+
+fn verify_firmware(
+    lines: &mut std::str::Lines<'_>,
+    directory: &Path,
+    firmware: &[&str],
+    qualifier: &str,
+) -> Result<()> {
     // Alternate board containers and device-specific calibration files
     // take priority over the standalone files on both driver paths.
     for entry in directory.read_dir()? {
         let name = entry?.file_name();
         let name = name.to_str().ok_or("invalid firmware name")?;
-        if name != "wave7-rf-v1.bin" && !FIRMWARE.contains(&name) {
-            return Err("unobserved integrated radio firmware overlay".into());
+        let is_profile = qualifier != "QCN6432/hw1.0/" && name == "wave7-rf-v1.bin";
+        if !is_profile && !firmware.contains(&name) {
+            return Err("unobserved radio firmware overlay".into());
         }
     }
-    for name in FIRMWARE {
+    for name in firmware {
         let path = directory.join(name);
         let mut hash = Sha256::new();
         if !path.symlink_metadata()?.is_file() || io::copy(&mut regular(&path)?, &mut hash)? == 0 {
             return Err(format!("invalid stock firmware input {name}").into());
         }
-        let expected = format!("{:x}  {name}", hash.finalize());
+        let expected = format!("{:x}  {qualifier}{name}", hash.finalize());
         if lines.next() != Some(&expected) {
             return Err(format!("stock firmware mismatch for {name}").into());
         }
     }
+    Ok(())
+}
+
+fn verify_end(mut lines: std::str::Lines<'_>) -> Result<()> {
     if lines.next() != Some("complete") || lines.next().is_some() {
         return Err("incomplete or unexpected stock inventory".into());
     }
-    Ok(key)
+    Ok(())
 }
 
-pub fn encode(original: &[u8], evidence: &Path, root: &Path) -> Result<[u8; RECORD_BYTES]> {
-    let request: Request = serde_json::from_slice(original)?;
+fn reference(evidence: &Path, digest: &str) -> Result<String> {
     let mut reference = String::new();
     let size = regular(evidence)?
         .take(MAX_REVIEW + 1)
         .read_to_string(&mut reference)?;
-    if size as u64 > MAX_REVIEW
-        || request.schema != SCHEMA
-        || request.stock_sha256 != format!("{:x}", Sha256::digest(&reference))
-        || !(1..=20).contains(&request.controller_dbm)
-    {
-        return Err("invalid stock power request or reference digest".into());
+    if size as u64 > MAX_REVIEW || digest != format!("{:x}", Sha256::digest(&reference)) {
+        return Err("invalid stock reference digest".into());
     }
+    Ok(reference)
+}
+
+pub fn encode(original: &[u8], evidence: &Path, root: &Path) -> Result<[u8; RECORD_BYTES]> {
+    let request: Request = serde_json::from_slice(original)?;
+    if request.schema != SCHEMA || !(1..=20).contains(&request.controller_dbm) {
+        return Err("invalid stock power request".into());
+    }
+    let reference = reference(evidence, &request.stock_sha256)?;
     let key = verify(&reference, root)?;
     let mut bytes = [0; RECORD_BYTES];
     bytes[..16].copy_from_slice(b"W7RF\x02\0\x01\0PL\0\0W7\x01\0");
@@ -144,4 +194,98 @@ pub fn encode(original: &[u8], evidence: &Path, root: &Path) -> Result<[u8; RECO
     }
     bytes[44..].copy_from_slice(&Sha256::digest(original));
     Ok(bytes)
+}
+
+pub fn encode_companion(
+    original: &[u8],
+    evidence: &Path,
+    root: &Path,
+) -> Result<[u8; COMPANION_RECORD_BYTES]> {
+    let request: CompanionRequest = serde_json::from_slice(original)?;
+    if request.schema != COMPANION_SCHEMA
+        || request.maximum_phy != Phy::He
+        || request.installation_environment != "indoor"
+    {
+        return Err("companion needs the fixed indoor HE20 profile".into());
+    }
+    let reference = reference(evidence, &request.stock_sha256)?;
+    let mut lines = reference.lines();
+    if lines.next() != Some(COMPANION_SCHEMA) {
+        return Err("wrong Wave7 observation version".into());
+    }
+    let key = factory(lines.next().ok_or("missing stock identity")?)?;
+    if lines.next() != Some("QCN6432 0x53 PL ETSI 5180 20MHz HE20") {
+        return Err("stock observation does not cover the fixed 5 GHz waveform".into());
+    }
+    let [reference_dbm, vdev_dbm, antenna_mbi] = numbers(lines.next(), "POWER ")?;
+    let [
+        domain,
+        frequency,
+        reg_half_dbm,
+        limit_quarter_dbm,
+        tx_chains,
+        rates,
+    ] = numbers(lines.next(), "TPC ")?;
+    if lines.next() != Some("MASKS 3 3 NSS 2 2")
+        || !(1..=23).contains(&reference_dbm)
+        || !(i32::from(request.controller_dbm)..=reference_dbm).contains(&vdev_dbm)
+        || request.controller_dbm == 0
+        || antenna_mbi != 0
+        || !(1..=i32::from(u16::MAX)).contains(&domain)
+        || frequency != 5180
+        || reg_half_dbm != reference_dbm * 2
+        || limit_quarter_dbm != vdev_dbm * 4
+        || tx_chains != 2
+        || !(1..=4096).contains(&rates)
+    {
+        return Err("inconsistent companion scope, chains, antenna setting or stock power".into());
+    }
+    verify_firmware(
+        &mut lines,
+        &root.join(DIRECTORY),
+        &FIRMWARE,
+        "IPQ5332/hw1.0/",
+    )?;
+    verify_firmware(
+        &mut lines,
+        &root.join(COMPANION_DIRECTORY),
+        &COMPANION_FIRMWARE,
+        "QCN6432/hw1.0/",
+    )?;
+    verify_end(lines)?;
+    let mut bytes = [0; COMPANION_RECORD_BYTES];
+    bytes[..16].copy_from_slice(b"W7RF\x03\x02\x24\x01PL\x53\0W7\x01\x01");
+    bytes[16..28].copy_from_slice(&key);
+    // The pinned stock driver programs the mac80211 link request in half-dBm.
+    // The independent firmware report above corroborates that active limit.
+    for (out, value) in bytes[28..44].as_chunks_mut::<4>().0.iter_mut().zip([
+        i32::from(request.controller_dbm) * 100,
+        reference_dbm * 100,
+        vdev_dbm * 2,
+        antenna_mbi,
+    ]) {
+        out.copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[44..76].copy_from_slice(&Sha256::digest(original));
+    bytes[76..].copy_from_slice(&[3, 0, 0, 0, 3, 0, 0, 0]);
+    Ok(bytes)
+}
+
+fn numbers<const N: usize>(line: Option<&str>, prefix: &str) -> Result<[i32; N]> {
+    let mut fields = line
+        .and_then(|line| line.strip_prefix(prefix))
+        .ok_or("missing stock numeric record")?
+        .split(' ');
+    let mut values = [0; N];
+    for value in &mut values {
+        let field = fields.next().ok_or("incomplete stock numeric record")?;
+        if !field.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("non-decimal stock numeric field".into());
+        }
+        *value = field.parse()?;
+    }
+    if fields.next().is_some() {
+        return Err("unexpected stock numeric field".into());
+    }
+    Ok(values)
 }

@@ -71,11 +71,25 @@ pub(super) fn load(services: &Services) -> Result<Option<Profile>> {
     if !Profile::pins(&crate::wlfw::artifact_digest(bytes.data()), pin) {
         return Err(EACCES);
     }
-    let profile = Profile::parse(bytes.data(), services.integrated_key()).map_err(|error| {
-        pr_err!("Wave7 integrated RF profile rejected: {:?}\n", error);
+    let (scope, profile) = if bytes.data().get(4) == Some(&3) {
+        (
+            "companion",
+            Profile::parse_companion(bytes.data(), services.companion_key()),
+        )
+    } else {
+        (
+            "integrated",
+            Profile::parse(bytes.data(), services.integrated_key()),
+        )
+    };
+    let profile = profile.map_err(|error| {
+        pr_err!("Wave7 {} RF profile rejected: {:?}\n", scope, error);
         EINVAL
     })?;
-    pr_info!("Wave7 integrated RF profile pinned, awaiting country selection\n");
+    pr_info!(
+        "Wave7 {} RF profile pinned, awaiting country selection\n",
+        scope
+    );
     Ok(Some(profile))
 }
 
@@ -115,6 +129,10 @@ impl Control {
         self.worker.clone()
     }
 
+    pub(super) fn profile(&self) -> Profile {
+        self.profile
+    }
+
     pub(super) fn close(&mut self) {
         self.stage = Stage::Revoked;
         self.domain = None;
@@ -123,12 +141,16 @@ impl Control {
 
     /// The immutable, authenticated regdb has one collection per alpha2.
     /// Repeating the same verified selection does not replace the physical
-    /// program. The profile claims neither indoor nor outdoor operation.
+    /// program. A fixed indoor record establishes the installation
+    /// environment independently of transient global indoor hints.
     fn select(&mut self, view: &View<'_, Snapshot>, phase: Phase) -> bool {
         if self.stage == Stage::Revoked {
             return false;
         }
-        let eligible = !view.cell_hint && view.domain.alpha2() == self.profile.country().alpha2();
+        let eligible = !view.cell_hint
+            && view.domain.alpha2() == self.profile.country().alpha2()
+            && !(self.profile.environment() == Environment::Indoor
+                && view.environment == rf::Environment::Outdoor);
         if !eligible {
             self.domain = None;
             if self.stage != Stage::Idle {
@@ -157,7 +179,7 @@ impl Control {
                 dfs_region: domain.dfs_region(),
                 firmware: Policy {
                     six_ghz: SixGhz::Disabled,
-                    environment: Environment::Unknown,
+                    environment: profile.environment(),
                 },
                 // Static factory qualification, original immutable country
                 // database and firmware revision. Replacements invalidate
@@ -186,7 +208,7 @@ impl Control {
             0,
         )
         .map_err(|_| Denied::INVALID)?;
-        policy.ap_request(runtime.controller, def, rf::Phy::Ofdm, now_ms())?;
+        policy.ap_request(runtime.controller, def, self.profile.ap_phy(), now_ms())?;
         Ok(())
     }
 }
@@ -248,7 +270,12 @@ impl Device {
                     platform(error)
                 })?;
                 self.firmware.replace(runtime, input).map_err(platform)?;
-                pr_info!("Wave7 integrated RF country program queued\n");
+                let scope = if state.profile.rf() == Wave7Rf::External5 {
+                    "companion"
+                } else {
+                    "integrated"
+                };
+                pr_info!("Wave7 {} RF country program queued\n", scope);
             }
             Stage::Programming => (),
             _ => return Ok(Next::Idle),
@@ -281,6 +308,7 @@ enum Next {
 pub(crate) struct Worker {
     service: Arc<Service>,
     member: Arc<Member>,
+    profile: Profile,
     #[pin]
     open: Mutex<bool>,
     // Own the exact physical history across the out-of-lock acquisition
@@ -296,10 +324,14 @@ kernel::impl_has_delayed_work! {
 }
 
 impl Worker {
-    pub(super) fn allocate(service: Arc<Service>, member: Arc<Member>) -> Result<Arc<Self>> {
+    pub(super) fn allocate(
+        service: Arc<Service>,
+        member: Arc<Member>,
+        profile: Profile,
+    ) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
-                service, member,
+                service, member, profile,
                 open <- kernel::new_mutex!(true, "wave7-rf-admission"),
                 retained <- kernel::new_mutex!(None, "wave7-rf-history"),
                 work <- DelayedWork::new(kernel::c_str!("wave7-rf"),
@@ -335,10 +367,8 @@ impl Worker {
 
     #[inline(never)]
     fn install(&self, policy: NativePolicy) -> DResult<()> {
-        // Only the integrated 2.4 GHz RF path is eligible for a v1 record.
-        // Its complete physical inventory has no DFS detector candidates.
         if policy.domain().channels().len() != 1
-            || policy.domain().channels()[0].channel.band != Wave7Rf::Integrated.band()
+            || policy.domain().channels()[0].channel != self.profile.channel().channel
             || policy.domain().channels()[0].radar
             || policy.domain().channels()[0].passive
         {
@@ -348,11 +378,21 @@ impl Worker {
         if retained.is_some() {
             return Err(Denied::BUSY);
         }
+        let view = rf::PolicyProvider::policy(&policy);
+        let mut possible_dfs = KVVec::new();
+        for channel in self
+            .profile
+            .history_candidates(view.kernel.source(), view.firmware)
+        {
+            possible_dfs
+                .push(channel, GFP_KERNEL)
+                .map_err(|_| Denied::NO_MEMORY)?;
+        }
         // No HIF, WLFW, shared Core or RF lock spans journal access.
         let active = self
             .member
             .physical()
-            .activate(policy, &[], 1_800_000, (1, 1))
+            .activate(policy, possible_dfs.as_slice(), 1_800_000, (1, 1))
             .map_err(|(error, _)| platform(error))?;
         *retained = Some(active);
         self.service.run(|runtime, device, registry| {

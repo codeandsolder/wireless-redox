@@ -1033,6 +1033,11 @@ impl RuntimeUpper for Upper {
             || profile.boot() != self.member.boot()
             || profile.radio_id() != self.member.radio()
             || controller.boot() != self.member.boot()
+            || self.board.is_some_and(|board| {
+                !profile
+                    .bands()
+                    .any(|band| board.matches_boot(profile.rf(), band))
+            })
         {
             return Err(ENODEV);
         }
@@ -1101,7 +1106,7 @@ impl RuntimeUpper for Upper {
             .map(|board| {
                 let storage =
                     KBox::new_uninit(GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
-                let worker = rf::Worker::allocate(service.clone(), self.member.clone())
+                let worker = rf::Worker::allocate(service.clone(), self.member.clone(), board)
                     .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
                 self.activate = Some(worker.clone());
                 Ok::<_, dispatch::Error>((storage, board, worker))
@@ -1283,6 +1288,17 @@ pub(crate) fn prepare_boot(
     persistent: &Persistent,
     fault: Arc<dyn FaultSignal>,
 ) -> Result<(NativeBoot, NativeUpper)> {
+    // The pinned board record selects one physical path. Reject a missing
+    // or ambiguous match before either frontend can publish the AP role.
+    if let Some(board) = persistent.board
+        && group
+            .bindings()
+            .filter(|binding| binding.rf == board.rf())
+            .count()
+            != 1
+    {
+        return Err(ENODEV);
+    }
     let upper = Group::new(&group, &persistent.radios, &fault)?;
     let family = persistent.shared.family.clone();
     let members = upper.members.clone();
@@ -1305,9 +1321,9 @@ pub(crate) fn prepare_boot(
                         member,
                         group: runtime_group.clone(),
                         target_seen: false,
-                        board: persistent.board.filter(|_| {
-                            binding.rf == wireless_ath12k::radio_profile::Wave7Rf::Integrated
-                        }),
+                        board: persistent
+                            .board
+                            .filter(|profile| profile.rf() == binding.rf),
                         activate: None,
                     },
                 ))

@@ -754,6 +754,8 @@ fn regulatory_policy_respects_explicit_width_flags() -> Result<(), Error> {
     Ok(())
 }
 
+#[path = "support/wave7_companion.rs"]
+mod companion;
 #[path = "support/radio_profile.rs"]
 mod radio_fixture;
 
@@ -764,6 +766,7 @@ mod native_scan {
         regulatory_policy::{
             Environment, Policy, SixGhz,
             native::{Candidate, Evidence},
+            wave7::Profile,
         },
     };
     use wireless_cfg80211::regulatory as rf;
@@ -815,6 +818,212 @@ mod native_scan {
             cac_ms: 0,
             wmm: None,
         })
+    }
+
+    fn companion_host_rule(channel: Channel) -> Result<rf::Rule, String> {
+        let edca = rf::Edca {
+            cw_min: 7,
+            cw_max: 15,
+            cot: 125,
+            aifsn: 1,
+        };
+        let wmm = rf::Wmm {
+            client: [edca; 4],
+            ap: [edca; 4],
+        };
+        // 200 mW is rounded down to 2301 mBm by the Linux regdb compiler.
+        Ok(rf::Rule {
+            start_khz: 5_150_000,
+            end_khz: 5_250_000,
+            max_bw_khz: 80_000,
+            auto_bw: true,
+            restrictions: rf::Restrictions::INDOOR,
+            limits: rf::Limits {
+                eirp_mbm: Some(2301),
+                ..rf::Limits::default()
+            },
+            wmm: Some(wmm),
+            ..host_rule(channel, rf::PowerClass::Legacy)?
+        })
+    }
+
+    fn companion_country_event(rule: [u32; 5]) -> Vec<u8> {
+        let mut fixed = [0; 78];
+        fixed[2] = u32::from_le_bytes(*b"PL\0\0");
+        fixed[3] = 1;
+        fixed[10] = 20;
+        fixed[11] = 160;
+        fixed[13] = 1;
+        event(&fixed, &rule)
+    }
+
+    fn check_companion_grant(
+        policy: rf::Policy<'_>,
+        request: rf::Request,
+        wmm: Option<rf::Wmm>,
+    ) -> Test {
+        let history = radio_fixture::check(
+            rf::History::fresh(NonZeroU64::MIN, 0, [rf::DfsSlot::empty(); 1])
+                .map_err(|(error, _)| error),
+        )?;
+        let mut authority = radio_fixture::check(
+            rf::Authority::start(
+                rf::Resources {
+                    history,
+                    policy,
+                    grants: [rf::GrantSlot::empty(); 1],
+                    networks: [],
+                },
+                0,
+            )
+            .map_err(|(error, _)| error),
+        )?;
+        let grant = radio_fixture::check(authority.owner().request(request, 1))?;
+        assert_eq!(grant.admission.conducted_mbm, Some(1400));
+        assert_eq!(grant.admission.wmm, wmm);
+        radio_fixture::check(authority.owner().release_after_drain(grant.ticket, None, 2))?;
+
+        // A prior unresolved NOP still wins even under current non-DFS rules.
+        let history = radio_fixture::check(
+            rf::History::recover_unknown(
+                NonZeroU64::MIN,
+                rf::InstallationId::new([1; 16]).ok_or("installation")?,
+                0,
+                1_800_000,
+                [rf::DfsSlot::empty(); 1],
+                &[request.channel.primary()],
+            )
+            .map_err(|(error, _)| error),
+        )?;
+        let mut authority = radio_fixture::check(
+            rf::Authority::start(
+                rf::Resources {
+                    history,
+                    policy,
+                    grants: [rf::GrantSlot::empty(); 1],
+                    networks: [],
+                },
+                0,
+            )
+            .map_err(|(error, _)| error),
+        )?;
+        assert!(matches!(
+            authority.owner().request(request, 1),
+            Err(rf::Error::Dfs)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn companion_ap_program_intersects_polish_environment_and_calibrated_power() -> Test {
+        let board = radio_fixture::check(Profile::parse_companion(
+            &companion::record(),
+            companion::KEY,
+        ))?;
+        let channel = board.channel().channel;
+        let radio = [board.channel()];
+        let caps = radio_fixture::inventory_with_masks(0, true, companion::MASKS)?;
+        let profile = radio_fixture::check(BandProfile::new(&caps, Band::Ghz5, true))?
+            .ok_or("companion inventory")?;
+        let board_rules = [board.rule()];
+        let pl = companion_host_rule(channel)?;
+        let prepare = |pl, environment| {
+            let kernel = [pl];
+            let host = rf::HostScanPolicy {
+                channels: &radio,
+                kernel: rf::HostDomain::Managed(rf::Source::ordered(&kernel)),
+                board: rf::Source::constraints(&board_rules),
+                environment,
+                dfs_region: rf::DfsRegion::Etsi,
+            };
+            let policy = Policy {
+                environment: environment_from_host(environment),
+                six_ghz: SixGhz::Disabled,
+            };
+            Candidate::for_channel(&profile, host, policy, channel, |m| {
+                board.evidence(channel, m)
+            })
+            .collect::<Vec<_>>()
+        };
+        let candidates = prepare(pl, rf::Environment::Indoor);
+        assert_eq!(candidates.len(), 4);
+        let geometry = radio_fixture::check(rf::ChannelDef::new(
+            channel,
+            rf::Width::Mhz20,
+            5_180_000,
+            None,
+            0,
+        ))?;
+        for power in [23, 24] {
+            let bytes = companion_country_event(rule(5170, 5250, 80, power, 0, 1 << 9, None));
+            let firmware = parse(&bytes)?;
+            let projection =
+                Candidate::project(&candidates, firmware).ok_or("companion scan projection")?;
+            let row = projection.row();
+            assert!(!row.radar && !row.passive);
+            assert_eq!(row.modulation, Modulation::He);
+            assert_eq!(
+                (row.reg_power, row.max_power, row.antenna_gain),
+                (46, 28, 0)
+            );
+            let request = projection
+                .ap_request(geometry, board.ap_phy(), 1400)
+                .ok_or("companion AP request")?;
+            let selection = Policy {
+                environment: board.environment(),
+                six_ghz: SixGhz::Disabled,
+            };
+            assert_eq!(selection.restrict_scan(firmware, row), Some(row));
+            let firmware: Vec<_> = selection.rules(firmware).collect();
+            let policy = rf::Policy {
+                channels: &radio,
+                kernel: rf::HostDomain::Managed(rf::Source::ordered(core::slice::from_ref(&pl))),
+                firmware: rf::Source::ordered(&firmware),
+                board: rf::Source::constraints(&board_rules),
+                environment: rf::Environment::Indoor,
+                dfs_region: rf::DfsRegion::Etsi,
+                expires_ms: 1400,
+                nop_ms: 1_800_000,
+                pre_cac_ms: 2_000,
+                afc: None,
+            };
+            check_companion_grant(policy, request, pl.wmm)?;
+        }
+        for firmware in [
+            rule(5150, 5250, 80, 22, 0, 0, None),
+            rule(5150, 5250, 80, 23, 1, 0, None),
+            rule(5150, 5250, 80, 23, 0, 0, Some(13)),
+        ] {
+            assert!(
+                Candidate::project(&candidates, parse(&companion_country_event(firmware))?)
+                    .is_none()
+            );
+        }
+        let lower = rf::Rule {
+            limits: rf::Limits {
+                eirp_mbm: Some(2200),
+                ..pl.limits
+            },
+            ..pl
+        };
+        assert!(prepare(lower, rf::Environment::Indoor).is_empty());
+        for environment in [rf::Environment::Unknown, rf::Environment::Outdoor] {
+            let unavailable = prepare(pl, environment);
+            let firmware = rule(5150, 5250, 80, 23, 0, 0, None);
+            assert!(
+                Candidate::project(&unavailable, parse(&companion_country_event(firmware))?)
+                    .is_none_or(|projection| projection.row().passive)
+            );
+        }
+        Ok(())
+    }
+
+    const fn environment_from_host(environment: rf::Environment) -> Environment {
+        match environment {
+            rf::Environment::Indoor => Environment::Indoor,
+            rf::Environment::Outdoor => Environment::Outdoor,
+            rf::Environment::Unknown => Environment::Unknown,
+        }
     }
 
     fn board_rule(base: rf::Rule) -> rf::Rule {

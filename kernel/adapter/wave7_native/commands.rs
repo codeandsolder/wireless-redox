@@ -269,6 +269,11 @@ impl Device {
             return Err(Denied::BUSY);
         }
         let now = now_ms();
+        let board = self
+            .regulatory
+            .as_deref()
+            .ok_or(Denied::PERMISSION)?
+            .profile();
         NativePolicy::current_policy(
             self.rf_authority()?.ok_or(Denied::PERMISSION)?,
             &self.controller,
@@ -276,7 +281,7 @@ impl Device {
             now,
         )?
         .ok_or(Denied::PERMISSION)?
-        .ap_request(&self.controller, channel, Phy::Ofdm, now)?;
+        .ap_request(&self.controller, channel, board.ap_phy(), now)?;
         self.staged_channel = Some((activation, channel));
         Ok(())
     }
@@ -352,6 +357,14 @@ impl Work {
         let waveform =
             native::waveform(channel, frame).map_err(|error| rejected(Failure::State(error)))?;
         self.step(|runtime, device, registry| {
+            let board = device
+                .regulatory
+                .as_deref()
+                .ok_or(Denied::PERMISSION)?
+                .profile();
+            if !board.allows_ap(channel, waveform.phy()) {
+                return Err(Denied::PERMISSION);
+            }
             waveform
                 .validate_vht(device.profile.bands().find_map(native::companion_vht20))
                 .map_err(|error| rejected(Failure::State(error)))?;
