@@ -964,7 +964,7 @@ ap_preflight_seal() (
 ap_configure() (
     [[ $# == 9 ]] || usage
     local campaign=$1 worker=$2 lease=$3 pins=$4 running=$5 preflight=$6 mode=$7 credentials=$8 out=$9
-    local hold values key phy freq country boot rc=0 dev="$running/development-pins.txt" credential_json
+    local hold values key phy freq country boot rc=0 group_rekey dev="$running/development-pins.txt" credential_json
     local -a args
     [[ $mode == HT20 || $mode == HE20 ]] || die 'explicit supported 20 MHz mode required'
     # The credentials file is never copied into the evidence directory,
@@ -977,9 +977,14 @@ ap_configure() (
     # here-document below cannot expand shell syntax or end inside a string.
     # The target BusyBox image does not include a base64 applet.
     credential_json=$(jq -acse 'select(length==1) | .[0] |
-        select(type=="object" and (keys==["key","ssid"]) and
+        select(type=="object" and
+               ((keys==["key","ssid"]) or
+                (keys==["key","ssid","wpa_group_rekey"] and
+                 (.wpa_group_rekey|type=="number" and floor==. and .>=30 and .<=86400))) and
                (.key|type=="string") and (.ssid|type=="string"))' "$credentials" 2>/dev/null) ||
         die 'invalid credential JSON'
+    group_rekey=$(jq -er 'if has("wpa_group_rekey") then .wpa_group_rekey|tostring else "" end' <<<"$credential_json") ||
+        die 'invalid group rekey selection'
     lease_check "$worker" "$lease"
     hold=$(hold_check "$lease") || die 'persistent recovery hold missing'
     [[ $hold == "$(cat "$running/hold.json")" &&
@@ -1010,6 +1015,9 @@ ap_configure() (
     safe_args "${args[@]}"
     mkdir -- "$out" || die 'cannot create AP configure receipt'
     printf 'incomplete\n' >"$out/status"
+    if [[ -n $group_rekey ]]; then
+        printf '%s\n' "$group_rekey" >"$out/wpa_group_rekey.txt" || die 'cannot retain group rekey selection'
+    fi
     cp "$lease" "$out/lease.txt" || die 'cannot retain AP receipt input'
     printf '%s\n' "$hold" >"$out/hold.json"
     cp "$running/observation.sha256" "$out/running.sha256" || die 'cannot retain AP receipt input'
@@ -1046,7 +1054,12 @@ ap_configure() (
 )
 ap_configure_seal() (
     cd "$1"
-    sha256sum lease.txt hold.json running.sha256 preflight.sha256 harness-revision \
+    local -a files=(lease.txt hold.json)
+    if [[ -e wpa_group_rekey.txt || -L wpa_group_rekey.txt ]]; then
+        [[ -f wpa_group_rekey.txt && ! -L wpa_group_rekey.txt ]] || exit 1
+        files+=(wpa_group_rekey.txt)
+    fi
+    sha256sum "${files[@]}" running.sha256 preflight.sha256 harness-revision \
         harness.sha256 selection.sha256 configure.txt configure.stderr remote.rc
 )
 
@@ -1060,6 +1073,9 @@ ap_identity_key() (
     [[ $(field "$report" ap_config_binding) == matched ]] || die 'original private configuration observation missing'
     local -a keys=(boot_id kernel_release kernel_note_sha256 module_note_sha256 payload_sha256
         mode module ipq5332 qcn6432 interface role ifindex wiphy_index wiphy_name wdev mac physical_parent wired_port ap_config_binding)
+    if rg -q '^wpa_group_rekey=' "$report"; then
+        keys+=(wpa_group_rekey)
+    fi
     # A development replacement is part of the actual loaded identity.
     if rg -q '^loaded_development_sha256=' "$report"; then
         keys+=(loaded_development_sha256)
@@ -1075,7 +1091,19 @@ ap_identity_key() (
 ap_config_result() (
     local pins=$1 running=$2 preflight=$3 configured=$4 mode=$5
     local report="$configured/configure.txt" selected="$preflight/preflight.txt"
-    local values stock boot rest key channel name expected actual parent ipq qcn
+    local values stock boot rest key channel name expected actual parent ipq qcn group_rekey
+    group_rekey=
+    if [[ -e $configured/wpa_group_rekey.txt || -L $configured/wpa_group_rekey.txt ]]; then
+        [[ -f $configured/wpa_group_rekey.txt && ! -L $configured/wpa_group_rekey.txt ]] || die 'invalid selected group rekey file'
+        [[ $(wc -l <"$configured/wpa_group_rekey.txt") == 1 ]] || die 'invalid selected group rekey file'
+        group_rekey=$(cat "$configured/wpa_group_rekey.txt") || die 'missing selected group rekey'
+        if [[ ! $group_rekey =~ ^[1-9][0-9]{1,4}$ ]] || (( group_rekey < 30 || group_rekey > 86400 )); then
+            die 'invalid selected group rekey'
+        fi
+        [[ $(field "$report" wpa_group_rekey) == "$group_rekey" ]] || die 'selected group rekey differs from observation'
+    elif rg -q '^wpa_group_rekey=' "$report"; then
+        die 'group rekey observation lacks sealed selection'
+    fi
     values=$(measurement_pins "$pins" "$running") || die 'invalid running observation'
     read -r stock boot rest <<<"$values"
     [[ -n $rest && $(field "$selected" ap_preflight_boot) == "$boot" &&
@@ -2708,14 +2736,41 @@ FIXTURE
     local original_identity
     original_identity=$(ap_configured_identity "${config_chain[@]}") || die 'valid configured AP chain rejected'
     [[ $original_identity == "$(ap_identity_key "$tmp/ap-configure-output")" ]] || die 'configured AP projection differs'
+    [[ ! -e $tmp/ap-configured/wpa_group_rekey.txt ]] || die 'default AP receipt changed legacy file set'
+    jq -c '. + {wpa_group_rekey:30}' "$tmp/ap-credentials.json" >"$tmp/ap-credentials-rekey.json"
+    chmod 600 "$tmp/ap-credentials-rekey.json"
+    cp "$tmp/ap-credentials.json" "$tmp/ap-credentials-default.json"
+    cp "$tmp/ap-credentials-rekey.json" "$tmp/ap-credentials.json"
+    printf 'wpa_group_rekey=30\n' >>"$tmp/ap-configure-output"
+    ap_configure "$tmp/ap-configure-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" \
+        "$tmp/ap-preflight" HT20 "$tmp/ap-credentials-rekey.json" "$tmp/ap-configured-rekey"
+    [[ $(cat "$tmp/ap-configured-rekey/wpa_group_rekey.txt") == 30 &&
+       $(ap_configured_identity "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" "$tmp/ap-configured-rekey" | \
+            rg -Fx 'wpa_group_rekey=30') == wpa_group_rekey=30 ]] || die 'opt-in group rekey was not pinned'
+    receipt_sealed ap_configure_seal "$tmp/ap-configured-rekey" configure.sha256 || die 'rekey AP attempt seal mismatch'
+    cp "$tmp/ap-credentials-default.json" "$tmp/ap-credentials.json"
+    sed -i '/^wpa_group_rekey=30$/d' "$tmp/ap-configure-output"
+    cp -a "$tmp/ap-configured-rekey" "$tmp/config-rekey-removed"
+    rm "$tmp/config-rekey-removed/wpa_group_rekey.txt"
+    ap_configure_seal "$tmp/config-rekey-removed" >"$tmp/config-rekey-removed/configure.sha256"
+    reject ap_configured_identity "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" "$tmp/config-rekey-removed"
+    cp -a "$tmp/ap-configured" "$tmp/config-rekey-inserted"
+    printf '30\n' >"$tmp/config-rekey-inserted/wpa_group_rekey.txt"
+    ap_configure_seal "$tmp/config-rekey-inserted" >"$tmp/config-rekey-inserted/configure.sha256"
+    reject ap_configured_identity "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" "$tmp/config-rekey-inserted"
+    cp -a "$tmp/ap-configured-rekey" "$tmp/config-rekey-disagrees"
+    printf '60\n' >"$tmp/config-rekey-disagrees/wpa_group_rekey.txt"
+    ap_configure_seal "$tmp/config-rekey-disagrees" >"$tmp/config-rekey-disagrees/configure.sha256"
+    reject ap_configured_identity "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" "$tmp/config-rekey-disagrees"
     # A seal protects bytes, not semantic provenance; also exercise
     # consistently resealed foreign/incomplete receipts.
     local variant
-    for variant in hold selection boot replacement parent radio-group missing-wdev duplicate-ifindex missing-binding wrong-binding failed; do
+    for variant in hold selection rekey-selection boot replacement parent radio-group missing-wdev duplicate-ifindex missing-binding wrong-binding failed; do
         cp -a "$tmp/ap-configured" "$tmp/config-$variant"
         case "$variant" in
             hold) jq -c '.owner="foreign"' "$tmp/ap-configured/hold.json" >"$tmp/config-$variant/hold.json" ;;
             selection) printf '%064d\n' 0 >"$tmp/config-$variant/selection.sha256" ;;
+            rekey-selection) printf '60\n' >"$tmp/config-$variant/wpa_group_rekey.txt" ;;
             boot) sed -i 's/^boot_id=.*/boot_id=abcdefab-1234-1234-1234-123456789abc/' "$tmp/config-$variant/configure.txt" ;;
             replacement) sed -i '/^loaded_development_sha256=/d' "$tmp/config-$variant/configure.txt" ;;
             parent) sed -i 's|^physical_parent=.*|physical_parent=/fixture/qcn|' "$tmp/config-$variant/configure.txt" ;;
@@ -2868,9 +2923,17 @@ SSH_FIXTURE
     cp -a "$tmp/ap-preflight" "$tmp/ap-preflight-corrupt"
     printf 'changed\n' >>"$tmp/ap-preflight-corrupt/preflight.txt"
     reject ap_configure "$tmp/ap-configure-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight-corrupt" HT20 "$tmp/ap-credentials.json" "$tmp/ap-configure-corrupt"
+    local invalid_rekey
+    for invalid_rekey in '"30"' '30.5' true null 29 86401; do
+        printf '{"ssid":"fixture","key":"synthetic-fixture-key","wpa_group_rekey":%s}\n' "$invalid_rekey" >"$tmp/ap-invalid-rekey.json"
+        chmod 600 "$tmp/ap-invalid-rekey.json"
+        reject ap_configure "$tmp/ap-configure-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" \
+            "$tmp/ap-preflight" HT20 "$tmp/ap-invalid-rekey.json" "$tmp/ap-configure-invalid-rekey"
+        [[ ! -e $tmp/ap-configure-invalid-rekey ]] || die 'invalid group rekey reached receipt creation'
+    done
     chmod 644 "$tmp/ap-credentials.json"
     reject ap_configure "$tmp/ap-configure-campaign" fixture "$lease" "$tmp/pins" "$tmp/native-running" "$tmp/ap-preflight" HT20 "$tmp/ap-credentials.json" "$tmp/ap-configure-public-secret"
-    [[ $(wc -l <"$tmp/ap-configure-calls") == 3 ]] || die 'invalid AP attempt reached transport'
+    [[ $(wc -l <"$tmp/ap-configure-calls") == 4 ]] || die 'invalid AP attempt reached transport'
     printf '%s\n' 'WAVE7 AP CONFIGURATION RECEIPT FIXTURE PASS'
 
     # Restoration must retain the original hold and independent witness,

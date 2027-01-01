@@ -42,9 +42,16 @@ function printable(s, min, max) {
 	}
 	return true;
 }
-require(type(input) == 'object' && length(keys(input)) == 2 &&
+require(type(input) == 'object' && 'key' in input && 'ssid' in input &&
 	printable(input.ssid, 1, 32) && printable(input.key, 8, 63),
 	'expected SSID and SAE passphrase');
+let has_group_rekey = 'wpa_group_rekey' in input;
+require(length(keys(input)) == (has_group_rekey ? 3 : 2),
+	'unexpected AP configuration field');
+if (has_group_rekey)
+	require(type(input.wpa_group_rekey) == 'int' &&
+		input.wpa_group_rekey >= 30 && input.wpa_group_rekey <= 86400,
+		'expected an integer group rekey interval from 30 to 86400 seconds');
 require(fs.mkdir(directory, 0700), 'cannot create private UCI directory');
 require(fs.mkdir(directory + '/delta', 0700), 'cannot create private UCI delta directory');
 require(fs.writefile(directory + '/wireless', '') != null, 'cannot create private UCI package');
@@ -63,6 +70,8 @@ let sections = {
 		ssid: input.ssid, key: input.key,
 	},
 };
+if (has_group_rekey)
+	sections.diag_bss.wpa_group_rekey = '' + input.wpa_group_rekey;
 // OpenWrt enables BSS coloring and emits spatial reuse settings together.
 // The diagnostic AP supports HE20 without those firmware controls.
 if (mode == 'HE20')

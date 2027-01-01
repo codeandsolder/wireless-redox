@@ -1412,7 +1412,7 @@ coldboot_ap_config_binding() {
 # netdev. Used both at setup completion and at each traffic boundary.
 coldboot_ap_active_state() (
     local ap="$1" phy="$2" freq="$3" country="$4" identity="$5"
-    local status net info parsed expected mac index report reg ssid
+    local status net info parsed expected mac index report reg ssid group_rekey
     [ "$ap" = wave7-diag-ap0 ] || die 'not the original configured AP'
     [ -d /tmp/wave7-coldboot-ap-configure ] && [ ! -L /tmp/wave7-coldboot-ap-configure ] &&
         [ -d /tmp/wave7-coldboot-ap-attempt ] && [ ! -L /tmp/wave7-coldboot-ap-attempt ] ||
@@ -1463,6 +1463,16 @@ coldboot_ap_active_state() (
     reg=$(iw reg get) || return 1
     printf '%s\n' "$reg" | coldboot_ap_country /dev/stdin "$index" "$country" ||
         die 'active AP country changed'
+    # Read the sealed option for setup and both traffic observations. The
+    # renderer runs only once and cannot report the later AP identities.
+    if group_rekey=$(uci -q get wireless.diag_bss.wpa_group_rekey); then
+        case "$group_rekey" in
+            ''|*[!0-9]*|0*|??????*) die 'invalid AP group rekey interval' ;;
+        esac
+        [ "$group_rekey" -ge 30 ] && [ "$group_rekey" -le 86400 ] ||
+            die 'AP group rekey interval outside range'
+        printf 'wpa_group_rekey=%s\n' "$group_rekey"
+    fi
     coldboot_ap_config_binding || die 'original private AP configuration binding changed during observation'
 )
 coldboot_ap_active_identity() (
