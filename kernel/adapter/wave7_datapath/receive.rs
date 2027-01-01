@@ -158,7 +158,7 @@ pub(crate) fn prepare_live<C: netdev::Transmit<Route = inventory::Activation>, K
     })?;
     prepare_frames(
         activation,
-        core::mem::replace(&mut batch.frames, KVec::new()),
+        core::mem::replace(&mut batch.frames, rx_skb::Deliveries::new()),
         port,
         endpoint,
         publisher,
@@ -169,7 +169,7 @@ pub(crate) fn prepare_live<C: netdev::Transmit<Route = inventory::Activation>, K
 #[inline(never)]
 fn prepare_frames<C: netdev::Transmit<Route = inventory::Activation>>(
     activation: Activation<inventory::Activation>,
-    frames: KVec<rx_skb::Delivery>,
+    frames: rx_skb::Deliveries,
     port: wireless_mac80211::rx_data::Port,
     endpoint: &Arc<netdev::Endpoint<C>>,
     publisher: genl::Publisher,
@@ -178,7 +178,7 @@ fn prepare_frames<C: netdev::Transmit<Route = inventory::Activation>>(
     let mut control = KVec::new();
     let report = endpoint.with_receive(activation, |receive| {
         let mut report = Report::default();
-        for delivery in frames {
+        for delivery in frames.into_frames() {
             if !delivery.allowed(port) {
                 report.rejected += 1;
                 continue;

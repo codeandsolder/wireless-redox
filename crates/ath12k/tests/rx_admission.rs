@@ -1044,6 +1044,17 @@ fn lookup_selects_shared_mlo_pairwise_and_per_link_group_key_scope() -> TestResu
         let lookup = check(rx_admission::lookup(registry, route, metadata))?;
         assert_eq!(lookup.key_scope(), Some(group));
         assert_eq!(lookup.block_ack_domain(), None);
+
+        let metadata = descriptor(0, 10, false, 2, bytes.len(), 6, (true, true))?;
+        let checked_route = self::route(0, metadata, u32::from(MLD_BIT | 9))?;
+        let checked = check(rx_admission::CheckedLookup::new(
+            registry,
+            checked_route,
+            &metadata,
+        ))?;
+        assert!(checked.capture(registry, &tables).is_ok());
+        check(registry.unmap_link(0, BOOT, 12))?;
+        assert!(checked.capture(registry, &tables).is_err());
         Ok(())
     })
 }
