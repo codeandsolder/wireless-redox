@@ -4,10 +4,13 @@
 //! This is diagnostic firmware telemetry. The table reports calculated rate,
 //! CTL, and regulatory limits; it is not an RF measurement or authorization.
 //! Wire fields and event ordering follow the pinned ath12k `wmi.h`/`wmi.c`
-//! implementation. One serialized request must own an assembler at a time:
-//! the firmware response has no echoed request ID or subtype.
+//! implementation and the Acer QSDK slot layout. The compact response has no
+//! echoed request ID, and neither layout echoes the subtype. One request must
+//! own an assembler at a time.
 
-use crate::wmi::{self, Message, MessageId, Tag, Tlvs};
+use core::num::NonZeroU32;
+
+use crate::wmi::{self, Message, MessageId, Tag, Tlv, Tlvs};
 
 /// HALPHY PDEV TX statistics request mask.
 pub const PDEV_TX_STATS_MASK: u32 = 1;
@@ -15,6 +18,7 @@ pub const PDEV_TX_STATS_MASK: u32 = 1;
 pub const STATS_GET: u32 = 1;
 /// Complete WMI request length, including the WMI header.
 pub const QUERY_BYTES: usize = 40;
+const REQUEST_ID: u32 = 0;
 
 /// Firmware TPC table category selected by the request `subid`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,7 +49,7 @@ pub fn query(pdev_id: u32, kind: RequestType) -> [u8; QUERY_BYTES] {
     );
     put_tlv_header(&mut out, 4, Tag::HALPHY_CTRL_PATH_CMD_FIXED_PARAM, 16);
     out[8..12].copy_from_slice(&PDEV_TX_STATS_MASK.to_le_bytes());
-    // request_id at 12..16 intentionally remains zero.
+    out[12..16].copy_from_slice(&REQUEST_ID.to_le_bytes());
     out[16..20].copy_from_slice(&STATS_GET.to_le_bytes());
     out[20..24].copy_from_slice(&(kind as u32).to_le_bytes());
     put_tlv_header(&mut out, 24, Tag::ARRAY_U32, 4);
@@ -70,6 +74,10 @@ pub enum Error {
     Record,
     /// The event includes an unsupported or unrecognized TLV.
     UnknownField(Tag),
+    /// The extended response did not echo the original request ID.
+    WrongRequest,
+    /// The firmware changed the response layout during a request.
+    Layout,
     /// Event PDEV does not match the outstanding request.
     WrongPdev {
         /// PDEV selected by the request owner.
@@ -84,7 +92,7 @@ pub enum Error {
         /// Event count reported by firmware.
         received: u32,
     },
-    /// Terminal flag is not canonical (zero before final, one at final).
+    /// Terminal flag does not match the event count or its layout.
     Terminal,
     /// A response arrived after the terminal event.
     Complete,
@@ -161,20 +169,25 @@ pub struct Report {
 pub struct Assembler {
     pdev_id: u32,
     next_event: u32,
+    layout: Option<Layout>,
     report: Report,
     finished: bool,
 }
 
 impl Assembler {
-    /// Start collecting one request's event sequence for `pdev_id` and type.
+    /// Start collecting one request's event sequence for the raw response
+    /// `pdev_id` and request type.
     ///
-    /// Since firmware does not echo request ID/subid, caller must serialize
-    /// requests per PDEV and discard the assembler on timeout or cancellation.
+    /// The compact response uses a zero-based PDEV, while the QSDK layout
+    /// echoes the PDEV sent in the command. Neither echoes the request subtype,
+    /// so callers must serialize requests and discard the assembler on timeout
+    /// or cancellation.
     #[must_use = "retain the assembler across all events in this PDEV request"]
     pub const fn new(pdev_id: u32, request_type: RequestType) -> Self {
         Self {
             pdev_id,
             next_event: 0,
+            layout: None,
             report: Report {
                 pdev_id,
                 request_type,
@@ -217,7 +230,11 @@ impl Assembler {
         if self.finished {
             return Err(Error::Complete);
         }
-        let segment = Segment::parse(bytes, self.pdev_id, self.next_event)?;
+        let pdev = ReplyPdev {
+            compact: self.pdev_id,
+            qsdk: self.pdev_id,
+        };
+        let (segment, layout) = Segment::parse(bytes, pdev, self.next_event, self.layout)?;
         match segment {
             Segment::Regulatory { config, power } => {
                 copy_i16(
@@ -238,6 +255,7 @@ impl Assembler {
                 self.finished = true;
             }
         }
+        self.layout = Some(layout);
         self.next_event += 1;
         if self.finished {
             Ok(Some(self.report))
@@ -262,6 +280,7 @@ pub struct Summary {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SummaryAssembler {
     next_event: u32,
+    layout: Option<Layout>,
     summary: Option<Summary>,
     cck_rate_power: u8,
 }
@@ -270,6 +289,7 @@ impl SummaryAssembler {
     pub(crate) const fn new() -> Self {
         Self {
             next_event: 0,
+            layout: None,
             summary: None,
             cck_rate_power: 0,
         }
@@ -278,10 +298,15 @@ impl SummaryAssembler {
     pub(crate) fn push(
         &mut self,
         bytes: &[u8],
-        pdev: u32,
+        pdev: NonZeroU32,
         channel_mhz: u32,
     ) -> Result<Option<Summary>, Error> {
-        match Segment::parse(bytes, pdev, self.next_event)? {
+        let pdev = ReplyPdev {
+            compact: pdev.get() - 1,
+            qsdk: pdev.get(),
+        };
+        let (segment, layout) = Segment::parse(bytes, pdev, self.next_event, self.layout)?;
+        match segment {
             Segment::Regulatory { config, power } => {
                 // Pinned debugfs indexes these entries by chain-count minus one.
                 let &[a, b, c, d] = power.first_chunk::<4>().ok_or(Error::Dimensions)?;
@@ -312,9 +337,22 @@ impl SummaryAssembler {
                 return Ok(Some(summary));
             }
         }
+        self.layout = Some(layout);
         self.next_event += 1;
         Ok(None)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Layout {
+    Compact,
+    Qsdk,
+}
+
+#[derive(Clone, Copy)]
+struct ReplyPdev {
+    compact: u32,
+    qsdk: u32,
 }
 
 enum Segment<'a> {
@@ -324,18 +362,129 @@ enum Segment<'a> {
     Ctl { data: &'a [u8], fixed: &'a [u8] },
 }
 
+struct Arrays<'a> {
+    records: Tlvs<'a>,
+    regulatory: Option<Tlvs<'a>>,
+    data: Tlv<'a>,
+}
+
+impl<'a> Arrays<'a> {
+    fn compact(top: wmi::Iter<'a>) -> Result<Self, Error> {
+        let mut fields = top.filter(|record| {
+            !record.value.is_empty()
+                || !matches!(
+                    record.tag,
+                    Tag::ARRAY_STRUCT | Tag::ARRAY_I16 | Tag::ARRAY_BYTE
+                )
+        });
+        let records = fields.next().ok_or(Error::Coverage)?;
+        if records.tag != Tag::ARRAY_STRUCT {
+            return Err(Error::Coverage);
+        }
+        let records = records.nested().map_err(Error::Nested)?;
+        let data = fields.next().ok_or(Error::Coverage)?;
+        if fields.next().is_some() {
+            return Err(Error::Coverage);
+        }
+        Ok(Self {
+            records,
+            regulatory: None,
+            data,
+        })
+    }
+
+    fn qsdk(mut top: wmi::Iter<'a>, event: u32) -> Result<Self, Error> {
+        // The vendor ABI allocates a separate slot for each kind of metadata
+        // and raw table. Only this event's slots can contain data.
+        let slots = [
+            (0, Tag::ARRAY_STRUCT, Some(Tag::TPC_STATS_CONFIG_EVENT)),
+            (0, Tag::ARRAY_STRUCT, Some(Tag::TPC_STATS_REG_PWR_ALLOWED)),
+            (0, Tag::ARRAY_I16, None),
+            (1, Tag::ARRAY_STRUCT, Some(Tag::TPC_STATS_RATES_ARRAY)),
+            (1, Tag::ARRAY_I16, None),
+            (
+                3,
+                Tag::ARRAY_STRUCT,
+                Some(Tag::TPC_STATS_CTL_PWR_TABLE_EVENT),
+            ),
+            (3, Tag::ARRAY_BYTE, None),
+        ];
+        let mut records = None;
+        let mut regulatory = None;
+        let mut data = None;
+        for (stage, tag, nested_tag) in slots {
+            let field = top.next().ok_or(Error::Coverage)?;
+            // Both rate events use the same metadata and value slots.
+            let active = stage == event || (stage == 1 && event == 2);
+            let has_data = !field.value.is_empty();
+            if field.tag != tag || has_data != active {
+                return Err(Error::Coverage);
+            }
+            if !active {
+                continue;
+            }
+            if let Some(tag) = nested_tag {
+                let nested = field.nested().map_err(Error::Nested)?;
+                let mut entries = nested.iter();
+                let only = entries.next().ok_or(Error::Coverage)?;
+                if only.tag != tag || entries.next().is_some() {
+                    return Err(Error::Record);
+                }
+                if tag == Tag::TPC_STATS_REG_PWR_ALLOWED {
+                    regulatory = Some(nested);
+                } else {
+                    records = Some(nested);
+                }
+            } else {
+                data = Some(field);
+            }
+        }
+        if top.next().is_some() {
+            return Err(Error::Coverage);
+        }
+        Ok(Self {
+            records: records.ok_or(Error::Coverage)?,
+            regulatory,
+            data: data.ok_or(Error::Coverage)?,
+        })
+    }
+}
+
 impl<'a> Segment<'a> {
-    fn parse(bytes: &'a [u8], pdev: u32, expected: u32) -> Result<Self, Error> {
+    fn parse(
+        bytes: &'a [u8],
+        pdev: ReplyPdev,
+        expected: u32,
+        layout: Option<Layout>,
+    ) -> Result<(Self, Layout), Error> {
         let message = Message::parse(bytes).map_err(Error::Wire)?;
         if message.header.id != MessageId::HALPHY_CTRL_PATH_STATS {
             return Err(Error::WrongMessage);
         }
         let mut top = message.tlvs.iter();
         let fixed = top.next().ok_or(Error::Record)?;
-        if fixed.tag != Tag::HALPHY_CTRL_PATH_EVENT_FIXED_PARAM || fixed.value.len() != 12 {
+        if fixed.tag != Tag::HALPHY_CTRL_PATH_EVENT_FIXED_PARAM {
             return Err(Error::Record);
         }
-        let received = u32_at(fixed.value, 0)?;
+        // QSDK uses the first fixed word for request ID and the fourth for
+        // PDEV. The compact layout instead puts PDEV in the first word.
+        let received_layout = match fixed.value.len() {
+            12 => Layout::Compact,
+            16 => Layout::Qsdk,
+            _ => return Err(Error::Record),
+        };
+        if layout.is_some_and(|layout| layout != received_layout) {
+            return Err(Error::Layout);
+        }
+        let qsdk = received_layout == Layout::Qsdk;
+        let (received, pdev) = if qsdk {
+            if u32_at(fixed.value, 0)? != REQUEST_ID {
+                return Err(Error::WrongRequest);
+            }
+            (u32_at(fixed.value, 12)?, pdev.qsdk)
+        } else {
+            (u32_at(fixed.value, 0)?, pdev.compact)
+        };
         if received != pdev {
             return Err(Error::WrongPdev {
                 expected: pdev,
@@ -350,52 +499,47 @@ impl<'a> Segment<'a> {
                 received: event,
             });
         }
-        if terminal != u32::from(event == 3) {
+        if (terminal != 0) != (event == 3) || (!qsdk && terminal > 1) {
             return Err(Error::Terminal);
         }
 
-        // Firmware can emit empty companion array TLVs in any event.
-        let mut fields = top.filter(|record| {
-            !record.value.is_empty()
-                || !matches!(
-                    record.tag,
-                    Tag::ARRAY_STRUCT | Tag::ARRAY_I16 | Tag::ARRAY_BYTE
-                )
-        });
-        let records = fields.next().ok_or(Error::Coverage)?;
-        if records.tag != Tag::ARRAY_STRUCT {
-            return Err(Error::Coverage);
-        }
-        let nested = Tlvs::parse(records.value).map_err(Error::Nested)?;
+        let arrays = if qsdk {
+            Arrays::qsdk(top, event)?
+        } else {
+            Arrays::compact(top)?
+        };
         let (raw_tag, expected_bytes, config, ctl_fixed) = match event {
             0 => {
-                let (config, bytes) = parse_first(nested)?;
+                let records = arrays
+                    .records
+                    .iter()
+                    .chain(arrays.regulatory.into_iter().flat_map(Tlvs::iter));
+                let (config, bytes) = parse_first(records, if qsdk { 52 } else { 48 })?;
                 (Tag::ARRAY_I16, bytes, Some(config), &[][..])
             }
             1 | 2 => (
                 Tag::ARRAY_I16,
-                parse_rate(nested, event - 1)?,
+                parse_rate(arrays.records, event - 1)?,
                 None,
                 &[][..],
             ),
             3 => {
-                let (fixed, bytes) = parse_ctl(nested)?;
+                let (fixed, bytes) = parse_ctl(arrays.records)?;
                 (Tag::ARRAY_BYTE, bytes, None, fixed)
             }
             _ => return Err(Error::Coverage),
         };
-        let data = fields.next().ok_or(Error::Coverage)?;
+        let data = arrays.data;
         // Use the metadata's logical length. TLV alignment bytes carry no values.
         if data.tag != raw_tag
             || data.value.len() < expected_bytes
             || (data.value.len() != expected_bytes
                 && data.value.len() != expected_bytes.next_multiple_of(4))
-            || fields.next().is_some()
         {
             return Err(Error::Coverage);
         }
         let data = &data.value[..expected_bytes];
-        Ok(match config {
+        let segment = match config {
             Some(config) => Self::Regulatory {
                 config,
                 power: data,
@@ -406,17 +550,21 @@ impl<'a> Segment<'a> {
                 data,
                 fixed: ctl_fixed,
             },
-        })
+        };
+        Ok((segment, received_layout))
     }
 }
 
-fn parse_first(records: Tlvs<'_>) -> Result<(Config, usize), Error> {
+fn parse_first<'a>(
+    records: impl Iterator<Item = Tlv<'a>>,
+    config_len: usize,
+) -> Result<(Config, usize), Error> {
     let mut config = None;
     let mut reg = None;
-    for item in records.iter() {
+    for item in records {
         match item.tag {
             Tag::TPC_STATS_CONFIG_EVENT => {
-                if config.is_some() || item.value.len() != 48 {
+                if config.is_some() || item.value.len() != config_len {
                     return Err(Error::Record);
                 }
                 config = Some(parse_config(item.value)?);

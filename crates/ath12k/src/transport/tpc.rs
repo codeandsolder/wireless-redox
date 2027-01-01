@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! A single diagnostic SU sample from the original AP and WMI command lane.
 
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use super::{CommandFrame, Error, Purpose, Reservation, Transport, VifTarget};
 use crate::{
@@ -29,6 +29,7 @@ pub enum TpcSample {
 pub(super) struct Route {
     target: VifTarget,
     endpoint: Endpoint,
+    pdev: NonZeroU32,
     program: NonZeroU64,
     channel_mhz: u32,
 }
@@ -80,14 +81,13 @@ impl Transport {
             return Err(vdev::Error::WrongPhase.into());
         }
         let profile = self.vdevs.started(target)?.ok_or(vdev::Error::WrongPhase)?;
-        // The observed IPQ5332 firmware uses one-based command PDEV IDs
-        // and zero-based event PDEV IDs, as in pinned ath12k.
         if ready.plan().chip() != Chip::Ipq5332
             || !(2400..=2500).contains(&profile.channel.primary_mhz)
         {
             return Ok(None);
         }
-        if profile.streams.tx != 2 || target.radio.firmware_pdev == 0 {
+        let pdev = NonZeroU32::new(target.radio.firmware_pdev).ok_or(Error::InvalidReservation)?;
+        if profile.streams.tx != 2 {
             return Err(Error::InvalidReservation);
         }
         let program = self
@@ -98,6 +98,7 @@ impl Transport {
         Ok(Some(Route {
             target,
             endpoint: ready.plan().endpoint(),
+            pdev,
             program: program.serial,
             channel_mhz: profile.channel.center_mhz,
         }))
@@ -119,7 +120,7 @@ impl Transport {
         let Some(route) = self.tpc_route(target)? else {
             return Ok(None);
         };
-        let payload = wmi_tpc::query(target.radio.firmware_pdev, wmi_tpc::RequestType::Su);
+        let payload = wmi_tpc::query(route.pdev.get(), wmi_tpc::RequestType::Su);
         let mut reservation = self.reserve(route.endpoint, payload.len())?;
         reservation.purpose = Purpose::Tpc;
         self.tpc = Sample::Prepared(route, self.vdev_revision);
@@ -162,11 +163,7 @@ impl Transport {
             return Ok(());
         }
         self.tpc = if self.tpc_route(route.target).ok().flatten() == Some(route) {
-            match assembler.push(
-                frame.payload,
-                route.target.radio.firmware_pdev - 1,
-                route.channel_mhz,
-            ) {
+            match assembler.push(frame.payload, route.pdev, route.channel_mhz) {
                 Ok(Some(summary)) => Sample::Ready(route, summary),
                 Ok(None) => Sample::Waiting(route, assembler),
                 Err(_) => Sample::Invalid,
@@ -178,7 +175,7 @@ impl Transport {
     }
 
     /// Collect the completed sample or time out the published diagnostic.
-    /// The original response has no request ID, so a boot never retries it.
+    /// The compact response has no request ID, so a boot never retries it.
     #[must_use = "publish or report the result of the original observational sample"]
     pub fn finish_ap_tpc(&mut self) -> Option<TpcSample> {
         let read = match self.tpc {

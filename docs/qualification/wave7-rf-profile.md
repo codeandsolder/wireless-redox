@@ -207,6 +207,23 @@ response against the signed database and stock reference admitted the
 14 dBm test ceiling for both HT20 and HE20 on channel 1. This describes
 the programmed limits. It does not measure antenna output.
 
+## Integrated HT20 TPC replay
+
+A live native AP in Poland on 2412 MHz with a 14 dBm cap produced four
+single-user HALPHY events. Offline replay through the WMI transport used
+a matching HT20 AP fixture with a PDEV limit of 28 half-dBm units.
+The QSDK replies echoed request ID 0 and PDEV 1, matching the query.
+The compact Linux layout uses a zero-based PDEV in the reply.
+
+The replay and stock reference agreed on domain 55, 2412 MHz, two TX
+chains and 40 from `twice_max_reg_power / 2`. Native `power_limit` was
+56 quarter-dBm versus stock 80, and the CCK `0x100` targets were
+56/44 quarter-dBm versus stock 80/68. Native `rate_max` was 481,
+matching the 252 and 229 entries in its two rate tables. The stock
+debugfs formatter enumerated 588 rates on the host. These observations
+describe firmware power targets and do not establish conducted or
+radiated output.
+
 ## Runtime admission
 
 The board record alone cannot enable transmission. The signed regdb,

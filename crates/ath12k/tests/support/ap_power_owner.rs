@@ -260,6 +260,56 @@ fn receive_tpc(
     Ok(())
 }
 
+fn receive_qsdk_tpc_first(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    pdev: u32,
+) -> Result<(), String> {
+    let config = wmi_fixture::record(
+        Tag::TPC_STATS_CONFIG_EVENT,
+        &[55, 2412, 6, 0, 80, 0, 56, 400, 2, 0, 0, 0, 2],
+    )?;
+    let regulatory = wmi_fixture::record(Tag::TPC_STATS_REG_PWR_ALLOWED, &[0, 4, 2, 1, 1, 1])?;
+    let event = wmi_fixture::event(
+        MessageId::HALPHY_CTRL_PATH_STATS,
+        &[
+            wmi_fixture::record(Tag::HALPHY_CTRL_PATH_EVENT_FIXED_PARAM, &[0, 0, 0, pdev])?,
+            wmi_fixture::tlv(Tag::ARRAY_STRUCT, &config)?,
+            wmi_fixture::tlv(Tag::ARRAY_STRUCT, &regulatory)?,
+            wmi_fixture::tlv(Tag::ARRAY_I16, &[54, 0, 40, 0])?,
+            wmi_fixture::tlv(Tag::ARRAY_STRUCT, &[])?,
+            wmi_fixture::tlv(Tag::ARRAY_I16, &[])?,
+            wmi_fixture::tlv(Tag::ARRAY_STRUCT, &[])?,
+            wmi_fixture::tlv(Tag::ARRAY_BYTE, &[])?,
+        ],
+    );
+    let frame = wmi_fixture::htc_event(endpoint, &event)?;
+    check(transport.receive(PIPE.boot, 2, &frame, None))?;
+    Ok(())
+}
+
+#[test]
+fn tpc_qsdk_echoes_the_command_pdev_and_cannot_switch_layout() -> Result<(), String> {
+    for (echo_command_pdev, switch_layout, expected) in [
+        (true, false, TpcSample::Timeout),
+        (false, false, TpcSample::InvalidReport),
+        (true, true, TpcSample::InvalidReport),
+    ] {
+        let (mut transport, endpoint, ap) = live_integrated_ap()?;
+        let query = check(transport.prepare_ap_tpc(ap))?.ok_or("TPC query")?;
+        let pdev = u32::from_le_bytes(check(query.bytes()[36..40].try_into())?);
+        assert_eq!(pdev, ap.radio.firmware_pdev);
+        check(transport.published(query.into_reservation(), None))?;
+        let raw = if echo_command_pdev { pdev } else { pdev - 1 };
+        receive_qsdk_tpc_first(&mut transport, endpoint, raw)?;
+        if switch_layout {
+            receive_tpc(&mut transport, endpoint, pdev - 1, 1)?;
+        }
+        assert_eq!(transport.finish_ap_tpc(), Some(expected));
+    }
+    Ok(())
+}
+
 #[test]
 fn tpc_summary_consumes_only_a_complete_original_ce_request() -> Result<(), String> {
     let (mut transport, endpoint, ap) = live_integrated_ap()?;
