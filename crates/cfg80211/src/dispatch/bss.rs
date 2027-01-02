@@ -537,6 +537,30 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         owner: T,
         metadata: Metadata,
     ) -> core::result::Result<Update<T>, (Error, T)> {
+        self.inform_for(None, owner, metadata)
+    }
+
+    /// Record a live advertisement on the selected association's held BSS.
+    /// A delayed management frame cannot create a record or update a different
+    /// SSID on the same radio. Retain the actual new frame and its receive time.
+    ///
+    /// # Errors
+    /// As for [`Self::inform`], or the held record no longer matches.
+    pub fn inform_held(
+        &mut self,
+        id: Id,
+        owner: T,
+        metadata: Metadata,
+    ) -> core::result::Result<Update<T>, (Error, T)> {
+        self.inform_for(Some(id), owner, metadata)
+    }
+
+    fn inform_for(
+        &mut self,
+        held: Option<Id>,
+        owner: T,
+        metadata: Metadata,
+    ) -> core::result::Result<Update<T>, (Error, T)> {
         if self.closed {
             return Err((Error::NO_DEVICE, owner));
         }
@@ -567,14 +591,25 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
                 interval_tu: parsed.interval_tu,
             },
         };
-        let result = self.admit(
-            key,
-            Frame {
-                owner,
-                metadata,
-                origin: FrameOrigin::Direct { revision, refs: 0 },
-            },
-        )?;
+        let frame = Frame {
+            owner,
+            metadata,
+            origin: FrameOrigin::Direct { revision, refs: 0 },
+        };
+        let result = if let Some(id) = held {
+            let Some(index) = self.find(id).filter(|&index| {
+                self.slots.as_ref()[index].0.as_ref().is_some_and(|entry| {
+                    entry.holds != 0
+                        && entry.same_radio(key.bssid, metadata.frequency_khz)
+                        && entry.name == key.name
+                })
+            }) else {
+                return Err((Error::NO_ENTRY, frame.owner));
+            };
+            self.replace_frame(index, key, frame)?
+        } else {
+            self.admit(key, frame)?
+        };
         self.counters.revision = revision.get();
         Ok(result)
     }

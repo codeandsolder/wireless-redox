@@ -101,6 +101,15 @@ pub(crate) struct Routed {
 }
 
 impl Routed {
+    pub(crate) fn beacon(&self) -> bool {
+        self.accepted.header.control.subtype() == 8
+    }
+
+    pub(crate) fn reception(&self) -> (&wireless_mt7925::mac_rx::Metadata, u64, u64) {
+        let (metadata, boot_ns) = self.packet.reception();
+        (metadata, self.packet.seen_ms(), boot_ns)
+    }
+
     pub(crate) const fn interface(&self) -> InterfaceId {
         self.accepted.route.interface
     }

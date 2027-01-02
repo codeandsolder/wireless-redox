@@ -602,16 +602,7 @@ impl Observation {
         {
             return Err(EINVAL);
         }
-        let phy = metadata.phy.ok_or(EINVAL)?;
-        let rcpi = phy
-            .rcpi
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(index, value)| self.antennas & (1 << index) != 0 && *value <= 220)
-            .map(|(_, value)| value)
-            .max()
-            .ok_or(EINVAL)?;
+        let (signal, chain_dbm) = received_power(metadata, self.antennas).ok_or(EINVAL)?;
         if frame.plan().len() > max_bytes {
             return Err(ENOSPC);
         }
@@ -624,22 +615,31 @@ impl Observation {
             revision: self.revision,
             native: self.native,
             channel: metadata.channel,
-            signal: (i32::from(rcpi) - 220) * 50,
+            signal,
             seen_ms: monotonic_ms(),
             boottime_ns: {
                 use kernel::time::{BootTime, ClockSource};
                 BootTime::ktime_get() as u64
             },
-            chain_dbm: core::array::from_fn(|i| {
-                let rcpi = *phy.rcpi.get(i)?;
-                if self.antennas & (1 << i) == 0 || rcpi > 220 {
-                    return None;
-                }
-                i8::try_from((i16::from(rcpi) - 220).div_euclid(2)).ok()
-            }),
+            chain_dbm,
             bytes,
         })
     }
+}
+
+/// Use the same enabled chains and half-dB conversion for scan and live RX.
+pub(crate) fn received_power(
+    metadata: &wireless_mt7925::mac_rx::Metadata,
+    antennas: u8,
+) -> Option<(i32, [Option<i8>; 8])> {
+    let phy = metadata.phy?;
+    let samples = |index: usize| {
+        let value = *phy.rcpi.get(index)?;
+        (antennas & (1 << index) != 0 && value <= 220).then_some(i16::from(value) - 220)
+    };
+    let best = (0..phy.rcpi.len()).filter_map(samples).max()?;
+    let chains = core::array::from_fn(|i| i8::try_from(samples(i)?.div_euclid(2)).ok());
+    Some((i32::from(best) * 50, chains))
 }
 
 /// A copied management observation, not an ordinary RX data owner.
