@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Native recipient Block Ack control on the original authenticated
+//! Native Block Ack control on the original authenticated
 //! management frame, shared station and actual firmware/reorder owner.
 //! Response preparation is separate from the physical action TX owner;
 //! a success response exists only after the actual MCU setup joined.
@@ -14,7 +14,9 @@ use wireless_ieee80211::{
 use wireless_mac80211::{
     mlme::{self, topology::LINK_COUNT},
     pmf,
+    runtime::tx::ba::Work,
     rx_ba::{self, Agreement, Capabilities, Decision},
+    tx_ba::{Effect, SessionId},
 };
 use wireless_mt7925::{control::BaLink, rx_dispatch::peer::LaneTicket};
 
@@ -40,6 +42,25 @@ pub(crate) struct ActionTx {
 }
 
 impl ActionTx {
+    pub(crate) fn originator(route: NoticeRoute, protected: bool, work: Work) -> DResult<Self> {
+        let mut bytes = [0; 16];
+        let (body, guard) = match work {
+            Work::Native(Effect::SendRequest(id, request)) => {
+                (request.write_body(&mut bytes), Guard::Request(id))
+            }
+            Work::SendDelba(id, delete) => (delete.write_body(&mut bytes), Guard::Delete(id)),
+            _ => return Err(dispatch::Error::PROTOCOL),
+        };
+        let len = body.map_err(|_| dispatch::Error::PROTOCOL)?.len();
+        Ok(Self {
+            route,
+            protected,
+            bytes,
+            len,
+            guard,
+        })
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
@@ -72,6 +93,8 @@ pub(crate) enum Guard {
     None,
     Active(LaneTicket),
     Retired(LaneTicket),
+    Request(SessionId),
+    Delete(SessionId),
 }
 
 /// Original timer event from the native reorder owner. A serial exhaustion
@@ -86,6 +109,7 @@ pub(crate) struct Inactive {
 #[must_use = "execute the response or account for the original action"]
 pub(crate) enum Outcome {
     Reply(ActionTx),
+    Originator,
     Deleted,
     Ignored,
 }
@@ -215,7 +239,7 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
     /// actual local/peer intersection from the acknowledged association
     /// under the original Port/producer/Core ordering.
     #[inline(never)]
-    pub(crate) fn receive_rx_ba<P: Frontend>(
+    pub(crate) fn receive_ba<P: Frontend>(
         &self,
         port: &Port<P>,
         routed: Routed,
@@ -230,17 +254,18 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
                 }
                 let action =
                     Action::parse_body(frame.body).map_err(|_| dispatch::Error::PROTOCOL)?;
-                let tid = match action {
-                    Action::AddRequest(request) => request.parameters.tid(),
-                    Action::Delete(delete) if delete.parameters.initiator() => {
-                        delete.parameters.tid()
-                    }
-                    // Originator-side BA has a different shared session owner.
-                    _ => return Err(dispatch::Error::UNSUPPORTED),
-                };
                 let links = KVVec::with_capacity(LINK_COUNT, GFP_KERNEL)
                     .map_err(|error| errno(error.into()))?;
                 port.with_live(|live| {
+                    let tid = match action {
+                        Action::AddRequest(request) => request.parameters.tid(),
+                        Action::Delete(delete) if delete.parameters.initiator() => {
+                            delete.parameters.tid()
+                        }
+                        Action::AddResponse(_) | Action::Delete(_) => {
+                            return self.originator::<P>(&live, route, &frame, links);
+                        }
+                    };
                     let target = self.ba_target::<P>(&live, route, &frame, tid, links)?;
                     match action {
                         Action::AddRequest(request) => self.add::<P>(&live, route, request, target),
@@ -251,6 +276,30 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
                 .map_err(errno)?
             })
             .map_err(errno)?
+    }
+
+    #[inline(never)]
+    fn originator<P: Frontend>(
+        &self,
+        live: &Live<'_, P>,
+        route: NoticeRoute,
+        frame: &pmf::Admitted<'_>,
+        mut links: KVVec<BaLink>,
+    ) -> DResult<Outcome> {
+        live.association.with_producer(|producer| {
+            producer
+                .check_action(route.binding.source(), frame.proof.as_ref())
+                .map_err(errno)?;
+            self.core.live(self.wiphy, |frontend, registry| {
+                let data = (self.project)(frontend)?;
+                let (_, protected, _) = data.ba_target(registry, route, &mut links)?;
+                if protected && frame.proof.is_none() {
+                    return Err(dispatch::Error::PERMISSION);
+                }
+                data.receive_tx_ba(route, frame, crate::mt7925::monotonic_ms())?;
+                Ok(Outcome::Originator)
+            })?
+        })
     }
 
     #[inline(never)]

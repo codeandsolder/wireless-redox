@@ -115,6 +115,7 @@ fn legacy_rates_and_basic_membership_are_band_relative() -> Result<(), Error> {
     assert_eq!(phy.modes(), [6, 0]);
     assert!(!phy.qos());
     assert_eq!(phy.receive_ba(true).mode, None);
+    assert!(phy.transmit_ba().is_none());
     let five = local(Band::Ghz5, Width::Mhz20, 1, Modes::ALL)?;
     let phy = InitialPhy::from_bss(five, &[1, 4, 0x8c, 18, 0xb0, 108])?;
     assert_eq!(phy.peer().basic_rates, 0x11);
@@ -150,6 +151,10 @@ fn negotiated_ht_vht_directions_and_firmware_records() -> Result<(), Error> {
         Some(wireless_mac80211::rx_ba::AggregationMode::HtOrS1g)
     );
     assert_eq!(ba.max_window.get(), 64);
+    let tx = phy.transmit_ba().ok_or(Error::Geometry)?;
+    assert_eq!(tx.owner, wireless_mac80211::tx_ba::Owner::Host);
+    assert_eq!(tx.advertised_window(), 64);
+    assert!(!tx.amsdu);
     assert!(ba.receive_amsdu && ba.admit && !ba.delayed_policy);
     assert_eq!(phy.peer().ampdu_exponent, 6);
     assert_eq!(phy.peer().ampdu_density, 4);
@@ -195,6 +200,8 @@ fn six_ghz_he_eht_intersection_and_truncated_optional_maps() -> Result<(), Error
         Some(wireless_mac80211::rx_ba::AggregationMode::Eht)
     );
     assert_eq!(ba.max_window.get(), 1024);
+    let tx = phy.transmit_ba().ok_or(Error::Geometry)?;
+    assert_eq!(tx.advertised_window(), 1024);
     assert!(!ba.admit);
     let he_only = local(
         Band::Ghz6,
@@ -202,7 +209,10 @@ fn six_ghz_he_eht_intersection_and_truncated_optional_maps() -> Result<(), Error
         2,
         Modes::LEGACY.with(wireless_mt7925::profile::Mode::He),
     )?;
-    let ba = InitialPhy::from_bss(he_only, &ies)?.receive_ba(true);
+    let he_phy = InitialPhy::from_bss(he_only, &ies)?;
+    let ba = he_phy.receive_ba(true);
+    let tx = he_phy.transmit_ba().ok_or(Error::Geometry)?;
+    assert_eq!(tx.advertised_window(), 256);
     assert_eq!(ba.mode, Some(wireless_mac80211::rx_ba::AggregationMode::He));
     assert_eq!(ba.max_window.get(), 256);
     assert_eq!(phy.peer().ampdu_exponent, 7);

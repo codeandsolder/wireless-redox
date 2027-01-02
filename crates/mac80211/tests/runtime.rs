@@ -975,6 +975,62 @@ mod aggregation {
     }
 
     #[test]
+    fn deferred_addba_keeps_first_data_queued_and_leaves_eapol_runnable() -> Test {
+        use runtime::ba::SequenceEvidence;
+
+        let (mut radio, peer, sta, data) = opened()?;
+        let control = check(radio.add_queue(
+            &peer,
+            &sta,
+            0,
+            Traffic::ControlPort(Some(Tid::NETWORK_CONTROL)),
+        ))?;
+        let domain = check(radio.register_ba(data, caps(Owner::Host)?))?;
+        let BaWork::Native(BaEffect::FenceStart(id)) =
+            check(radio.begin_ba(&peer, &sta, data, 0, 10))?
+        else {
+            return Err("start fence".into());
+        };
+        let first = SequenceEvidence::Device(Sequence::new(0));
+        assert_eq!(
+            check(radio.ba_event(domain, Event::StartFenced(id, first), 10))?,
+            BaWork::Native(BaEffect::StartDriver(id, Sequence::new(0)))
+        );
+        assert_eq!(
+            check(radio.ba_event(
+                domain,
+                Event::DriverStarted(id, StartResult::DelayRequest, first),
+                10,
+            ))?,
+            BaWork::Native(BaEffect::None)
+        );
+        check(enqueue(&mut radio, &peer, &sta, data, packet(0x800)))?;
+        check(enqueue(&mut radio, &peer, &sta, control, packet(0x888e)))?;
+        assert!(next(&mut radio, Ac::BestEffort).is_err());
+        assert_eq!(next(&mut radio, Ac::Voice)?, control.queue());
+        check(radio.return_queue(control.queue(), 11000))?;
+
+        // Closing the peer before the first request must never send a
+        // DELBA or allow a late readiness notification to open the queue.
+        assert_eq!(
+            check(radio.ba_event(domain, Event::Stop(BaStop::Destroy), 12))?,
+            BaWork::Native(BaEffect::FenceStop(id))
+        );
+        assert_eq!(
+            check(radio.ba_event(domain, Event::StopFenced(id), 13))?,
+            BaWork::Native(BaEffect::StopDriver(id, StopMode::Flush))
+        );
+        assert_eq!(
+            check(radio.ba_event(domain, Event::DriverStopped(id, StopMode::Flush), 14))?,
+            BaWork::Native(BaEffect::Closed)
+        );
+        assert!(radio.ba_event(domain, Event::DriverReady(id), 15).is_err());
+        assert_eq!(radio.aggregation(data), Ok(TxDisposition::Closed));
+        assert_eq!(radio.ba_pending_delba(domain), Ok(None));
+        Ok(())
+    }
+
+    #[test]
     fn ba_gate_joins_selected_and_staged_owners_and_holds_late_control_queue() -> Test {
         let (mut radio, peer, sta, data) = opened()?;
         let domain = check(radio.register_ba(data, caps(Owner::Host)?))?;

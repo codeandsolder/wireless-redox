@@ -523,9 +523,43 @@ impl InitialPhy {
     /// determines the effective per-peer limit.
     #[must_use = "negotiate only actual receiver capabilities"]
     pub const fn receive_ba(&self, admit: bool) -> wireless_mac80211::rx_ba::Capabilities {
+        let (mode, window) = self.aggregation();
+        wireless_mac80211::rx_ba::Capabilities {
+            mode,
+            max_window: window,
+            admit,
+            delayed_policy: false,
+            encoding: wireless_ieee80211::block_ack::Encoding::Normal,
+            receive_amsdu: mode.is_some(),
+        }
+    }
+
+    /// Originator limits for the negotiated PHY. MT7925 packs MPDUs in
+    /// firmware after the host negotiates and programs a BA agreement.
+    /// Keep A-MSDU off until a peer-specific size is programmed as well.
+    #[must_use = "only negotiate aggregation with a capable QoS peer"]
+    pub fn transmit_ba(&self) -> Option<wireless_mac80211::tx_ba::Capabilities> {
+        use wireless_mac80211::tx_ba::{Capabilities, Owner};
+        let (mode, max_subframes) = self.aggregation();
+        self.qos.then_some(Capabilities {
+            owner: Owner::Host,
+            mode: mode?,
+            max_subframes,
+            strict: true,
+            amsdu: false,
+            encoding: wireless_ieee80211::block_ack::Encoding::Normal,
+        })
+    }
+
+    const fn aggregation(
+        &self,
+    ) -> (
+        Option<wireless_mac80211::rx_ba::AggregationMode>,
+        core::num::NonZeroU16,
+    ) {
         use core::num::NonZeroU16;
-        use wireless_mac80211::rx_ba::{AggregationMode as Mode, Capabilities};
-        let (mode, window) = if self.eht.is_some() {
+        use wireless_mac80211::rx_ba::AggregationMode as Mode;
+        if self.eht.is_some() {
             (Some(Mode::Eht), NonZeroU16::MIN.saturating_add(1023))
         } else if self.he.is_some() {
             (Some(Mode::He), NonZeroU16::MIN.saturating_add(255))
@@ -533,14 +567,6 @@ impl InitialPhy {
             (Some(Mode::HtOrS1g), NonZeroU16::MIN.saturating_add(63))
         } else {
             (None, NonZeroU16::MIN)
-        };
-        Capabilities {
-            mode,
-            max_window: window,
-            admit,
-            delayed_policy: false,
-            encoding: wireless_ieee80211::block_ack::Encoding::Normal,
-            receive_amsdu: mode.is_some(),
         }
     }
 

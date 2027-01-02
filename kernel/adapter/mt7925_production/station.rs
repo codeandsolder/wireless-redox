@@ -103,6 +103,9 @@ pub(crate) struct PortRequest {
     pub(crate) open: bool,
 }
 
+#[path = "originator.rs"]
+pub(crate) mod originator;
+
 type TxPeer = Peer<HardwareKeys>;
 type Queues = LinkQueues<Arena<Option<Route>>>;
 
@@ -347,10 +350,13 @@ pub(crate) struct StationOwner {
     pub(crate) association_ies: Option<KVVec<u8>>,
     mlme_inflight: Option<MlmeNotice>,
     peer: Option<TxPeer>,
+    originator: Option<originator::Originator>,
+    pub(crate) port_opened_at: Option<u64>,
     station_revision: u64,
     links: Arena<Option<LinkOwner>>,
     management: Arena<Option<management_rx::Binding>>,
     management_tx: management_tx::Slot,
+    ba_replies: Arena<Option<ba::ActionTx>>,
     pub(crate) management_effect: Option<mlme::Effect>,
     pmf_notices: pmf::NoticeGate,
     pmf_inflight: Option<NoticeRoute>,
@@ -437,10 +443,13 @@ impl StationOwner {
             association_ies: None,
             mlme_inflight: None,
             peer: None,
+            originator: None,
+            port_opened_at: None,
             station_revision: 0,
             links: Arena::allocate(LINK_COUNT, || None)?,
             management: Arena::allocate(LINK_COUNT, || None)?,
             management_tx: management_tx::Slot::default(),
+            ba_replies: Arena::allocate(16, || None)?,
             management_effect: None,
             pmf_notices: pmf::NoticeGate::new(),
             pmf_inflight: None,
@@ -908,6 +917,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 }
             }
             closed_data |= was_open && owner.data_drain == DataDrain::Pending;
+            if let Err(error) = owner.ba_deadlines(&self.radio, &mut pass, now) {
+                pass.failure.get_or_insert(error);
+            }
             if owner.management_effect.is_some() {
                 pass.effects |= Self::management_effect_ready(owner);
                 continue;
@@ -2062,6 +2074,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         {
             return Err(dispatch::Error::PROTOCOL);
         }
+        self.station_mut(reply.route.interface)?
+            .check_ba_action(reply.guard())?;
         self.reserve_associated_action(
             registry,
             reply.route,
@@ -2642,6 +2656,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         owner.key_pending = None;
         let view = registry.terminal_interface(owner.net.id(), owner.id)?;
         self.wake_terminal_capacity();
+        self.wake_deadline();
         Ok(view)
     }
 
@@ -3890,6 +3905,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(pending);
         }
         let observation = pending.observation();
+        let activity = pending.ba_activity();
         let TerminalPacket {
             packet,
             terminal,
@@ -3899,6 +3915,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .retire(&mut self.radio, clock.us)
             .map_err(|error| error.pending)?;
         self.wake_terminal_capacity();
+        if let Some(disposition) = activity {
+            self.tx_ba_activity(route, disposition, clock.ms);
+        }
         if let Some(observation) = observation {
             self.observe_txs(observation, clock);
         }
@@ -3914,6 +3933,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         for owner in self.stations.iter_mut().flatten() {
             wake |= core::mem::take(&mut owner.terminal_wait_capacity);
             wake |= core::mem::take(&mut owner.retirement_wait);
+            wake |= owner.wake_ba_fence();
         }
         if wake {
             self.wake_deadline();
@@ -4305,6 +4325,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         management: bool,
     ) -> dispatch::Result<()> {
         owner.activation.close();
+        for reply in owner.ba_replies.iter_mut() {
+            *reply = None;
+        }
         let mut failure = None;
         if management {
             for binding in owner.management.iter_mut() {
@@ -4449,6 +4472,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .map_err(station::mac_error)?;
         owner.station_revision = owner.station_revision.saturating_add(1);
         owner.qos_map = None;
+        owner.originator = None;
+        owner.port_opened_at = None;
         Ok(())
     }
 
@@ -4552,11 +4577,13 @@ where
         packet: CpuPacket,
         clock: Clock,
     ) -> core::result::Result<(), station::Rejected<CpuPacket>> {
-        let result = (|| {
-            if self.faulted.is_some() {
-                return Err(dispatch::Error::BUSY);
-            }
-            let owner = Self::find(&self.stations, activation.endpoint())?;
+        if self.faulted.is_some() {
+            return Err(station::Rejected {
+                reason: dispatch::Error::BUSY,
+                packet,
+            });
+        }
+        let result = Self::find_mut(&mut self.stations, activation.endpoint()).and_then(|owner| {
             if owner.activation.active() != Some(activation) {
                 return Err(dispatch::Error::STALE);
             }
@@ -4565,8 +4592,14 @@ where
                 .ok_or(dispatch::Error::PROTOCOL)?
                 .protocol;
             let route = owner.route(protocol, packet.priority(), None)?;
+            if owner.originator.is_none()
+                && owner.start_tx_ba(&mut self.radio, route, clock.ms)?
+                && let Some(wake) = &self.deadline_wake
+            {
+                wake.kick();
+            }
             Ok((route, owner.resolve(route)?))
-        })();
+        });
         let (route, link) = match result {
             Ok(value) => value,
             Err(reason) => return Err(station::Rejected { reason, packet }),
@@ -4674,6 +4707,7 @@ where
         });
         if !matches!(joined, Joined::Fault) {
             self.wake_credit();
+            self.wake_terminal_capacity();
         }
         match joined {
             Joined::Release(completed) => Ok(Some(completed.packet.packet)),

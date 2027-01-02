@@ -15,7 +15,7 @@ use crate::{
     production_core::Core,
     production_station::{
         ManagementContext, PortRequest, PrivatePeer, TerminalConnection, TerminationProgress,
-        management_tx_error,
+        management_tx_error, originator,
     },
     streaming::CpuPacket,
 };
@@ -1674,6 +1674,16 @@ where
         // The original terminal worker owns closed CPU FIFO retirement.
         // Its final empty transition wakes this retained drain effect.
         let result = self.port.with_live(|mut live| {
+            let disable = self.core.terminal(self.wiphy, |frontend, _| {
+                (self.project)(frontend)?.data.flush_tx_ba(
+                    self.interface,
+                    peer,
+                    crate::mt7925::monotonic_ms(),
+                )
+            })??;
+            if let Some(command) = disable {
+                self.program_tx_ba(&mut live, command)?;
+            }
             let notice = self.core.terminal(self.wiphy, |frontend, _| {
                 let device = (self.project)(frontend)?;
                 if !device.data.retire_shared_for_drain(self.interface, ticket, peer)? {
@@ -2518,6 +2528,7 @@ where
                 return Err(error);
             }
         };
+        device.data.station_mut(self.interface)?.port_opened_at = request.open.then_some(now);
         if let Err(error) = device.data.retain_management_effect(self.interface, effect) {
             *fault = true;
             return Err(error);
@@ -2575,6 +2586,96 @@ where
     /// association, retaining its exact notification or failure effect.
     pub(crate) fn request_port(&self, request: PortRequest) -> DResult<()> {
         self.run_data_transition(Err(request)).map(|_| ())
+    }
+
+    /// Run one originating BA effect on the existing management executor.
+    /// Port serializes firmware operations, and Core is released before
+    /// entering either the MCU or management TX transport.
+    #[inline(never)]
+    pub(crate) fn advance_tx_ba(&self) -> DResult<()> {
+        let reply = self
+            .port
+            .with_live(|mut live| {
+                let step = self.core.live(self.wiphy, |frontend, _| {
+                    (self.project)(frontend)?
+                        .data
+                        .advance_tx_ba(self.interface, crate::mt7925::monotonic_ms())
+                })??;
+                match step {
+                    originator::Step::Idle => Ok::<_, dispatch::Error>(None),
+                    originator::Step::Program(command) => {
+                        self.program_tx_ba(&mut live, command)?;
+                        Ok(None)
+                    }
+                    originator::Step::Send(reply) => Ok(Some(reply)),
+                }
+            })
+            .map_err(platform)??;
+        if let Some(reply) = reply {
+            let guard = reply.guard();
+            let mut action = Some(reply);
+            let submitted = self.submit_ba(&mut action);
+            self.core.live(self.wiphy, |frontend, _| {
+                (self.project)(frontend)?.data.tx_ba_submitted(
+                    self.interface,
+                    guard,
+                    submitted.is_ok() && action.is_none(),
+                    crate::mt7925::monotonic_ms(),
+                )
+            })??;
+            if matches!(guard, ba::Guard::Delete(_)) {
+                submitted?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn program_tx_ba(
+        &self,
+        live: &mut crate::mt7925_driver::Live<'_, P>,
+        program: originator::Program,
+    ) -> DResult<()> {
+        let apply = |command| {
+            live.stations.program_ba(
+                live.context,
+                live.engine,
+                program.id.domain(),
+                command,
+                &[program.link],
+            )
+        };
+        let result = apply(program.command);
+        if let Err(error) = result.as_ref() {
+            pr_warn!("mt7925 TX BA programming failed: {:?}\n", error);
+            // A failed setup may still have reached firmware. No data may
+            // resume until a real disable for this WCID has been acknowledged.
+            if !program.command.enabled
+                || apply(wireless_mt7925::control::BlockAck {
+                    enabled: false,
+                    ..program.command
+                })
+                .is_err()
+            {
+                live.interface_fault(EIO);
+                return Err(dispatch::Error::PROTOCOL);
+            }
+        }
+        let joined = self
+            .core
+            .terminal(self.wiphy, |frontend, _| {
+                (self.project)(frontend)?.data.tx_ba_programmed(
+                    self.interface,
+                    program,
+                    result.is_ok(),
+                    crate::mt7925::monotonic_ms(),
+                )
+            })
+            .and_then(|result| result);
+        if joined.is_err() {
+            live.interface_fault(EIO);
+        }
+        joined
     }
 
     /// Encode the actual retained authentication request into its final
@@ -2897,7 +2998,7 @@ where
                 }
                 if let ManagementRequest::Ba(reply) = &request {
                     let current = match reply.guard() {
-                        ba::Guard::None => true,
+                        ba::Guard::None | ba::Guard::Request(_) | ba::Guard::Delete(_) => true,
                         ba::Guard::Active(ticket) => live
                             .association
                             .active_ba(ticket.peer(), ticket.tid())
@@ -2957,6 +3058,13 @@ where
                                 error.linux(),
                             ))
                         })?;
+                        if let ManagementRequest::Ba(reply) = &request {
+                            device.data.check_ba_action(reply).map_err(|error| {
+                                wireless_mt7925::tx::Error::Publication(Error::from_errno(
+                                    error.linux(),
+                                ))
+                            })?;
+                        }
                         device.data.publish_management::<P>(
                             registry,
                             producer,

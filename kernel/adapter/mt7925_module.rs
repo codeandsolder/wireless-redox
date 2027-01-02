@@ -649,18 +649,14 @@ impl Destination {
     #[inline(never)]
     fn receive_action(&self, routed: Routed, pending: &mut PendingControl) -> DResult<bool> {
         use wireless_ieee80211::block_ack::Action;
-        let recipient = routed
+        let block_ack = routed
             .with_frame(|header, body| {
                 header.first().is_some_and(|fc| fc & 0xfc == 0xd0)
                     && header.get(4).is_some_and(|address| address & 1 == 0)
-                    && match Action::parse_body(body) {
-                        Ok(Action::AddRequest(_)) => true,
-                        Ok(Action::Delete(delete)) => delete.parameters.initiator(),
-                        _ => false,
-                    }
+                    && Action::parse_body(body).is_ok()
             })
             .map_err(|error| dispatch::Error::platform(error.to_errno()))?;
-        if !recipient {
+        if !block_ack {
             return Ok(false);
         }
         let ingress = Ingress {
@@ -668,22 +664,63 @@ impl Destination {
             wiphy: self.id,
             project: control_data,
         };
-        match ingress.receive_rx_ba(&self.port, routed)? {
+        match ingress.receive_ba(&self.port, routed)? {
             ba::Outcome::Reply(reply) => {
                 pending.ba = Some(reply);
                 self.send_ba(pending)?;
             }
-            ba::Outcome::Deleted | ba::Outcome::Ignored => {}
+            ba::Outcome::Deleted | ba::Outcome::Ignored | ba::Outcome::Originator => {}
         }
         Ok(true)
     }
 
-    fn send_ba(&self, pending: &mut PendingControl) -> DResult<()> {
-        let reply = pending.ba.as_ref().ok_or(dispatch::Error::STALE)?;
+    #[inline(never)]
+    fn advance_tx_ba(&self, pending: &mut PendingControl) -> DResult<()> {
+        pending.ba = self
+            .core
+            .live(self.id, |frontend, _| frontend.0.data.take_ba_reply())?;
+        if pending.ba.is_some() {
+            match self.send_ba(pending) {
+                Err(dispatch::Error::STALE | dispatch::Error::NOT_CONNECTED) => {
+                    // Replacement or teardown invalidated this exact lane.
+                    pending.ba = None;
+                    self.core
+                        .live(self.id, |frontend, _| frontend.0.data.wake_deadline())?;
+                    return Ok(());
+                }
+                result => return result,
+            }
+        }
         let transport = self.core.live(self.id, |frontend, _| {
-            frontend.0.management_transport(reply.route.interface)
+            let now = crate::mt7925::monotonic_ms();
+            frontend
+                .0
+                .data
+                .next_tx_ba(now)?
+                .map(|id| frontend.0.management_transport(id))
+                .transpose()
         })??;
-        transport.submit_ba(&mut pending.ba)
+        if let Some(transport) = transport {
+            transport.advance_tx_ba()?;
+        }
+        Ok(())
+    }
+
+    fn send_ba(&self, pending: &mut PendingControl) -> DResult<()> {
+        let transport = self.core.live(self.id, |frontend, _| {
+            if frontend.0.data.defer_ba_reply(&mut pending.ba)? {
+                return Ok(None);
+            }
+            let reply = pending.ba.as_ref().ok_or(dispatch::Error::STALE)?;
+            frontend
+                .0
+                .management_transport(reply.route.interface)
+                .map(Some)
+        })??;
+        if let Some(transport) = transport {
+            transport.submit_ba(&mut pending.ba)?;
+        }
+        Ok(())
     }
 }
 
@@ -724,7 +761,7 @@ impl Effects for Callbacks {
                         )
                     {
                         pr_err!(
-                            "MT7925 native recipient BA transition failed: {:?}\n",
+                            "MT7925 native BA transition failed: {:?}\n",
                             error
                         );
                         self.notify(true);
@@ -805,7 +842,16 @@ impl Effects for Callbacks {
             });
             match effect {
                 Ok(Ok(Some(effect))) => pending.effect = Some(effect),
-                Ok(Ok(None)) | Err(dispatch::Error::STALE | dispatch::Error::NO_DEVICE) => return,
+                Ok(Ok(None)) => {
+                    if let Err(error) = destination.advance_tx_ba(&mut pending)
+                        && !matches!(error, dispatch::Error::STALE | dispatch::Error::NO_DEVICE)
+                    {
+                        pr_err!("MT7925 native TX BA transition failed: {:?}\n", error);
+                        self.notify(true);
+                    }
+                    return;
+                }
+                Err(dispatch::Error::STALE | dispatch::Error::NO_DEVICE) => return,
                 Ok(Err(error)) | Err(error) => {
                     pr_err!("MT7925 native management wake failed: {:?}\n", error);
                     self.notify(true);
