@@ -111,7 +111,15 @@ impl Data {
         {
             return Err(EINVAL);
         }
-        self.reo_owner(receipt.aborted().owner.allocation())?
+        let ticket = receipt.aborted().owner;
+        if matches!(ticket.operation(), reo::Operation::Flush { .. })
+            && let Some(arena) = self.flush_owner(ticket.allocation())
+        {
+            return arena
+                .abort_for_recovery(permit, receipt, crate::monitor_control::now_ms())
+                .map_err(|_| EINVAL);
+        }
+        self.reo_owner(ticket.allocation())?
             .reo_recovery_abort(permit, receipt)
     }
 
@@ -137,7 +145,8 @@ impl Data {
         {
             return Err(EINVAL);
         }
-        let end = self.accounting.physical_slots()?;
+        let attached = self.accounting.physical_slots()?;
+        let end = attached.checked_add(self.flushes.len()).ok_or(EOVERFLOW)?;
         let cursor = self.reo_restore.get_or_insert_with(|| Cursor::new(permit));
         cursor.bind(permit, end)?;
         // An unsuccessful operation cannot repeat a prefix of restored
@@ -150,7 +159,22 @@ impl Data {
             if cursor.next == end {
                 break;
             }
-            if let Some(owner) = self
+            if cursor.next >= attached {
+                if let Some(arena) = self.flushes[cursor.next - attached].as_deref_mut() {
+                    // The station ID may already identify a different peer.
+                    // Check the real lookup has no references to this arena.
+                    // No detached queue can be reinstalled or rewritten.
+                    let restored = runtime.controller.peers().with_peers(|peers| {
+                        // SAFETY: same exclusion as the attached owner below.
+                        unsafe {
+                            runtime.lookup.restore_peer_next(permit, peers.ok_or(ENODEV)?, arena)
+                        }
+                    })?;
+                    if restored {
+                        return Err(EIO);
+                    }
+                }
+            } else if let Some(owner) = self
                 .accounting
                 .physical_owners_from(cursor.next)
                 .next()

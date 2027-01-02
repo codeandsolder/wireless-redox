@@ -1,10 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Retire the original association's queues without deleting its peer map.
 
-use super::{Owner, Phase, Progress, Purpose, Runtime, Snapshot, htc, now_ms, retry};
+use super::{Owner, Phase, Progress, Purpose, Runtime, Snapshot, ce, htc, now_ms, retry};
 use kernel::prelude::*;
 
 impl Owner {
+    /// Move only the cache-flush tail of a remote deletion. Admission is
+    /// closed, every original reference is unlinked and all queue deletions
+    /// have completed. The recipient retains the actual DMA allocation.
+    pub(crate) fn take_flushes(&mut self) -> Option<KBox<ce::ReoArena>> {
+        if self.purpose != Purpose::Remote || !self.closing || !self.drained {
+            return None;
+        }
+        self.queues
+            .as_ref()?
+            .flush_deadline(crate::hif_start::REO_TIMEOUT_MS)?;
+        self.queues.take()
+    }
+
     /// Start association retirement while retaining the live map for key
     /// removal. The AP frontend closes its original admission before calling.
     pub(crate) fn begin_disassociation<P: htc::Protocol>(

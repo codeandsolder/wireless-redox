@@ -704,7 +704,8 @@ impl Owner {
     /// release of the station/link IDs.
     ///
     /// # Safety
-    /// All original firmware events, queues, packets and readers are drained.
+    /// All original firmware events, attached queues, packets and readers
+    /// are drained. Detached cache flushes retain their own allocations.
     pub(crate) unsafe fn release_drained<P: htc::Protocol>(
         &mut self,
         runtime: &Runtime<'_, P>,

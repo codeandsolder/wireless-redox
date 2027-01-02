@@ -622,6 +622,31 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
         Ok(false)
     }
 
+    /// Earliest cache flush or command timeout, in absolute milliseconds.
+    /// A closed arena can leave the peer only after every remaining queue
+    /// has acknowledged deletion. Its allocation and all original tickets
+    /// must stay together until reclamation or physical quiescence.
+    #[must_use = "retain the arena and service its original cache commands"]
+    pub fn flush_deadline(&self, timeout_ms: u64) -> Option<u64> {
+        if !self.closing || self.faulted {
+            return None;
+        }
+        let mut next = None;
+        for queue in self.slots.as_ref().iter().flatten() {
+            let deadline = match queue.state() {
+                State::FlushPending { not_before_ms, .. } => not_before_ms,
+                State::InFlight { ticket, since_ms }
+                    if matches!(ticket.operation(), reo::Operation::Flush { .. }) =>
+                {
+                    since_ms.saturating_add(timeout_ms)
+                }
+                _ => return None,
+            };
+            next = Some(next.unwrap_or(u64::MAX).min(deadline));
+        }
+        next
+    }
+
     /// Whether all queue owners are retired without requiring a reset.
     #[must_use = "do not free shared DMA while any queue remains"]
     pub fn drained(&self) -> bool {
