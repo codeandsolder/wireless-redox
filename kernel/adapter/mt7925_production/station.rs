@@ -52,13 +52,14 @@ use super::{
         TerminalPacket,
         pump::{self, Clock, Doorbell, Link, NativePublication, Pick, Slot},
     },
-    mt7925_production::Wake,
+    mt7925_production::{Wake, scan::ScanState},
     mt7925_runtime_control::{
         ba,
         ingress::{AcceptedManagement, NoticeRoute, Rejection},
         keys::KeyRoute,
         notices::Receipt as MlmeNotice,
     },
+    mt7925_rx::Reception,
     netdev::{Transmit, TxStats},
     production_interface::Child,
     streaming::CpuPacket,
@@ -128,6 +129,7 @@ struct LinkOwner {
     policy: Policy,
     proofs: Arc<Proofs>,
     wmm: Wmm,
+    last_rx: Option<Reception>,
     last_txs: Option<PacketObservation>,
     txs: PointHistory<Arena<PointSlot>>,
 }
@@ -138,7 +140,7 @@ struct LinkOwner {
 const TXS_HISTORY_PER_BSS: usize = 16;
 const TXS_HISTORY_CAPACITY: usize =
     TXS_HISTORY_PER_BSS * wireless_mt7925::station::BSS_COUNT as usize;
-const TXS_HORIZON_NS: NonZeroU64 = NonZeroU64::MIN.saturating_add(
+const LINK_RATE_HORIZON_NS: NonZeroU64 = NonZeroU64::MIN.saturating_add(
     wireless_mt7925::status::SAMPLE_INTERVAL_MS * TXS_HISTORY_PER_BSS as u64 * 1_000_000 - 1,
 );
 
@@ -378,14 +380,15 @@ struct StationLinkReport<'a> {
     original: &'a mlme::Request,
     connection: mlme::ConnectionId,
     now: Clock,
+    antennas: u8,
 }
 
-impl replies::StationLinks for StationLinkReport<'_> {
+impl StationLinkReport<'_> {
     #[inline(never)]
-    fn link(&self, id: u8) -> Option<replies::StationLink> {
+    fn observation(&self, id: u8, number: LinkNumber) -> Option<replies::StationLink> {
         let expected = self.original.target.link(id)?;
         let link = self.owner.link(id).ok()?;
-        if link.inventory.number() != LinkNumber::Mld(id)
+        if link.inventory.number() != number
             || link.inventory.interface() != self.owner.id
             || link.inventory.lifetime() != expected.lifetime
             || link.native.lifetime != expected.lifetime
@@ -401,18 +404,32 @@ impl replies::StationLinks for StationLinkReport<'_> {
             id,
             lifetime: expected.lifetime,
         };
-        let tx_rate = if self.owner.native.admission(source) != Admission::Closed {
-            link.last_rate(self.now)
-        } else {
-            None
-        };
+        let mut info = replies::LinkStationInfo::default();
+        if self.owner.native.admission(source) != Admission::Closed && link.binding.is_some() {
+            info.tx_rate = link.last_rate(self.now);
+            if let Some(rx) = link.last_rx
+                && rx.channel == expected.channel
+                && self.now.us.wrapping_sub(rx.seen_us) <= LINK_RATE_HORIZON_NS.get() / 1000
+            {
+                info.signal_dbm = rx
+                    .phy
+                    .received_power(self.antennas)
+                    .and_then(|(mbm, _)| i8::try_from(mbm.div_euclid(100)).ok());
+                if u32::from(rx.phy.streams) <= self.antennas.count_ones() {
+                    info.rx_rate = rx.phy.quality_rate(rx.channel.band).ok();
+                }
+            }
+        }
         Some(replies::StationLink {
             address: expected.peer,
-            info: replies::LinkStationInfo {
-                tx_rate,
-                ..replies::LinkStationInfo::default()
-            },
+            info,
         })
+    }
+}
+
+impl replies::StationLinks for StationLinkReport<'_> {
+    fn link(&self, id: u8) -> Option<replies::StationLink> {
+        self.observation(id, LinkNumber::Mld(id))
     }
 }
 
@@ -1073,16 +1090,17 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// Resolve the original physical peer and link revision, not the reusable
     /// WCID or a guessed primary interface. An ambiguous owner is rejected.
     pub(crate) fn receive(
-        &self,
+        &mut self,
         registry: &Registry<'_, impl ProfileSource>,
         source: rx_admission::Link,
         header: EthernetHeader,
         protected: bool,
+        reception: Option<Reception>,
     ) -> dispatch::Result<(&StationOwner, control::Delivery)> {
         if source.station.epoch != self.epoch {
             return Err(dispatch::Error::STALE);
         }
-        let mut owners = self.stations.iter().flatten().filter(|owner| {
+        let mut owners = self.stations.iter_mut().flatten().filter(|owner| {
             owner
                 .link(source.id)
                 .is_ok_and(|link| link.native == source)
@@ -1091,7 +1109,19 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if owners.next().is_some() {
             return Err(dispatch::Error::PROTOCOL);
         }
-        Ok((owner, owner.receive(registry, source, header, protected)?))
+        let delivery = owner.receive(registry, source, header, protected)?;
+        // The BA reorder queue can release an older vector after a newer
+        // one. Record only admitted observations on this exact live link.
+        if let Some(rx) = reception
+            && let Some(link) = owner
+                .links
+                .get_mut(usize::from(source.id))
+                .and_then(Option::as_mut)
+            && link.last_rx.is_none_or(|last| rx.seen_us >= last.seen_us)
+        {
+            link.last_rx = Some(rx);
+        }
+        Ok((owner, delivery))
     }
 
     pub(crate) fn station_mut(&mut self, id: InterfaceId) -> dispatch::Result<&mut StationOwner> {
@@ -3463,7 +3493,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 },
                 ticks: Clock::now().ms,
             },
-            TXS_HORIZON_NS,
+            LINK_RATE_HORIZON_NS,
         )
         .map_err(|_| dispatch::Error::INVALID)?;
         owner.links[usize::from(number)] = Some(LinkOwner {
@@ -3474,6 +3504,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             policy: config.policy,
             proofs: config.proofs,
             wmm: config.wmm,
+            last_rx: None,
             last_txs: None,
             txs,
         });
@@ -3502,6 +3533,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(dispatch::Error::STALE);
         }
         link.binding = None;
+        link.last_rx = None;
         link.last_txs = None;
         link.txs.clear();
         link.native = config.native;
@@ -4063,6 +4095,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         &self,
         view: InterfaceView,
         selection: StationSelection,
+        antennas: u8,
+        scan: Option<&ScanState>,
         consume: impl FnOnce(Option<StationRecord<'_>>) -> dispatch::Result<T>,
     ) -> dispatch::Result<T> {
         let owner = Self::find(&self.stations, view.id.wire())?;
@@ -4088,6 +4122,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             original,
             connection: peer.connection(),
             now,
+            antennas,
         };
         let mlo = association
             .filter(|_| original.target.mld())
@@ -4096,29 +4131,46 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 valid_links: association.links & view.valid_links,
                 links: &links,
             });
-        let rate = if connected && !original.target.mld() {
-            owner.link(0).ok().and_then(|link| link.last_rate(now))
-        } else {
-            None
-        };
+        let mut observed = replies::LinkStationInfo::default();
+        if connected
+            && !original.target.mld()
+            && let Some(link) = links.observation(0, LinkNumber::Legacy)
+        {
+            observed = link.info;
+            observed.signal_dbm = observed.signal_dbm.or_else(|| {
+                let binding = owner.connection.as_ref()?.binding();
+                let primary = original.target.link(0)?;
+                (binding.id() == peer.connection()).then_some(())?;
+                scan?.beacon_signal(
+                    binding.bss(),
+                    address,
+                    primary.channel.frequency_khz()?,
+                    now.ms,
+                )
+            });
+        }
         let [a, b, c, d, ..] = owner.station_revision.to_le_bytes();
         let generation = u32::from_le_bytes([a, b, c, d]);
         let associated = 1 << wireless_cfg80211::nl80211::uapi::NL80211_STA_FLAG_ASSOCIATED;
-        replies::with_observed_rate(rate, |tx_rate| {
-            consume(Some(StationRecord {
-                incarnation: peer.lifetime(),
-                report: replies::Station {
-                    interface: view,
-                    peer: address,
-                    generation,
-                    mlo,
-                    info: replies::StationInfo {
-                        flags: Some((associated, if connected { associated } else { 0 })),
-                        tx_rate,
-                        ..replies::StationInfo::default()
+        replies::with_observed_rate(observed.tx_rate, |tx_rate| {
+            replies::with_observed_rate(observed.rx_rate, |rx_rate| {
+                consume(Some(StationRecord {
+                    incarnation: peer.lifetime(),
+                    report: replies::Station {
+                        interface: view,
+                        peer: address,
+                        generation,
+                        mlo,
+                        info: replies::StationInfo {
+                            flags: Some((associated, if connected { associated } else { 0 })),
+                            signal_dbm: observed.signal_dbm,
+                            tx_rate,
+                            rx_rate,
+                            ..replies::StationInfo::default()
+                        },
                     },
-                },
-            }))
+                }))
+            })
         })
     }
 

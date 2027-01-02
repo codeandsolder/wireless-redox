@@ -890,7 +890,13 @@ where
         selection: StationSelection,
         consume: impl FnOnce(Option<StationRecord<'_>>) -> DResult<R>,
     ) -> DResult<R> {
-        self.data.with_station(view, selection, consume)
+        self.data.with_station(
+            view,
+            selection,
+            self.profile.hardware().antenna_mask(),
+            self.scan.as_deref(),
+            consume,
+        )
     }
 
     fn scan_generation(&self) -> Option<u32> {

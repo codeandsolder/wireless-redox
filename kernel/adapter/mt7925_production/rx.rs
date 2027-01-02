@@ -23,7 +23,7 @@ use wireless_mt7925::{
 
 use super::{
     genl::{Net, Publisher},
-    mt7925_rx::{EthernetBatch, EthernetFrame},
+    mt7925_rx::{EthernetBatch, EthernetFrame, Reception},
     netdev::{Endpoint, Transmit},
     production_core::Core,
     production_station::Datapath,
@@ -31,7 +31,7 @@ use super::{
 
 type Route = Activation<InterfaceRoute>;
 type DResult<T> = dispatch::Result<T>;
-type Project<F, R> = fn(&F) -> DResult<&Datapath<R>>;
+type Project<F, R> = fn(&mut F) -> DResult<&mut Datapath<R>>;
 type EndpointOf<F, T> = fn(&F, InterfaceId) -> Option<Arc<Endpoint<T>>>;
 
 enum Destination<T: Transmit<Route = InterfaceRoute>> {
@@ -102,14 +102,21 @@ impl<I: ProfileSource, F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRou
         source: Link,
         frame: &EthernetFrame,
         protected: bool,
+        reception: Option<Reception>,
     ) -> DResult<Destination<T>> {
         self.core.live(self.wiphy, |frontend, registry| {
-            let (owner, delivery) =
-                (self.project)(frontend)?.receive(registry, source, frame.header(), protected)?;
+            let (owner, delivery) = (self.project)(frontend)?.receive(
+                registry,
+                source,
+                frame.header(),
+                protected,
+                reception,
+            )?;
             let activation = owner.activation()?;
+            let id = owner.id();
             match delivery {
                 Delivery::Ethernet(header) => Ok(Destination::Ethernet(
-                    (self.endpoint)(frontend, owner.id()).ok_or(dispatch::Error::STALE)?,
+                    (self.endpoint)(frontend, id).ok_or(dispatch::Error::STALE)?,
                     activation,
                     header,
                 )),
@@ -147,6 +154,7 @@ impl<I: ProfileSource, F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRou
                     source,
                     frame.header(),
                     protected,
+                    None,
                 )?;
                 let Delivery::Netlink(rx) = delivery else {
                     return Err(dispatch::Error::STALE);
@@ -188,8 +196,9 @@ impl<I: ProfileSource, F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRou
         self.join()?;
         let protected = matches!(batch.admitted, Admitted::Protected(_));
         let mut report = Report::default();
+        let mut reception = batch.reception;
         for mut frame in batch.frames {
-            match self.destination(source, &frame, protected) {
+            match self.destination(source, &frame, protected, reception.take()) {
                 Ok(Destination::Ethernet(endpoint, activation, header)) => {
                     let bytes = frame.len();
                     let delivered = frame.rewrite(header).and_then(|()| {

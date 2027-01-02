@@ -173,10 +173,6 @@ fn data<H: Host>(frontend: &mut H::Composite) -> DResult<&mut Data> {
     H::project(frontend).map(|device| &mut *device.data)
 }
 
-fn data_ref<H: Host>(frontend: &H::Composite) -> DResult<&Data> {
-    H::project_ref(frontend).map(|device| &*device.data)
-}
-
 fn endpoint<H: Host>(
     frontend: &H::Composite,
     id: InterfaceId,
@@ -362,7 +358,7 @@ impl<H: Host> Physical<H> {
                 family.core.clone(),
                 id,
                 family.publisher,
-                data_ref::<H>,
+                data::<H>,
                 endpoint::<H>,
             ))
             .map_err(errno)?;
