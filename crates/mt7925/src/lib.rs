@@ -44,6 +44,7 @@ pub mod plane;
 pub mod pm;
 pub mod power;
 pub mod profile;
+mod rate;
 pub mod regulatory;
 pub mod regulatory_gate;
 pub mod ring;
