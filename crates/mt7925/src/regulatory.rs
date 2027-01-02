@@ -144,6 +144,8 @@ pub struct HostChannel<'a> {
     pub he_width: Width,
     /// Host-authorized access, including DFS and client requirements.
     pub access: Access,
+    /// May contribute to a bonded channel, never serve as its TX primary.
+    pub secondary_only: bool,
     /// Total conducted-power ceiling, in signed half-dBm. Includes host
     /// EIRP/PSD, gain, chain, SAR, and board/user constraints.
     pub limit: i8,
@@ -179,6 +181,7 @@ struct Entry {
     channel: Channel,
     flags: u32,
     access: Access,
+    secondary_only: bool,
     limit: i8,
     no_cck: bool,
     host_index: u8,
@@ -405,6 +408,7 @@ impl Table {
                 channel,
                 flags,
                 access,
+                secondary_only: host.secondary_only,
                 limit: host.limit,
                 no_cck: restriction.no_cck,
                 host_index: u8::try_from(index).map_err(|_| Error::Geometry)?,
@@ -1170,7 +1174,9 @@ impl Regulatory {
         let conducted = table
             .power_ceiling(channel)
             .map(|limit| limit.min(entry.limit))
-            .filter(|&limit| limit > -127 && entry.access != Access::Listen);
+            .filter(|&limit| {
+                limit > -127 && entry.access != Access::Listen && !entry.secondary_only
+            });
         Some(ChannelAdvertisement {
             flags: entry.flags,
             conducted,
@@ -1222,6 +1228,13 @@ impl Regulatory {
             .segment(channel.center, width, self.environment)
             .ok_or(Error::Denied)?;
         let access = usage.access();
+        if access != Access::Listen
+            && table
+                .lookup(channel.control)
+                .is_none_or(|entry| entry.secondary_only)
+        {
+            return Err(Error::Denied);
+        }
         if width == 40 && channel.control.band != Band::Ghz6 {
             let prohibited = if channel.control.number < channel.center.number {
                 f::NO_HT40_PLUS
