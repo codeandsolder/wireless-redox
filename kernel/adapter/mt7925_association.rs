@@ -324,10 +324,9 @@ impl State {
 /// They must not synchronously re-enter the association, wait on MCU
 /// commands or acquire an RX ring lock. Queue control work instead.
 pub(crate) trait Management: Send + Sync + 'static {
-    // A management capture is minted only from the actual open peer and
-    // station registry, before the ring may reuse the descriptor. It is
-    // detached before publication to the control inbox.
-    fn receive_management(&self, packet: ManagementPacket) -> Result;
+    // Both management and pending EAPOL carry the original peer identity
+    // and detached owner before the ring may reuse the descriptor.
+    fn receive_control(&self, packet: mt7925_rx::ControlPacket) -> Result;
     // Non-data without a qualified receipt is discovery/monitor input,
     // never a deferred connection event or a new WCID lookup.
     fn non_data(&self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result;
@@ -1774,6 +1773,16 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         Ok(())
     }
 
+    fn early_control(&mut self, packet: mt7925_rx::EarlyPacket) -> Result {
+        let _gate = self.gate.lock();
+        if self.admitted(&self.state.lock()) {
+            self.delivery
+                .management()
+                .receive_control(mt7925_rx::ControlPacket::Early(packet))?;
+        }
+        Ok(())
+    }
+
     fn non_data(&mut self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result {
         match Association::try_bar(self, epoch, &frame) {
             Ok(true) => return Ok(()),
@@ -1788,7 +1797,9 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         if admitted {
             if let Some(capture) = self.capture_management(epoch, &frame) {
                 let packet = ManagementPacket::detach(frame, capture)?;
-                self.delivery.management().receive_management(packet)
+                self.delivery
+                    .management()
+                    .receive_control(mt7925_rx::ControlPacket::Management(packet))
             } else {
                 self.delivery.management().non_data(epoch, frame)
             }

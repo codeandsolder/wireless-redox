@@ -1552,6 +1552,138 @@ fn data_port_revision_never_revives_old_rx_or_changes_management_link() -> Resul
 }
 
 #[test]
+fn early_eapol_waits_for_the_original_association() -> Result<(), String> {
+    use wireless_mac80211::mlme::Admission;
+    let closed = stamped(Policy {
+        admission: Admission::Closed,
+        cleartext: Cleartext::Rejected,
+        ..POLICY
+    });
+    let control = Policy {
+        admission: Admission::ControlPort,
+        cleartext: Cleartext::ControlPortOnly,
+        ..POLICY
+    };
+    let opened = DataPolicy::new(control, LINK.revision.saturating_add(1));
+    let mut keys = Keys::new(SCOPE, false);
+    let mut tables = table(&mut keys);
+    let spec = Spec {
+        control: 0x0288,
+        cipher: 0,
+        ..Spec::native(1, 1)
+    };
+    let mut native = spec.packet(&llc(0x888e, b"handshake"))?;
+    native.bytes[16..22].copy_from_slice(&PEER);
+    let translated = Spec {
+        translated: true,
+        ..spec
+    }
+    .packet(&ethernet(LOCAL, PEER, 0x888e, b"handshake"))?;
+    for wire in [native, translated] {
+        let input = wire.input();
+        let pending = || {
+            check(rx_admission::PendingControl::new(
+                EPOCH, LINK, input, closed, &tables,
+            ))
+        };
+        assert_eq!(
+            rx_admission::capture(EPOCH, LINK, input, closed, &tables),
+            Err(Error::Mac(rx_data::Error::ClosedPort))
+        );
+        let replacement = Link {
+            lifetime: LINK.lifetime.saturating_add(1),
+            ..LINK
+        };
+        assert_eq!(
+            pending()?.resume(replacement, input, opened, &tables),
+            Err(Error::Changed)
+        );
+        for stale in [
+            closed,
+            DataPolicy::new(control, LINK.revision.saturating_add(2)),
+            DataPolicy::new(POLICY, LINK.revision.saturating_add(1)),
+        ] {
+            assert_eq!(
+                pending()?.resume(LINK, input, stale, &tables),
+                Err(Error::Changed)
+            );
+        }
+        let binding = check(pending()?.resume(LINK, input, opened, &tables))?;
+        let mut output = [None];
+        let _admitted = check(rx_admission::admit(
+            &[Part { binding, input }],
+            LINK,
+            opened,
+            AggregateFormat::Plain,
+            &mut tables,
+            &mut output,
+        ))?;
+        assert_eq!(payload(&mut output[0], 0x888e)?, b"handshake");
+    }
+    Ok(())
+}
+
+#[test]
+fn closed_station_never_defers_ordinary_or_indirect_data() -> Result<(), String> {
+    use wireless_mac80211::mlme::Admission;
+    let mut keys = Keys::new(SCOPE, false);
+    let tables = table(&mut keys);
+    let closed = Policy {
+        admission: Admission::Closed,
+        cleartext: Cleartext::Rejected,
+        ..POLICY
+    };
+    let spec = Spec {
+        translated: true,
+        control: 0x0288,
+        cipher: 0,
+        ..Spec::native(1, 1)
+    };
+    let eapol = ethernet(LOCAL, PEER, 0x888e, b"handshake");
+    let defer = |wire: &Packet, policy| {
+        rx_admission::PendingControl::new(EPOCH, LINK, wire.input(), policy, &tables)
+    };
+    for wire in [
+        spec.packet(&ethernet(LOCAL, PEER, 0x0800, b"data"))?,
+        spec.packet(&ethernet(LOCAL, SOURCE, 0x888e, b"other"))?,
+        spec.packet(&ethernet(GROUP, PEER, 0x888e, b"group"))?,
+        Spec {
+            translated: true,
+            ..Spec::native(1, 1)
+        }
+        .packet(&eapol)?,
+        Spec { qos: 0x83, ..spec }.packet(&eapol)?,
+        Spec {
+            control: 0x0688,
+            translated: false,
+            ..spec
+        }
+        .packet(&llc(0x888e, b"part"))?,
+    ] {
+        assert!(defer(&wire, stamped(closed)).is_err());
+    }
+    let wire = spec.packet(&eapol)?;
+    assert!(
+        defer(
+            &wire,
+            DataPolicy::new(closed, LINK.revision.saturating_add(1))
+        )
+        .is_err()
+    );
+    assert!(
+        defer(
+            &wire,
+            stamped(Policy {
+                protocol: 0x88b5,
+                ..closed
+            })
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn management_only_link_cannot_admit_protected_control_port_data() -> Result<(), String> {
     use wireless_mac80211::mlme::Admission;
     let mut keys = Box::new(Keys::new(SCOPE, false));
