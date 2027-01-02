@@ -130,12 +130,24 @@ stock_companion_config() {
         }' "$2"
 }
 
+# The OpenWrt wifi7 backport registers a distinct AHB driver name and
+# hostapd qualifies a grouped wiphy by its radio index. The Wave's QCN
+# is radio 1. Keep the kernel phy name for iw and debugfs.
+stock_companion_binding() {
+    case "$1:$2" in
+        ath12k_ahb:ath12k|ath12k_wifi7_ahb:ath12k) ;;
+        *) return 1 ;;
+    esac
+    test "$4" = "$3" || test "$4" = "$3.1"
+}
+
 stock_companion() (
     iface=$1
     case "$iface" in ''|*[!a-zA-Z0-9_.-]*|[!a-zA-Z0-9]*) exit 1 ;; esac
     test "${#iface}" -le 15
     qcn=/sys/bus/platform/devices/soc@0:wifi
-    test "$(basename "$(readlink -f "$qcn/driver")")" = ath12k_ahb
+    driver=$(basename "$(readlink -f "$qcn/driver")")
+    module=$(basename "$(readlink -f "$qcn/driver/module")")
     tr '\000' '\n' <"$qcn/of_node/compatible" | grep -Fxq qcom,qcn6432-wifi
     test "$(hexdump -v -e '1/1 "%02x"' "$qcn/of_node/qcom,board_id")" = 00000053
     observed=$(iw dev "$iface" info)
@@ -143,13 +155,15 @@ stock_companion() (
     status=$(ubus -t 2 call "hostapd.$iface" get_status)
     test "$(jsonfilter -s "$status" -e '@.status')" = ENABLED
     test "$(jsonfilter -s "$status" -e '@.freq')" = 5180
-    test "$(jsonfilter -s "$status" -e '@.phy')" = "$phy"
+    instance=$(jsonfilter -s "$status" -e '@.phy')
+    stock_companion_binding "$driver" "$module" "$phy" "$instance"
     test -z "$(jsonfilter -s "$status" -e '@.links[*].link_id')"
     matched=
     for config in /var/run/hostapd-"$phy"*.conf; do
         test -f "$config" && test ! -L "$config" || continue
         result=$(stock_companion_config "$iface" "$config")
         if [ "$result" = HE20 ]; then
+            test "$config" = "/var/run/hostapd-$instance.conf"
             test -z "$matched"
             matched=$config
         fi
