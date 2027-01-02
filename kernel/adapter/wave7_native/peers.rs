@@ -547,6 +547,11 @@ impl Lease<'_> {
             {
                 return Ok(DeleteStep::Software(packet));
             }
+            if let Some(route) = self.member.management()
+                && data.defer_flushes(identity).map_err(commands::rejected)?
+            {
+                super::management::Route::flush_ready(&route);
+            }
             let parts = data
                 .peer_resources(self.target.id())
                 .map_err(commands::rejected)?;

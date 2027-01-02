@@ -45,6 +45,7 @@ pub(super) mod umac_pair;
 
 const RINGS: [Kind; 3] = [Kind::Source, Kind::Destination, Kind::Status];
 const SLOTS: usize = 1 + PIPE_COUNT * RINGS.len();
+pub(crate) const REO_TIMEOUT_MS: u64 = 5_000;
 
 fn ring_slot(pipe: usize, kind: Kind) -> usize {
     1 + pipe * RINGS.len()
@@ -733,7 +734,7 @@ impl<P: htc::Protocol> Runtime<'_, P> {
     pub(crate) fn check_reo_deadline(&self, arena: &ce::ReoArena, now_ms: u64) -> Result<bool> {
         let Some(expired) = self.radio.try_command(|command| {
             let ring = command.ring()?;
-            Ok(arena.expired(now_ms, 5_000, |ticket| ring.published_owner(ticket)))
+            Ok(arena.expired(now_ms, REO_TIMEOUT_MS, |ticket| ring.published_owner(ticket)))
         })?
         else {
             return Ok(false);
@@ -755,7 +756,7 @@ impl<P: htc::Protocol> Runtime<'_, P> {
         let mut expired = None;
         let advanced = self.radio.try_command(|command| {
             let ring = command.ring()?;
-            expired = arena.expired(now_ms, 5_000, |ticket| ring.published_owner(ticket));
+            expired = arena.expired(now_ms, REO_TIMEOUT_MS, |ticket| ring.published_owner(ticket));
             if expired.is_some() {
                 return Ok(false);
             }

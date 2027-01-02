@@ -445,6 +445,7 @@ enum Reception {
 struct Queues {
     rx: Fifo<Reception, Arena<Option<Reception>>>,
     retired: Fifo<htc::management::Retired, Arena<Option<htc::management::Retired>>>,
+    flush_at: Option<u64>,
     orphan: Option<KBox<wmi::Tx>>,
     sealed: bool,
 }
@@ -488,6 +489,7 @@ impl Route {
             rx: Fifo::new(Arena::allocate(RX_QUEUE, || None)?).map_err(|_| EINVAL)?,
             retired: Fifo::new(Arena::allocate(mgmt_tx::MAX_PENDING, || None)?)
                 .map_err(|_| EINVAL)?,
+            flush_at: None,
             orphan: None,
             sealed: false,
         };
@@ -551,6 +553,16 @@ impl Route {
         } else if management {
             drop(queues);
             this.observe(Stage::ManagementRxQueueFull);
+        }
+    }
+
+    /// A handoff or a real completion can advance the next cache deadline.
+    /// The same lock protects the worker's final timer selection.
+    pub(super) fn flush_ready(this: &Arc<Self>) {
+        let mut queues = this.queues.lock();
+        if !queues.sealed && queues.flush_at != Some(0) {
+            queues.flush_at = Some(0);
+            crate::irq_lock::reschedule(this.clone(), 0);
         }
     }
 
@@ -820,6 +832,40 @@ impl Route {
         result
     }
 
+    #[inline(never)]
+    fn service_flushes(&self) {
+        {
+            let mut queues = self.queues.lock();
+            if queues.sealed
+                || queues
+                    .flush_at
+                    .is_none_or(|at| at > crate::monitor_control::now_ms())
+            {
+                return;
+            }
+            queues.flush_at = None;
+        }
+        // Recovery pauses ordinary admission. Its resume callback wakes the
+        // same worker after reconciling all original command tickets.
+        let next = self.with_admission(|runtime| {
+            self.core.live(self.id, |device, _| {
+                if !device.command_open() {
+                    return Ok(None);
+                }
+                let data = device.data.as_deref_mut().ok_or(dispatch::Error::NO_DEVICE)?;
+                data.advance_flushes(&runtime).map_err(|error| {
+                    device.member.fail();
+                    platform(error)
+                })
+            })?
+        });
+        if let Ok(Some(Some(at))) = next {
+            let mut queues = self.queues.lock();
+            // A status delivered after leaving Core takes precedence.
+            queues.flush_at = Some(queues.flush_at.unwrap_or(u64::MAX).min(at));
+        }
+    }
+
     fn timeout(&self) -> Option<u64> {
         if self.queues.lock().sealed {
             return None;
@@ -900,9 +946,14 @@ impl WorkItem for Route {
                 pr_debug!("Wave7 management event delivery: {:?}\n", error);
             }
         }
-        if let Some(delay) = this.timeout() {
-            let queues = this.queues.lock();
-            if !queues.sealed && queues.rx.is_empty() && queues.retired.is_empty() {
+        this.service_flushes();
+        let management = this.timeout();
+        let queues = this.queues.lock();
+        if !queues.sealed && queues.rx.is_empty() && queues.retired.is_empty() {
+            let flush = queues
+                .flush_at
+                .map(|at| at.saturating_sub(crate::monitor_control::now_ms()));
+            if let Some(delay) = [management, flush].into_iter().flatten().min() {
                 crate::irq_lock::reschedule(
                     this.clone(),
                     kernel::time::msecs_to_jiffies(u32::try_from(delay).unwrap_or(u32::MAX)),

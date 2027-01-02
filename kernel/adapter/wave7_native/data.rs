@@ -52,6 +52,8 @@ use crate::{
     wireless_core::{self, Arena},
 };
 
+#[path = "data/flush.rs"]
+mod flush;
 #[path = "data/recovery.rs"]
 mod recovery;
 
@@ -343,6 +345,7 @@ pub(super) struct Data {
     accounting: Accounting,
     ps: wireless_core::ApPackets<HostSkb>,
     retirement: status::SoftwareTerminal,
+    flushes: Arena<Option<KBox<crate::ce::ReoArena>>>,
     reo_restore: Option<recovery::Cursor>,
     rf: Option<KBox<ActiveRf<NativePolicy>>>,
     closed: bool,
@@ -815,15 +818,24 @@ impl Data {
         peer.attach(bss, &mut self.radio)
     }
 
-    /// Locate the retained physical peer by the original allocation serial,
-    /// including closed retirement queues which cannot admit new packets.
+    /// Route a retirement by allocation serial even after the station ID
+    /// has been reused. A detached completion wakes the cache worker.
     pub(super) fn reo_complete(
         &mut self,
         completion: &reo::Completion<reo::Ticket>,
-    ) -> Outcome<()> {
+    ) -> Outcome<bool> {
+        if matches!(completion.owner.operation(), reo::Operation::Flush { .. })
+            && let Some(arena) = self.flush_owner(completion.owner.allocation())
+        {
+            arena
+                .complete(completion, crate::monitor_control::now_ms())
+                .map_err(|_| Failure::Kernel(EINVAL))?;
+            return Ok(true);
+        }
         self.reo_owner(completion.owner.allocation())
             .map_err(Failure::Kernel)?
             .reo_complete(completion)
+            .map(|()| false)
             .map_err(Failure::Kernel)
     }
 
@@ -922,6 +934,7 @@ impl Data {
                 PACKETS * 2,
             )?,
             retirement: status::SoftwareTerminal::new(),
+            flushes: Arena::allocate(peers - 1, || None)?,
             reo_restore: None,
             rf: None,
             closed: false,
@@ -1344,6 +1357,16 @@ impl Data {
         {
             return Err(Failure::Kernel(EBUSY));
         }
+        for slot in self.flushes.iter_mut() {
+            if let Some(arena) = slot {
+                drop(
+                    arena
+                        .reclaim_quiesced(proof.quiesced())
+                        .map_err(|_| Failure::Kernel(EINVAL))?,
+                );
+                *slot = None;
+            }
+        }
         for slot in self.accounting.peers.iter_mut() {
             if let Some(peer) = slot.as_deref_mut() {
                 let bss = self
@@ -1423,6 +1446,7 @@ impl Data {
             && self.retirement.empty()
             && self.radio.drained()
             && self.statuses.empty()
+            && self.flushes.iter().all(Option::is_none)
             && self.accounting.bsses.iter().all(Option::is_none)
             && self.accounting.peers.iter().all(Option::is_none)
             && self.accounting.credit.is_none()

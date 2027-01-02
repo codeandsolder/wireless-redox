@@ -368,6 +368,87 @@ fn all_queues_and_partial_setup_keep_original_memory_until_last_flush() -> Resul
 }
 
 #[test]
+fn cache_work_outlives_the_peer_without_aliasing_replacement_queues() -> Result<(), String> {
+    mapped(|peers, link| {
+        let count = Rc::new(Cell::new(0));
+        let mut serials = Serials::new(BOOT);
+        let mut old = arena(peers, link, &count, &mut serials)?;
+        let mut refs = install_refs(&mut old, peers, 2)?;
+        old.close();
+        while check(old.detach_next(0, |allocation| {
+            Ok::<_, ()>(
+                refs[usize::from(allocation.tid().get())].take()
+                    == Some(Reference::from_allocation(allocation)),
+            )
+        }))? {}
+        let backend = Backend::default();
+        let source = Source::new(check(Geometry::new(4, 48))?, backend.clone());
+        let mut pending: [Option<Pending<Ticket>>; 4] = core::array::from_fn(|_| None);
+        let mut ring = check(CommandRing::new(
+            BOOT,
+            &mut Some((source, pending.as_mut_slice())),
+        ))?;
+        let mut submit = |arena: &mut TestArena, now_ms: u64, failed| {
+            let sent = check(
+                arena.advance(&mut ring, now_ms * 1_000_000, |io, slot, bytes| {
+                    io.0.borrow_mut().command = Some((slot.index(), *bytes));
+                    Ok::<_, ()>(())
+                }),
+            )?;
+            if !sent {
+                return Ok::<_, String>(None);
+            }
+            let (status, _) = read_command(&backend, failed)?;
+            check(ring.complete(BOOT, status)).map(Some)
+        };
+        let first = submit(&mut old, 0, false)?.ok_or("first delete")?;
+        let second = submit(&mut old, 0, true)?.ok_or("second delete")?;
+        assert_eq!(old.flush_deadline(5_000), None);
+        check(old.complete(&second, 1))?;
+        check(old.complete(&first, 2))?;
+        assert_eq!(old.flush_deadline(5_000), None);
+        let retry = submit(&mut old, 101, false)?.ok_or("retry delete")?;
+        assert_eq!(old.flush_deadline(5_000), None);
+        check(old.complete(&retry, 102))?;
+        assert_eq!(old.flush_deadline(5_000), Some(1_002));
+        assert!(submit(&mut old, 1_001, false)?.is_none());
+        assert!(old.reclaim().is_none());
+
+        let mut replacement = check(Arena::new(
+            peers,
+            link,
+            check(DmaRegion::new(BASE + u64::from(BYTES), BYTES))?,
+            &mut serials,
+            &mut Some((Owner(count.clone()), (0..COUNT).map(|_| None).collect())),
+        ))?;
+        let new_refs = install_refs(&mut replacement, peers, COUNT)?;
+        let ready = check(replacement.witness())?;
+        let line = submit(&mut old, 1_002, false)?.ok_or("first flush")?;
+        assert_eq!(old.flush_deadline(5_000), Some(1_102));
+        let other = submit(&mut old, 1_102, false)?.ok_or("other flush")?;
+        assert_eq!(old.flush_deadline(5_000), Some(6_002));
+        assert!(replacement.complete(&line, 1_103).is_err());
+        check(old.complete(&other, 1_103))?;
+        check(old.complete(&line, 1_104))?;
+        for _ in 0..22 {
+            assert!(old.reclaim().is_none());
+            let next = submit(&mut old, 1_105, false)?.ok_or("remaining line")?;
+            check(old.complete(&next, 1_105))?;
+        }
+        assert_eq!(old.flush_deadline(5_000), None);
+        drop(old.reclaim().ok_or("old memory")?);
+        assert_eq!(count.get(), 1);
+        check(ready.validate(peers, |_, tid| new_refs[usize::from(tid.get())]))?;
+        let fenced = check(quiescence::fenced(BOOT))?;
+        drop(check(
+            replacement.reclaim_quiesced(fenced.quiesced().ok_or("fence")?),
+        )?);
+        assert_eq!(count.get(), 2);
+        Ok(())
+    })
+}
+
+#[test]
 fn uncertain_reference_publication_requires_original_boot_fence() -> Result<(), String> {
     mapped(|peers, link| {
         let count = Rc::new(Cell::new(0));

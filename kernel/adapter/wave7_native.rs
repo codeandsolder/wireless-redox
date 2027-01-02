@@ -203,7 +203,11 @@ impl Device {
         // any deferred close fails.
         self.close_pending_bsses()
             .map_err(|error| Error::from_errno(error.linux()))?;
-        self.commands.resume(receipt).map_err(|_| EINVAL)
+        self.commands.resume(receipt).map_err(|_| EINVAL)?;
+        if let Some(route) = self.member.management() {
+            management::Route::flush_ready(&route);
+        }
+        Ok(())
     }
 
     fn command_open(&self) -> bool {
@@ -401,10 +405,13 @@ impl Device {
         &mut self,
         completion: &wireless_ath12k::reo::Completion<wireless_ath12k::reo::Ticket>,
     ) -> core::result::Result<(), super::ap_control::Failure> {
-        self.data
+        let wake = self.data
             .as_deref_mut()
             .ok_or(super::ap_control::Failure::Kernel(ENODEV))?
             .reo_complete(completion)?;
+        if wake && let Some(route) = self.member.management() {
+            management::Route::flush_ready(&route);
+        }
         self.credit();
         Ok(())
     }
