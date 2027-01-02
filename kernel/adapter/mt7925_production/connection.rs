@@ -1703,8 +1703,8 @@ where
 
     /// Close the upper scheduler, drain its original FIFO owners, then
     /// perform actual native firmware key/BSS/STA retirement under Port.
-    /// No Core lock spans a firmware wait. The removed peer WCID and
-    /// closed TX status pool stay reserved for this device epoch.
+    /// No Core lock spans a firmware wait. The retired peer WCID
+    /// returns to this interface's rotation with its TX status pool closed.
     #[inline(never)]
     fn drain_exposed(&self, ticket: Ticket) -> DResult<Effect> {
         let (origin, peer, recovery) = self.core.terminal(self.wiphy, |frontend, _| {
@@ -1718,60 +1718,83 @@ where
         let storage = KBox::new_uninit(GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
         // The original terminal worker owns closed CPU FIFO retirement.
         // Its final empty transition wakes this retained drain effect.
-        let result = self.port.with_live(|mut live| {
-            let disable = self.core.terminal(self.wiphy, |frontend, _| {
-                (self.project)(frontend)?.data.flush_tx_ba(
-                    self.interface,
-                    peer,
-                    crate::mt7925::monotonic_ms(),
-                )
-            })??;
-            if let Some(command) = disable {
-                self.program_tx_ba(&mut live, command)?;
-            }
-            let notice = self.core.terminal(self.wiphy, |frontend, _| {
-                let device = (self.project)(frontend)?;
-                if !device.data.retire_shared_for_drain(self.interface, ticket, peer)? {
-                    return Err(dispatch::Error::BUSY);
-                }
-                let owner = device.data.station_mut(self.interface)?;
-                let association = owner.connection.as_ref()
-                    .is_some_and(|connection| connection.association().is_some());
-                notices::Terminal::capture(&owner.native, ticket, association)
-            })??;
-            let receipts = live.remove_closed_association(origin, peer).map_err(advance_error)?;
-            if receipts.len() != 1 {
-                return Err(dispatch::Error::PROTOCOL);
-            }
-            let Some(restore) = live.retire_single_client(origin, peer).map_err(advance_error)? else {
-                self.core.terminal(self.wiphy, |frontend, _| {
-                    (self.project)(frontend)?.data.continue_retirement(self.interface, ticket)
-                })??;
-                return Ok(Effect::NONE);
-            };
-            let result = self.core.terminal(self.wiphy, |frontend, registry| {
-                let device = (self.project)(frontend)?;
-                // SAFETY: Port is exclusive, host and shared scheduler
-                // owners have drained, and native keys, BSS, TX and the
-                // exact peer have retired. RX prefixes joined and the old
-                // WCID stays reserved. Late wire events cannot reach this
-                // connection, its grants or a future peer.
-                let retired = unsafe {
-                    device.data.join_retired_drain(
-                        registry, self.interface, ticket, crate::mt7925::monotonic_ms(),
+        let result = self
+            .port
+            .with_live(|mut live| {
+                let disable = self.core.terminal(self.wiphy, |frontend, _| {
+                    (self.project)(frontend)?.data.flush_tx_ba(
+                        self.interface,
+                        peer,
+                        crate::mt7925::monotonic_ms(),
                     )
-                }?;
-                device.preserve_terminal(self.interface, retired, notice, storage)
-            }).and_then(|result| result).and_then(|effect| {
-                live.stations.activate_restored_client(restore)
-                    .map_err(|error| advance_error(error.into()))?;
-                Ok(effect)
-            });
-            if result.is_err() {
-                live.interface_fault(EIO);
-            }
-            result
-        }).map_err(platform)?;
+                })??;
+                if let Some(command) = disable {
+                    self.program_tx_ba(&mut live, command)?;
+                }
+                let notice = self.core.terminal(self.wiphy, |frontend, _| {
+                    let device = (self.project)(frontend)?;
+                    if !device
+                        .data
+                        .retire_shared_for_drain(self.interface, ticket, peer)?
+                    {
+                        return Err(dispatch::Error::BUSY);
+                    }
+                    let owner = device.data.station_mut(self.interface)?;
+                    let association = owner
+                        .connection
+                        .as_ref()
+                        .is_some_and(|connection| connection.association().is_some());
+                    notices::Terminal::capture(&owner.native, ticket, association)
+                })??;
+                let receipts = live
+                    .remove_closed_association(origin, peer)
+                    .map_err(advance_error)?;
+                if receipts.len() != 1 {
+                    return Err(dispatch::Error::PROTOCOL);
+                }
+                let Some(restore) = live
+                    .retire_single_client(origin, peer)
+                    .map_err(advance_error)?
+                else {
+                    self.core.terminal(self.wiphy, |frontend, _| {
+                        (self.project)(frontend)?
+                            .data
+                            .continue_retirement(self.interface, ticket)
+                    })??;
+                    return Ok(Effect::NONE);
+                };
+                let result = self
+                    .core
+                    .terminal(self.wiphy, |frontend, registry| {
+                        let device = (self.project)(frontend)?;
+                        // SAFETY: Port is exclusive, host and shared scheduler
+                        // owners have drained, and native keys, BSS, TX and the
+                        // exact peer have retired. Both RX prefixes and the MCU
+                        // mailbox have drained. The retained status pool keeps
+                        // unresolved PIDs quarantined across WCID reuse.
+                        let retired = unsafe {
+                            device.data.join_retired_drain(
+                                registry,
+                                self.interface,
+                                ticket,
+                                crate::mt7925::monotonic_ms(),
+                            )
+                        }?;
+                        device.preserve_terminal(self.interface, retired, notice, storage)
+                    })
+                    .and_then(|result| result)
+                    .and_then(|effect| {
+                        live.stations
+                            .activate_restored_client(restore)
+                            .map_err(|error| advance_error(error.into()))?;
+                        Ok(effect)
+                    });
+                if result.is_err() {
+                    live.interface_fault(EIO);
+                }
+                result
+            })
+            .map_err(platform)?;
         match result {
             Err(dispatch::Error::BUSY) if !recovery => Ok(Effect::NONE),
             Err(error) => Err(error),
