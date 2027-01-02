@@ -496,16 +496,22 @@ where
     > {
         output.clear();
         let result = self.stations.serialize_tx(|| {
-            let admission = self.diagnostic_link(peer).ok_or(
-                mt7925_setup::DiagnosticFailure::Association(
-                    wireless_mt7925::cnm_residency::Error::Target,
-                ),
-            )?;
-            let request = self.stations.begin_station_probe(&self.context.mailbox, admission)?;
+            let admission =
+                self.diagnostic_link(peer)
+                    .ok_or(mt7925_setup::DiagnosticFailure::Association(
+                        wireless_mt7925::cnm_residency::Error::Target,
+                    ))?;
+            let request = self
+                .stations
+                .begin_station_probe(&self.context.mailbox, admission)?;
             // SAFETY: the original Port owner supplies the same physical
             // laboratory and response-producer exclusion contract as qualify_hminfo.
-            let reply = unsafe { self.context.qualify_station_hminfo(self.engine, request, output) }?;
-            self.stations.finish_station_probe(self.diagnostic_link(peer), reply)
+            let reply = unsafe {
+                self.context
+                    .qualify_station_hminfo(self.engine, request, output)
+            }?;
+            self.stations
+                .finish_station_probe(self.diagnostic_link(peer), reply)
         });
         self.finish_diagnostic(result)
     }
@@ -736,6 +742,7 @@ where
             .map_err(|error| PrepareFailure::Private(error.into()))?;
         let link = rx_admission::Link {
             station,
+            interface_wlan: config.interface.wlan,
             peer: config.peer,
             id: config.number,
             lifetime: config.lifetime,
@@ -765,7 +772,7 @@ where
             }
             return Err(PrepareFailure::Private(error.into()));
         }
-        if let Err(error) = self.install_initial_peer(station, config.initial, permit) {
+        if let Err(error) = self.install_initial_peer(station, config, permit) {
             return match self.cleanup_initial_peer(station) {
                 Ok(true) => Err(PrepareFailure::Private(error)),
                 Ok(false) => Err(PrepareFailure::Uncertain(error)),
@@ -794,7 +801,7 @@ where
     fn install_initial_peer(
         &mut self,
         station: Station,
-        initial: wireless_mt7925::control::InitialPeer,
+        config: &PeerPreparation,
         permit: wireless_mt7925::regulatory::Permit,
     ) -> core::result::Result<(), Failure> {
         use wireless_mt7925::station::Operation;
@@ -803,10 +810,13 @@ where
         let [bss, sta, edca] = &mut *bytes;
         let ticket = self.stations.begin(station, Operation::Install)?;
         let result = self.program_advance(ticket, Some(permit), |registry, target, requests| {
-            Self::encode_initial_bss(initial, registry, target, bss, requests)?;
-            Self::encode_initial_sta(initial, registry, target, sta, requests)?;
+            Self::encode_initial_bss(config, registry, target, bss, requests)?;
+            Self::encode_initial_sta(config.initial, registry, target, sta, requests)?;
             requests
-                .push(initial.contention(registry, target, edca)?, GFP_KERNEL)
+                .push(
+                    config.initial.contention(registry, target, edca)?,
+                    GFP_KERNEL,
+                )
                 .map_err(|_| wireless_mt7925::control::Error::Storage)
         });
         if result.is_err() {
@@ -817,14 +827,17 @@ where
 
     #[inline(never)]
     fn encode_initial_bss<'a>(
-        initial: wireless_mt7925::control::InitialPeer,
+        config: &PeerPreparation,
         registry: &wireless_mt7925::station::Registry,
         target: wireless_mt7925::station::Target,
         bytes: &'a mut [u8],
         requests: &mut KVVec<wireless_mt7925::control::Request<'a>>,
     ) -> core::result::Result<(), wireless_mt7925::control::Error> {
         requests
-            .push(initial.bss(registry, target, bytes)?, GFP_KERNEL)
+            .push(
+                config.initial.bss(registry, target, config.local, bytes)?,
+                GFP_KERNEL,
+            )
             .map_err(|_| wireless_mt7925::control::Error::Storage)
     }
 
@@ -1169,6 +1182,16 @@ where
         &mut self,
         interface: Station,
     ) -> core::result::Result<wireless_mt7925::station::Ticket, Failure> {
+        self.program_disconnected_client(interface)
+    }
+
+    /// Called only after exclusion and release, or after permanently
+    /// reserving the single peer WCID and joining the visible prefixes.
+    #[inline(never)]
+    fn program_disconnected_client(
+        &mut self,
+        interface: Station,
+    ) -> core::result::Result<wireless_mt7925::station::Ticket, Failure> {
         self.engine.check_data_idle()?;
         let broadcast = self
             .stations
@@ -1366,6 +1389,56 @@ where
             self.observe_inactive_bss(link.interface)?;
         }
         Ok((receipt, inventory))
+    }
+
+    /// Finish an acknowledged single-link station withdrawal without
+    /// ever freeing the old wire ID. Only the original idle interface and
+    /// its existing broadcast owner will be reopened. All station data,
+    /// management TX and tracked status use the withdrawn peer WCID.
+    #[inline(never)]
+    pub(crate) fn retire_single_client(
+        &mut self,
+        origin: Station,
+        peer: core::num::NonZeroU64,
+    ) -> core::result::Result<Option<wireless_mt7925::station::Ticket>, Failure> {
+        use wireless_mt7925::{control::BssMode, station::Error as StationError};
+        let (receipt, inventory) = self.closed_peer_scope(origin, peer)?;
+        let [link] = inventory.as_slice() else {
+            return Err(Failure::Station(StationError::Dependents.into()));
+        };
+        if link.interface != origin
+            || !self.stations.encode(|registry| {
+                registry.tx_bss_ref(origin).is_ok_and(|bss| {
+                    bss.and_then(|bss| bss.membership)
+                        .is_some_and(|membership| membership.mode == BssMode::Single)
+                })
+            })
+        {
+            return Err(Failure::Station(StationError::Phase.into()));
+        }
+        if !self.engine.drain_retired_prefixes(self.context, receipt)? {
+            return Ok(None);
+        }
+        self.engine
+            .check_retirement_data_idle(self.context, receipt.epoch())?;
+        for station in [link.binding.station, link.broadcast, origin] {
+            self.stations.check_retirement_idle(station)?;
+            if self.context.offchannel.references(station)
+                || self.context.cqm.references(station)
+            {
+                return Err(Failure::Station(StationError::Dependents.into()));
+            }
+        }
+        let result = (|| {
+            self.association.detach(link.binding.station)?;
+            self.stations.retire_peer_wcid(receipt, link.binding.station)?;
+            self.association.retire_peer(origin, peer)?;
+            self.program_disconnected_client(origin).map(Some)
+        })();
+        if result.is_err() {
+            self.interface_fault(EIO);
+        }
+        result
     }
 
     /// Join both hardware RX prefixes and the command mailbox for the
@@ -1609,7 +1682,7 @@ where
             lease.keys(),
             operation,
             &[binding],
-            false,
+            wireless_mt7925::key::Admission::Closed,
         )?;
         Ok(())
     }
@@ -1626,8 +1699,14 @@ where
     ) -> core::result::Result<(), Failure> {
         use wireless_mac80211::rx_security::Outcome;
         use wireless_mt7925::key::Error as KeyError;
-        if lease.initial() || !lease.keys().stable() {
+        if lease.admission().active() || !lease.keys().stable() {
             return Err(Failure::Kernel(EBUSY));
+        }
+        // KEY_V3 removal clears the complete group scope. Leave just its
+        // latest assignment as the owner of the actual removal command.
+        if let Some(current) = lease.keys().current_receive_group() {
+            lease.keys().end_receive_group_overlap(current)
+                .map_err(|error| mt7925_station::Failure::Key(KeyError::Key(error)))?;
         }
         for index in 0..4 {
             let Some(identity) = lease.keys().live(index) else {
@@ -1663,14 +1742,14 @@ where
         if lease.epoch() != self.context.mailbox.epoch() {
             return Err(Failure::Kernel(EINVAL));
         }
-        let initial = lease.initial();
+        let admission = lease.admission();
         self.stations.program_key(
             self.context,
             self.engine,
             lease.keys(),
             operation,
             bindings,
-            initial,
+            admission,
         )?;
         Ok(())
     }

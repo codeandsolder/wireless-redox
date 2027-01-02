@@ -464,15 +464,8 @@ fn association_comeback_preserves_wire_time_units_and_peer() -> Test {
     assert_message(&output[..event.length], &expected)
 }
 
-#[test]
-fn private_prepare_failure_reports_original_attempt_without_transmitting() -> Test {
-    use wireless_cfg80211::runtime::connection::PrivateTerminal;
-    use wireless_ieee80211::channel::{Band, Channel};
-    use wireless_mac80211::mlme::{
-        self, AuthOwner, Request, RequestKind, Security, Timing, Work,
-        topology::{Address, Link, Target},
-    };
-    let mlme = interface()?;
+fn terminal_station() -> Test<wireless_mac80211::mlme::Station> {
+    use wireless_mac80211::mlme::{self, Timing};
     let ms = NonZeroU32::new(1000).ok_or("timeout")?;
     let mut native = mlme::Station::new(
         NS,
@@ -485,27 +478,47 @@ fn private_prepare_failure_reports_original_attempt_without_transmitting() -> Te
         },
     );
     check(native.up())?;
+    Ok(native)
+}
+
+fn terminal_request(
+    kind: wireless_mac80211::mlme::RequestKind,
+) -> Test<wireless_mac80211::mlme::Request> {
+    use wireless_ieee80211::channel::{Band, Channel};
+    use wireless_mac80211::mlme::{
+        self, AuthOwner, Request, Security,
+        topology::{Address, Link, Target},
+    };
+    Ok(Request {
+        target: check(Target::single(Link {
+            lifetime: NS,
+            local: Address::new(ADDRESS).ok_or("local")?,
+            peer: Address::new(PEER).ok_or("peer")?,
+            channel: Channel {
+                band: Band::Ghz5,
+                number: 36,
+            },
+        }))?,
+        peer_lifetime: NS,
+        ssid: mlme::Ssid::new(b"network").ok_or("ssid")?,
+        authentication: AuthOwner::Open,
+        kind,
+        security: Security::Open,
+    })
+}
+
+#[test]
+fn private_prepare_failure_reports_original_attempt_without_transmitting() -> Test {
+    use wireless_cfg80211::runtime::connection::PrivateTerminal;
+    use wireless_mac80211::mlme::{self, RequestKind, Work};
+    let mlme = interface()?;
+    let mut native = terminal_station()?;
     for (kind, timeout) in [
         (RequestKind::Authenticate, false),
         (RequestKind::Connect, false),
         (RequestKind::Connect, true),
     ] {
-        let request = Request {
-            target: check(Target::single(Link {
-                lifetime: NS,
-                local: Address::new(ADDRESS).ok_or("local")?,
-                peer: Address::new(PEER).ok_or("peer")?,
-                channel: Channel {
-                    band: Band::Ghz5,
-                    number: 36,
-                },
-            }))?,
-            peer_lifetime: NS,
-            ssid: mlme::Ssid::new(b"network").ok_or("ssid")?,
-            authentication: AuthOwner::Open,
-            kind,
-            security: Security::Open,
-        };
+        let request = terminal_request(kind)?;
         let (_, prepare) = check(native.start(request.clone(), 0))?;
         let Work::Prepare(ticket) = prepare.work else {
             return Err("prepare".into());
@@ -591,10 +604,18 @@ fn exposed_prepare_requires_terminal_tx(
     native: &mut wireless_mac80211::mlme::Station,
     request: wireless_mac80211::mlme::Request,
 ) -> Test {
-    use wireless_cfg80211::runtime::connection::PrivateTerminal;
+    use wireless_cfg80211::runtime::connection::{PrivateTerminal, Terminal};
     use wireless_mac80211::mlme::{self, Work};
     // Once the peer was prepared and a terminal management TX is
     // required, even an expired drain cannot use the private encoder.
+    let split = request.kind == mlme::RequestKind::Authenticate;
+    let mut frame = [0; 26];
+    check(mlme::wire::disconnect_frame(
+        &request.target,
+        mlme::wire::DisconnectKind::Deauthentication,
+        3,
+        &mut frame,
+    ))?;
     let (id, started) = check(native.start(request, 4000))?;
     let Work::Prepare(ticket) = started.work else {
         return Err("prepare".into());
@@ -617,6 +638,160 @@ fn exposed_prepare_requires_terminal_tx(
         Work::Recover(drain)
     );
     assert_eq!(PrivateTerminal::capture(native, drain), Err(Error::STALE));
-    check(native.drained(drain, 5003))?;
+    let terminal = check(Terminal::capture(native, drain, false))?;
+    let notice = check(native.drained(drain, 5003))?.notice.ok_or("notice")?;
+    if split {
+        let mlme = interface()?;
+        let mut bytes = [0; 256];
+        let event = check(terminal.encode(
+            notice,
+            mlme,
+            Some((drain, &frame)),
+            Encoding::new(&mut bytes, 0, false),
+        ))?;
+        multicast(event);
+        let mut expected = header(mlme, u::NL80211_CMD_DEAUTHENTICATE)?;
+        attr(&mut expected, u::NL80211_ATTR_FRAME, &frame)?;
+        assert_message(&bytes[..event.length], &expected)?;
+        for offset in [0, 4, 10, 16, 24] {
+            let mut wrong = frame;
+            wrong[offset] ^= 0x10;
+            assert_eq!(
+                terminal.encode(
+                    notice,
+                    mlme,
+                    Some((drain, &wrong)),
+                    Encoding::new(&mut bytes, 0, false),
+                ),
+                Err(Error::STALE)
+            );
+        }
+        assert_eq!(
+            terminal.encode(
+                notice,
+                mlme,
+                Some((ticket, &frame)),
+                Encoding::new(&mut bytes, 0, false),
+            ),
+            Err(Error::STALE)
+        );
+    }
+    Ok(())
+}
+
+fn ap_frame(receiver: [u8; 6], subtype: u8, body: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0; 24];
+    bytes[0] = subtype << 4;
+    bytes[4..10].copy_from_slice(&receiver);
+    bytes[10..16].copy_from_slice(&PEER);
+    bytes[16..22].copy_from_slice(&PEER);
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+fn receive_from_ap(
+    native: &mut wireless_mac80211::mlme::Station,
+    source: wireless_mac80211::mlme::RxLink,
+    frame: &[u8],
+    now: u64,
+) -> Test<wireless_mac80211::mlme::Work> {
+    use wireless_ieee80211::{frame::Frame, management::Header};
+    use wireless_mac80211::{mlme::topology::Scratch, pmf::Admitted};
+    let admitted = Admitted {
+        header: check(Header::parse(check(Frame::parse(frame))?))?,
+        wire_header: &frame[..24],
+        body: &frame[24..],
+        proof: None,
+    };
+    let mut scratch = Scratch {
+        multi_link: &mut [0; 2048],
+        profile: &mut [0; 1024],
+    };
+    Ok(check(native.receive(source, &admitted, &mut scratch, now))?.work)
+}
+
+fn connected_split_station() -> Test<(
+    wireless_mac80211::mlme::Station,
+    wireless_mac80211::mlme::RxLink,
+)> {
+    use wireless_mac80211::mlme::{RequestKind, RxLink, Security, Work};
+    let mut native = terminal_station()?;
+    let request = terminal_request(RequestKind::Authenticate)?;
+    let target = request.target;
+    let (connection, effect) = check(native.start(request, 0))?;
+    let source = RxLink {
+        connection,
+        lifetime: NS,
+        id: 0,
+    };
+    let Work::Prepare(prep) = effect.work else {
+        return Err("prepare".into());
+    };
+    check(native.prepared(prep, true, 1))?;
+    let auth = ap_frame(ADDRESS, 11, &[0, 0, 2, 0, 0, 0]);
+    let Work::MarkAuthenticated(mark) = receive_from_ap(&mut native, source, &auth, 2)? else {
+        return Err("authenticate".into());
+    };
+    check(native.authenticated(mark, true, 3))?;
+    let Work::PrepareAssociation(prepare) =
+        check(native.associate(connection, &target, Security::Open, None, 4))?.work
+    else {
+        return Err("associate".into());
+    };
+    check(native.association_prepared(prepare, true, 5))?;
+    let resp = ap_frame(ADDRESS, 1, &[1, 0, 0, 0, 7, 0xc0]);
+    let Work::InstallAssociation(install, _) = receive_from_ap(&mut native, source, &resp, 6)?
+    else {
+        return Err("association response".into());
+    };
+    let Work::SetPort(port, true) = check(native.installed(install, true, 7))?.work else {
+        return Err("open port".into());
+    };
+    check(native.port_result(port, true, 8))?;
+    Ok((native, source))
+}
+
+#[test]
+fn split_ap_disconnect_preserves_the_received_frame_after_the_peer_drains() -> Test {
+    use wireless_cfg80211::runtime::connection::Terminal;
+    use wireless_mac80211::mlme::Work;
+    for (subtype, receiver, command) in [
+        (12, ADDRESS, u::NL80211_CMD_DEAUTHENTICATE),
+        (10, [0xff; 6], u::NL80211_CMD_DISASSOCIATE),
+    ] {
+        let mlme = interface()?;
+        let (mut native, source) = connected_split_station()?;
+        let frame = ap_frame(receiver, subtype, &[4, 0, 221, 2, 1, 2]);
+        let Work::Drain(drain, retirement) = receive_from_ap(&mut native, source, &frame, 9)?
+        else {
+            return Err("peer disconnect".into());
+        };
+        assert!(retirement.connected && !retirement.transmit);
+        let terminal = check(Terminal::capture(&native, drain, true))?;
+        let notice = check(native.drained(drain, 10))?.notice.ok_or("notice")?;
+        let mut bytes = [0; 256];
+        let event = check(terminal.encode(
+            notice,
+            mlme,
+            Some((drain, &frame)),
+            Encoding::new(&mut bytes, 0, false),
+        ))?;
+        multicast(event);
+        let mut expected = header(mlme, command)?;
+        attr(&mut expected, u::NL80211_ATTR_FRAME, &frame)?;
+        assert_message(&bytes[..event.length], &expected)?;
+        let mut reversed = frame;
+        reversed[4..10].copy_from_slice(&PEER);
+        reversed[10..16].copy_from_slice(&ADDRESS);
+        assert_eq!(
+            terminal.encode(
+                notice,
+                mlme,
+                Some((drain, &reversed)),
+                Encoding::new(&mut bytes, 0, false),
+            ),
+            Err(Error::STALE)
+        );
+    }
     Ok(())
 }

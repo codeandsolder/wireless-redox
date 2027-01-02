@@ -11,8 +11,8 @@ use kernel::{
 use wireless_cfg80211::{
     dispatch::{self, DiscoveryNetdev, Socket, operations::InterfaceConfig, owners, replies},
     inventory::{
-        InterfaceId, InterfaceRegistration, InterfaceView, LinkId, LinkNumber, LinkSpec, Namespace,
-        Registry, WiphyId, capability::Role,
+        InterfaceId, InterfaceRegistration, InterfaceView, Namespace, Registry, WiphyId,
+        capability::Role,
     },
     runtime::interface::{self, Admin, Resource},
 };
@@ -41,8 +41,6 @@ struct Metadata {
     name: [u8; 16],
     ifindex: Option<NonZeroU32>,
     admin: Admin,
-    link: Option<LinkId>,
-    link_closed: bool,
     host_removed: bool,
 }
 
@@ -52,36 +50,16 @@ impl Metadata {
             name: [0; 16],
             ifindex: None,
             admin: Admin::new(id),
-            link: None,
-            link_closed: false,
             host_removed: false,
         }
     }
 
     fn down(&mut self, registry: &mut Registry<'_, Published>) -> DResult<()> {
-        self.admin.stop(registry)?;
-        if let Some(link) = self.link
-            && !self.link_closed
-        {
-            registry.close_link(link)?;
-            self.link_closed = true;
-        }
-        Ok(())
+        self.admin.stop(registry)
     }
 
     /// The caller has joined the original AP/VDEV, not merely the host FIFO.
     fn finish_down(&mut self, registry: &mut Registry<'_, Published>) -> DResult<()> {
-        if !self.admin.can_finish() {
-            return Err(dispatch::Error::BUSY);
-        }
-        if let Some(link) = self.link {
-            if !self.link_closed {
-                return Err(dispatch::Error::BUSY);
-            }
-            registry.retire_link_drained(link)?;
-            self.link = None;
-            self.link_closed = false;
-        }
         if !self.admin.finish(registry, true)? {
             return Err(dispatch::Error::BUSY);
         }
@@ -297,33 +275,7 @@ impl Interfaces {
             return Err(dispatch::Error::NO_DEVICE);
         }
         let meta = &mut record.metadata;
-        let view = registry.terminal_interface(self.net.id(), id)?;
-        let active = meta.admin.start(registry)?;
-        let link = match registry.reserve_link(
-            active,
-            LinkSpec {
-                number: LinkNumber::Legacy,
-                radio: view.spec.radio,
-                address: view.spec.address,
-                channel: None,
-                beacon_interval: None,
-            },
-        ) {
-            Ok(link) => link,
-            Err(error) => {
-                meta.down(registry)?;
-                meta.finish_down(registry)?;
-                return Err(error.into());
-            }
-        };
-        if let Err(error) = registry.publish_link(link) {
-            registry.cancel_link(link)?;
-            meta.down(registry)?;
-            meta.finish_down(registry)?;
-            return Err(error.into());
-        }
-        // Both identities are retained even on an invariant error.
-        meta.link = Some(link);
+        meta.admin.start_legacy(registry, self.net.id())?;
         if let Err(error) = meta.admin.publish(registry) {
             meta.down(registry)?;
             meta.finish_down(registry)?;
@@ -384,7 +336,6 @@ impl Interfaces {
         {
             let meta = &mut record.metadata;
             meta.admin.close(registry)?;
-            meta.down(registry)?;
         }
         Ok(())
     }
@@ -508,7 +459,7 @@ impl Interfaces {
     pub(super) fn bss_close_requested(&self, id: InterfaceId) -> bool {
         self.table
             .get(id)
-            .is_ok_and(|record| record.closing() || record.metadata.link_closed)
+            .is_ok_and(|record| record.closing() || record.metadata.admin.legacy_closing())
     }
 
     pub(super) fn remove(

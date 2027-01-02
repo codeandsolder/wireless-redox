@@ -29,16 +29,9 @@ use crate::{
     nl80211::decoder::{Features, INDEX_LEN, RequestHeader},
 };
 
-/// The exact original initial request's terminal identity, captured
-/// before draining its native owner. The returned original request
-/// allocations remain retained until this event is joined.
+/// A terminal notification limited to an unexposed initial request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PrivateTerminal {
-    connection: mlme::ConnectionId,
-    kind: mlme::RequestKind,
-    peer: [u8; 6],
-    retirement: mlme::Retirement,
-}
+pub struct PrivateTerminal(Terminal);
 
 impl PrivateTerminal {
     /// Capture the exact native request before its private peer is returned.
@@ -46,23 +39,17 @@ impl PrivateTerminal {
     /// # Errors
     /// The ticket does not own an unconnected, nontransmitting drain.
     pub fn capture(native: &mlme::Station, ticket: Ticket) -> Result<Self> {
-        let retirement = native.retirement(ticket).map_err(owners::mlme_error)?;
-        if retirement.connected || retirement.transmit {
+        let terminal = Terminal::capture(native, ticket, false)?;
+        if terminal.retirement.connected || terminal.retirement.transmit {
             return Err(Error::STALE);
         }
-        let request = native.request(ticket.connection()).ok_or(Error::STALE)?;
-        Ok(Self {
-            connection: ticket.connection(),
-            kind: request.kind,
-            peer: request.target.peer().bytes(),
-            retirement,
-        })
+        Ok(Self(terminal))
     }
 
     /// The original connection incarnation.
     #[must_use = "retain the original connection identity"]
     pub const fn connection(self) -> mlme::ConnectionId {
-        self.connection
+        self.0.connection()
     }
 
     /// Emit the terminal notification for the exact retired request.
@@ -76,18 +63,96 @@ impl PrivateTerminal {
         mlme: replies::Mlme,
         output: replies::Encoding<'_>,
     ) -> dispatch::Result<replies::Event> {
+        self.0.encode(notice, mlme, None, output)
+    }
+
+    /// Retain the checked private request in a common notification slot.
+    #[must_use = "retain the checked request for terminal notification delivery"]
+    pub const fn into_terminal(self) -> Terminal {
+        self.0
+    }
+}
+
+/// Original station request and drain identity retained through MLME delivery.
+/// An admitted peer frame or original local TX frame stays with the driver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Terminal {
+    ticket: Ticket,
+    kind: mlme::RequestKind,
+    peer: [u8; 6],
+    local: [u8; 6],
+    association: bool,
+    retirement: mlme::Retirement,
+}
+
+impl Terminal {
+    /// Snapshot the original request before its native owner is returned.
+    /// `association` distinguishes the two phases of a split SME request.
+    ///
+    /// # Errors
+    /// A foreign or non-draining ticket.
+    pub fn capture(native: &mlme::Station, ticket: Ticket, association: bool) -> Result<Self> {
+        let retirement = native.retirement(ticket).map_err(owners::mlme_error)?;
+        let request = native.request(ticket.connection()).ok_or(Error::STALE)?;
+        Ok(Self {
+            ticket,
+            kind: request.kind,
+            peer: request.target.peer().bytes(),
+            local: request.target.local().bytes(),
+            association,
+            retirement,
+        })
+    }
+
+    /// Original connection incarnation.
+    #[must_use = "retain the original connection identity"]
+    pub const fn connection(self) -> mlme::ConnectionId {
+        self.ticket.connection()
+    }
+
+    /// Emit the terminal notification after the exact drain has joined.
+    /// A split SME expects the original management frame. The combined
+    /// SME consumes a disconnect reason or a failed connection result.
+    ///
+    /// # Errors
+    /// A stale notice, foreign frame, or insufficient output.
+    pub fn encode(
+        self,
+        notice: mlme::Notice,
+        mlme: replies::Mlme,
+        frame: Option<(Ticket, &[u8])>,
+        output: replies::Encoding<'_>,
+    ) -> dispatch::Result<replies::Event> {
         let mlme::Notice::Disconnected(id, retirement) = notice else {
             return Err(dispatch::Error::STALE);
         };
-        if id != self.connection || retirement != self.retirement {
+        if id != self.connection() || retirement != self.retirement {
             return Err(dispatch::Error::STALE);
         }
-        // No frame was received during private preparation. The split
-        // SME's no-response notification carries the original peer;
-        // the combined SME receives a failed connection result.
+        if self.kind == mlme::RequestKind::Authenticate
+            && let Some((ticket, bytes)) = frame
+        {
+            if ticket != self.ticket {
+                return Err(Error::STALE);
+            }
+            return self.split_disconnect(bytes, mlme, output);
+        }
+        if retirement.connected {
+            let (reason, from_ap) = match retirement.cause {
+                mlme::Cause::Local(_, reason) => (reason, false),
+                mlme::Cause::Peer(_, reason) => (reason, true),
+                _ => (0, false),
+            };
+            return mlme.disconnected(reason, from_ap, None, output);
+        }
         match self.kind {
             mlme::RequestKind::Authenticate => {
-                mlme.timeout(replies::MlmeFrame::Authentication, self.peer, output)
+                let phase = if self.association {
+                    replies::MlmeFrame::Association
+                } else {
+                    replies::MlmeFrame::Authentication
+                };
+                mlme.timeout(phase, self.peer, output)
             }
             mlme::RequestKind::Connect => {
                 let status = match retirement.cause {
@@ -113,6 +178,48 @@ impl PrivateTerminal {
                 )
             }
         }
+    }
+
+    fn split_disconnect(
+        self,
+        bytes: &[u8],
+        mlme: replies::Mlme,
+        output: replies::Encoding<'_>,
+    ) -> dispatch::Result<replies::Event> {
+        use wireless_ieee80211::frame::{Frame, FrameType};
+        let frame = Frame::parse(bytes).map_err(|_| Error::PROTOCOL)?;
+        let addresses = frame.addresses().ok_or(Error::PROTOCOL)?;
+        let (kind, reason, from_ap) = match self.retirement.cause {
+            mlme::Cause::Local(kind, reason) => (kind, reason, false),
+            mlme::Cause::Peer(kind, reason) => (kind, reason, true),
+            _ if self.retirement.transmit => (wire::DisconnectKind::Deauthentication, 3, false),
+            _ => return Err(Error::STALE),
+        };
+        let directed = if from_ap {
+            addresses.transmitter == self.peer
+                && (addresses.receiver == self.local || addresses.receiver == [0xff; 6])
+        } else {
+            addresses.transmitter == self.local && addresses.receiver == self.peer
+        };
+        if !directed
+            || addresses.bssid != Some(self.peer)
+            || frame.control().frame_type() != FrameType::Management
+            || frame.control().subtype() != kind.subtype()
+            || frame.body().first_chunk() != Some(&reason.to_le_bytes())
+        {
+            return Err(Error::STALE);
+        }
+        let event = match kind {
+            wire::DisconnectKind::Deauthentication => replies::FrameEvent::Deauthentication {
+                frame: bytes,
+                reconnect: false,
+            },
+            wire::DisconnectKind::Disassociation => replies::FrameEvent::Disassociation {
+                frame: bytes,
+                reconnect: false,
+            },
+        };
+        mlme.frame(event, output)
     }
 }
 
@@ -1098,7 +1205,8 @@ impl<B: AsRef<[u8]>> Connection<B> {
         ))
     }
 
-    /// Accept the actual association command from the original split SME.
+    /// Accept the actual association command from the split SME, including
+    /// an explicit handoff to its dedicated connection socket.
     ///
     /// # Errors
     /// Foreign socket, stale connection, incompatible topology or MLME phase.

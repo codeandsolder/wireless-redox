@@ -16,7 +16,7 @@ use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mac80211::tx_scheduler::Policy as SchedulerPolicy;
 use wireless_mt7925::{
     clc::Environment,
-    host_regulatory::{self, BoardLimit, Domain, Snapshot},
+    host_regulatory::{self, Domain, Program, Snapshot},
     profile::{self, Mode, Profile},
 };
 
@@ -182,7 +182,7 @@ impl Initial {
         live: &mut Live<'_, Physical<H>>,
         boot: &Boot<'_>,
         policy: &Policy<'_>,
-        mut board: impl FnMut(Channel) -> Option<BoardLimit<'board>>,
+        mut board: impl FnMut(Channel) -> Option<Program<'board>>,
     ) -> Result<Self> {
         if !environment(policy.domain, policy.shared.environment)
             || live.context.host_gate().allowed()
@@ -219,7 +219,7 @@ fn program<'board, H: Host>(
     profile: Profile,
     domain: Domain,
     snapshot: Snapshot<'_>,
-    board: impl FnMut(Channel) -> Option<BoardLimit<'board>>,
+    board: impl FnMut(Channel) -> Option<Program<'board>>,
 ) -> Result<Channels> {
     let mut output =
         wireless_core::Arena::allocate(snapshot.channels.len(), host_regulatory::empty)?;

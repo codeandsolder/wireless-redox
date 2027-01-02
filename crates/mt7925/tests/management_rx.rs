@@ -65,6 +65,7 @@ fn fixture_with(
     assert_ne!(physical.incarnation, LIFETIME);
     let link = Link {
         station: physical,
+        interface_wlan: interface.wlan,
         peer: PEER,
         id: 0,
         lifetime: LIFETIME,
@@ -77,13 +78,10 @@ fn fixture_with(
     };
     let mut native = mlme::Station::new(
         NonZeroU64::MIN,
-        mlme::Timing {
-            reports_ack: true,
-            firmware_sme: false,
-            driver_ms: NonZeroU32::MIN.saturating_add(999),
-            external_ms: NonZeroU32::MIN.saturating_add(999),
-            firmware_ms: NonZeroU32::MIN.saturating_add(999),
-        },
+        wireless_mt7925::management_tx::timing(
+            NonZeroU32::MIN.saturating_add(999),
+            NonZeroU32::MIN.saturating_add(999),
+        ),
     );
     check(native.up())?;
     let (_, effect) = check(native.start(
@@ -701,26 +699,44 @@ fn management_tx_slot_survives_timeout_and_qualified_terminal_retirement() -> Te
     check(slot.rollback(receipt, &mut native))?;
     check(slot.arm(receipt, binding, &mut native))?;
     let (_, deadline) = native.deadline().ok_or("deadline")?;
-    let Work::SendAuthentication(next) = check(native.expire(first, deadline))?.work else {
+    let work = check(native.expire(first, deadline))?.work;
+    let Work::SendAuthentication(next) = work else {
         return Err("retry".into());
     };
+    assert!(!slot.blocks(work));
     let retry = check(Receipt::new(binding, &native, next))?;
     assert!(slot.validate(receipt, binding, &native).is_err());
+    check(slot.reserve(retry, binding, &native, &frame))?;
+    assert!(slot.blocks(work));
+    check(slot.arm(retry, binding, &mut native))?;
     assert_eq!(
         slot.reserve(retry, binding, &native, &frame),
         Err(TxError::Busy)
     );
-    // A real late ACK joins the old physical allocation, but cannot
-    // acknowledge the new logical transmission.
+    // Both previous frames may still be held by the device at the last
+    // retry. Return them out of order, with the original ACK arriving
+    // even later than the final retry's completion.
+    let (_, second) = native.deadline().ok_or("retry deadline")?;
+    let work = check(native.expire(next, second))?.work;
+    let Work::SendAuthentication(last) = work else {
+        return Err("final retry".into());
+    };
+    assert!(!slot.blocks(work));
+    let final_tx = check(Receipt::new(binding, &native, last))?;
+    check(slot.reserve(final_tx, binding, &native, &frame))?;
+    check(slot.arm(final_tx, binding, &mut native))?;
+    assert!(slot.rollback(receipt, &mut native).is_err());
+    check(slot.finish(retry, true))?;
+    assert!(native.tx_status(next, true, second).is_err());
+    assert_eq!(slot.finish(retry, false), Err(TxError::Stale));
+    check(slot.finish(final_tx, true))?;
+    check(native.tx_status(last, true, second))?;
+    assert!(slot.occupied());
     check(slot.finish(receipt, true))?;
     assert!(native.tx_status(first, true, deadline).is_err());
-    check(slot.reserve(retry, binding, &native, &frame))?;
     assert_eq!(slot.finish(receipt, false), Err(TxError::Stale));
-    check(slot.arm(retry, binding, &mut native))?;
-    check(slot.finish(retry, true))?;
-    check(native.tx_status(next, true, deadline))?;
     assert!(!slot.occupied());
-    assert!(Receipt::new(binding, &native, next).is_err());
+    assert!(Receipt::new(binding, &native, last).is_err());
     Ok(())
 }
 

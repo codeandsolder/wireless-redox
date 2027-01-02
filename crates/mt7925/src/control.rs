@@ -1455,7 +1455,8 @@ impl InitialPeer {
         Ok(bss.selectors)
     }
 
-    /// Encode the BSS update before the original peer install.
+    /// Encode the BSS update before the original peer install. The MLD
+    /// record uses the local interface address even for a single link.
     /// # Errors
     /// Invalid or stale client link configuration.
     #[inline(never)]
@@ -1463,9 +1464,17 @@ impl InitialPeer {
         self,
         registry: &Registry,
         target: Target,
+        local: [u8; 6],
         output: &'a mut [u8],
     ) -> Result<Request<'a>, Error> {
-        self.encode_bss(registry, target, false, output)
+        if local == self.address {
+            return Err(Error::Target);
+        }
+        let membership = BssMembership {
+            mode: BssMode::Single,
+            mac: local,
+        };
+        self.encode_bss(registry, target, false, membership, output)
     }
 
     /// Encode the accepted association on the original authenticated peer.
@@ -1478,7 +1487,11 @@ impl InitialPeer {
         target: Target,
         output: &'a mut [u8],
     ) -> Result<Request<'a>, Error> {
-        self.encode_bss(registry, target, true, output)
+        let membership = registry
+            .tx_bss_ref(target.interface())?
+            .and_then(|bss| bss.membership)
+            .ok_or(Error::Target)?;
+        self.encode_bss(registry, target, true, membership, output)
     }
 
     /// Program the complete contention table on the same BSS transaction.
@@ -1505,6 +1518,7 @@ impl InitialPeer {
         registry: &Registry,
         target: Target,
         associated: bool,
+        membership: BssMembership,
         output: &'a mut [u8],
     ) -> Result<Request<'a>, Error> {
         let selectors = self.selectors(registry, target, associated)?;
@@ -1535,8 +1549,9 @@ impl InitialPeer {
                 },
             },
         )?;
-        bss.channel(self.channel)?;
         bss.qos(self.phy.qos)?;
+        bss.mld(registry, membership)?;
+        bss.channel(self.channel)?;
         bss.finish()
     }
 

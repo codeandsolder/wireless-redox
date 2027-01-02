@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Concrete Wyse MT7925 production module ownership. Initial discovery
-//! exposes qualified passive discovery; RF transmit, connection and data
-//! remain unavailable until their respective owners are qualified.
+//! Wyse MT7925 module ownership. The verified board selects either passive
+//! discovery or a single-link station with userspace authentication.
 
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::pin::Pin;
@@ -18,9 +17,7 @@ use wireless_cfg80211::{
     },
     inventory::{
         InterfaceId, InterfaceView, Namespace, Physical as RadioMember, Registry, WiphyId,
-        capability,
     },
-    nl80211::uapi as u,
     regulatory as rf,
     runtime::{
         production::{
@@ -33,7 +30,7 @@ use wireless_cfg80211::{
 use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mac80211::{mlme, tx_scheduler};
 use wireless_mt7925::{
-    board_policy::{Board, Identity, Installation},
+    board_policy::{Board, Identity, Installation, frontend::Frontend as StationFrontend},
     cqm, mac_rx, offchannel,
     pci::RingKind,
     profile,
@@ -109,16 +106,11 @@ impl dispatch::Policy for Composite {
         self.0.discovery_netdev(namespace, index)
     }
     fn supports(&self, id: Option<WiphyId>, command: u8) -> bool {
-        matches!(
-            command,
-            u::NL80211_CMD_GET_WIPHY
-                | u::NL80211_CMD_GET_INTERFACE
-                | u::NL80211_CMD_NEW_INTERFACE
-                | u::NL80211_CMD_TRIGGER_SCAN
-                | u::NL80211_CMD_ABORT_SCAN
-                | u::NL80211_CMD_GET_SCAN
-                | u::NL80211_CMD_GET_STATION
-        ) && self.0.supports(id, command)
+        let frontend = self
+            .1
+            .as_ref()
+            .map_or(StationFrontend::PASSIVE, |board| board.frontend());
+        frontend.supports(command) && self.0.supports(id, command)
     }
     fn limits(&self, id: WiphyId) -> Limits<'_> {
         self.0.limits(id)
@@ -249,6 +241,10 @@ struct Gate {
     faulted: bool,
     mcu: u64,
     rx: u64,
+    ethernet: u64,
+    control: u64,
+    dropped: u64,
+    data_errors: u64,
     rejected: u64,
     terminal: u64,
 }
@@ -391,6 +387,31 @@ struct PendingControl {
 }
 
 impl PendingControl {
+    #[inline(never)]
+    fn log_failure(&self, error: dispatch::Error) {
+        let stage = match self.effect.as_ref().map(|(_, effect)| &effect.work) {
+            Some(mlme::Work::Prepare(_)) => "peer preparation",
+            Some(mlme::Work::MarkAuthenticated(_)) => "authentication acknowledgement",
+            Some(mlme::Work::SplitAuthentication(..)) => "split authentication",
+            Some(
+                mlme::Work::SendAuthentication(_)
+                | mlme::Work::SendExternalAuthentication(..)
+                | mlme::Work::RetrySplitAuthentication(..),
+            ) => "authentication transmit",
+            Some(mlme::Work::PrepareAssociation(_)) => "association preparation",
+            Some(mlme::Work::SendAssociation(..)) => "association transmit",
+            Some(mlme::Work::InstallAssociation(..)) => "association installation",
+            Some(mlme::Work::SetPort(..)) => "controlled port",
+            Some(mlme::Work::Drain(..) | mlme::Work::Recover(_)) => "peer retirement",
+            _ => "management notification",
+        };
+        pr_err!(
+            "MT7925 native management work retained during {}: {:?}\n",
+            stage,
+            error
+        );
+    }
+
     fn empty(&self) -> bool {
         self.effect.is_none()
             && self.routed.is_none()
@@ -719,10 +740,7 @@ impl Effects for Callbacks {
             .ok_or(dispatch::Error::STALE)
             .and_then(|destination| destination.execute(&mut pending));
         if let Err(error) = result {
-            pr_err!(
-                "MT7925 native management transition retained: {:?}\n",
-                error
-            );
+            pending.log_failure(error);
             self.notify(true);
         }
     }
@@ -795,7 +813,7 @@ impl Effects for Callbacks {
                 }
             }
             if let Err(error) = destination.execute(&mut pending) {
-                pr_err!("MT7925 native management work retained: {:?}\n", error);
+                pending.log_failure(error);
                 self.notify(true);
                 return;
             }
@@ -1001,10 +1019,19 @@ impl production_rx::Observer for ControlRx {
         _: wireless_mt7925::rx_admission::Link,
         result: DResult<production_rx::Report>,
     ) {
-        if result.is_err() {
-            self.callbacks.notify(true);
+        let mut gate = self.callbacks.0.gate.lock();
+        match result {
+            Ok(report) => {
+                gate.ethernet = gate.ethernet.saturating_add(report.ethernet as u64);
+                gate.control = gate.control.saturating_add(report.control as u64);
+                gate.dropped = gate.dropped.saturating_add(report.dropped as u64);
+            }
+            Err(_) => {
+                gate.data_errors = gate.data_errors.saturating_add(1);
+                drop(gate);
+                self.callbacks.notify(true);
+            }
         }
-        self.callbacks.rejected();
     }
 }
 
@@ -1197,26 +1224,16 @@ unsafe impl Host for Wyse {
                 streams: 2,
                 random_scan: false,
             },
-            common: capability::Common {
-                roles: capability::Role::Station.bit(),
-                features: 0,
-                extended: [0; 4],
-                mlo_roles: 0,
-                max_links: 1,
-                netns: false,
-            },
+            common: StationFrontend::PASSIVE.capabilities(),
             combinations: &[],
             configuration: Configuration {
                 interfaces: const { NonZeroUsize::new(1).unwrap() },
                 host_capacity: const { NonZeroUsize::new(64).unwrap() },
                 host_budget: const { NonZeroUsize::new(32).unwrap() },
-                timing: mlme::Timing {
-                    reports_ack: false,
-                    firmware_sme: false,
-                    driver_ms: const { NonZeroU32::new(1000).unwrap() },
-                    external_ms: const { NonZeroU32::new(10000).unwrap() },
-                    firmware_ms: const { NonZeroU32::new(10000).unwrap() },
-                },
+                timing: wireless_mt7925::management_tx::timing(
+                    const { NonZeroU32::new(1000).unwrap() },
+                    const { NonZeroU32::new(10000).unwrap() },
+                ),
                 limits: Limits::default(),
             },
             scheduler: tx_scheduler::Policy::UNMETERED,
@@ -1230,10 +1247,15 @@ unsafe impl Host for Wyse {
         let installation = self.installation.take().ok_or(ENODEV)?;
         let (initial, board) =
             board_policy::prepare::<Self, _>(self.identity, live, &mut boot, installation)?;
+        let station = board.stock_client();
         self.board = Some(Arc::new(board, GFP_KERNEL)?);
-        pr_info!(
-            "MT7925 native firmware boot and receive-only regulatory transaction acknowledged\n"
-        );
+        if station {
+            pr_info!("MT7925 native firmware boot and 2412 MHz station transaction acknowledged\n");
+        } else {
+            pr_info!(
+                "MT7925 native firmware boot and receive-only regulatory transaction acknowledged\n"
+            );
+        }
         Ok(initial)
     }
     fn scan(&mut self, _: &Published) -> Result<Option<physical::Scan<WyseScan>>> {
@@ -1336,6 +1358,13 @@ unsafe impl Host for Wyse {
         self.close()?;
         *self.callbacks.0.pending.lock() = PendingControl::default();
         let gate = self.callbacks.0.gate.lock();
+        pr_info!(
+            "MT7925 data RX: ethernet {}, control {}, dropped {}, errors {}\n",
+            gate.ethernet,
+            gate.control,
+            gate.dropped,
+            gate.data_errors
+        );
         pr_info!(
             "MT7925 native retired: MCU {}, other RX {}, rejected {}, terminal {}, faulted {}\n",
             gate.mcu,

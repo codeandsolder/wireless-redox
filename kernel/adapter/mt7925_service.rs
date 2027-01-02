@@ -562,6 +562,17 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
             .map(|done| done.then_some(PeerEventsJoined(receipt)))
     }
 
+    /// Consume both finite host RX prefixes and the command mailbox.
+    /// A client whose peer WCID stays reserved can make progress without
+    /// claiming that no future physical event will name that WCID.
+    pub(super) fn drain_retired_prefixes(
+        &self,
+        context: &Context,
+        receipt: wireless_mt7925::station::RemovedPeer,
+    ) -> Result<bool> {
+        self.drain_event_prefixes(context, DrainOwner::Peer(receipt))
+    }
+
     fn admit_event_drain<'a>(
         &self,
         context: &'a Context,

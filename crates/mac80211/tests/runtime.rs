@@ -363,6 +363,81 @@ fn actual_mlme_gates_control_then_data_and_exact_terminal_retirement() -> Test {
 }
 
 #[test]
+fn saturated_data_queue_keeps_credit_for_the_group_key_reply() -> Test {
+    let mut radio = radio()?;
+    let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
+    let mut peer = check(radio.register(
+        &sta,
+        id,
+        PortPolicy {
+            clear_control: false,
+            ..POLICY
+        },
+        KeyOwner::Hardware,
+        [runtime::SequenceSource::Device; 16],
+    ))?;
+    associate(&mut sta, id, link, prep)?;
+    stage_key(&mut peer, 1)?;
+    let epoch = peer.keys().epoch(0).ok_or("PTK epoch")?;
+    authorize(&peer, &mut sta, true, 7)?;
+    let data = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
+    let control = check(radio.add_queue(
+        &peer,
+        &sta,
+        0,
+        Traffic::ControlPort(Some(Tid::new(7).ok_or("tid")?)),
+    ))?;
+    for _ in 0..63 {
+        check(enqueue(&mut radio, &peer, &sta, data, packet(0x800)))?;
+    }
+    let waiting = packet(0x800);
+    let original = waiting.as_ptr();
+    let rejected = enqueue(&mut radio, &peer, &sta, data, waiting)
+        .err()
+        .ok_or("data took the control credit")?;
+    assert_eq!(rejected.packet.as_ptr(), original);
+    assert_eq!(
+        rejected.reason,
+        Error::Queue(wireless_mac80211::tx_scheduler::Error::Full)
+    );
+    let reply = packet(0x888e);
+    let reply_ptr = reply.as_ptr();
+    check(radio.enqueue_control(
+        &peer,
+        &sta,
+        control,
+        reply,
+        |skb| {
+            Ethernet::from_wire(Span::linear(skb.as_ref()))
+                .ok()
+                .map(|f| f.header)
+        },
+        runtime::ControlOptions {
+            no_encrypt: false,
+            cookie: Some(nz(1)?),
+            now_us: 6001,
+        },
+    ))?;
+    let queue = next(&mut radio, Ac::Voice)?;
+    let (skb, ticket) = check(radio.reserve(&peer, &sta, queue, |_| 31))?.into_parts();
+    assert_eq!(skb.as_ptr(), reply_ptr);
+    let publication = check(radio.prepare(&peer, &sta, ticket))?;
+    assert_eq!(publication.protection(), Protection::Hardware(epoch));
+    check(radio.arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta))))?;
+    check(radio.return_queue(queue, 6002))?;
+    check(radio.complete(publication, Completion::Unmeasured, 6003))?;
+    // Completing control restores the reserve. The first data completion
+    // lets the original backpressured skb rejoin the ordinary queue.
+    let queue = next(&mut radio, Ac::BestEffort)?;
+    let (_skb, ticket) = check(radio.reserve(&peer, &sta, queue, |_| 31))?.into_parts();
+    let publication = check(radio.prepare(&peer, &sta, ticket))?;
+    check(radio.arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta))))?;
+    check(radio.return_queue(queue, 6004))?;
+    check(radio.complete(publication, Completion::Unmeasured, 6005))?;
+    check(enqueue(&mut radio, &peer, &sta, data, rejected.packet))
+}
+
+#[test]
 fn rekey_and_port_revocation_between_mapping_and_doorbell_are_fenced() -> Test {
     let mut radio = radio()?;
     let (mut sta, id, link, prep) = station(1, Security::Controlled)?;

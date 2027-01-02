@@ -84,6 +84,21 @@ pub struct BoardLimit<'a> {
     pub spreading: Option<&'a Rates>,
 }
 
+/// Independent antenna evidence or a pinned firmware controller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Program<'a> {
+    /// Explicit board, antenna and SAR bounds.
+    Bounds(BoardLimit<'a>),
+    /// Original two-chain HE20 controller for one installed Wyse radio.
+    Stock(crate::board_policy::stock::Reference),
+}
+
+impl<'a> From<BoardLimit<'a>> for Program<'a> {
+    fn from(bounds: BoardLimit<'a>) -> Self {
+        Self::Bounds(bounds)
+    }
+}
+
 /// Invalid or incomplete host snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -156,7 +171,7 @@ fn resolve_channel(
     band: BandProfile,
     snapshot: ChannelSnapshot,
     environment: Environment,
-    board: Option<BoardLimit<'_>>,
+    board: Option<Program<'_>>,
 ) -> HostChannel<'_> {
     let bits = snapshot.flags | band.flags();
     let mut resolved = HostChannel {
@@ -168,6 +183,27 @@ fn resolve_channel(
         ..empty()
     };
     let Some(board) = board else {
+        return resolved;
+    };
+    let Program::Bounds(board) = board else {
+        use crate::board_policy::stock;
+        if snapshot.channel == stock::PRIMARY
+            && environment == Environment::Indoor
+            && snapshot.reg_power_dbm == 20
+            && snapshot.antenna_gain_dbi == 6
+            && bits & flags::PSD == 0
+            && stock::matches_band(band)
+            && access(snapshot, environment, Access::Client) == Access::Client
+        {
+            let cap = snapshot.power_dbm.min(band.power_dbm()).saturating_mul(2);
+            if let Ok(limit) = i8::try_from(cap.min(i32::from(stock::CEILING)))
+                && limit > -127
+            {
+                resolved.access = Access::Client;
+                resolved.limit = limit;
+                resolved.rates = Some(&stock::RATES);
+            }
+        }
         return resolved;
     };
     if board.conducted == i8::MIN
@@ -223,11 +259,11 @@ fn resolve_channel(
 ///
 /// # Errors
 /// Invalid country/environment, incomplete/foreign inventory or workspace.
-pub fn resolve<'out, 'board: 'out>(
+pub fn resolve<'out, 'board: 'out, P: Into<Program<'board>>>(
     profile: Profile,
     domain: Domain,
     snapshot: Snapshot<'_>,
-    mut board: impl FnMut(Channel) -> Option<BoardLimit<'board>>,
+    mut board: impl FnMut(Channel) -> Option<P>,
     output: &'out mut [HostChannel<'board>],
 ) -> Result<Policy<'out>, Error> {
     let country =
@@ -252,7 +288,13 @@ pub fn resolve<'out, 'board: 'out>(
             .bands()
             .find(|band| band.band() == row.channel.band)
             .ok_or(Error::Inventory)?;
-        *slot = resolve_channel(band, row, environment, board(row.channel));
+        let program = board(row.channel).map(Into::into);
+        if matches!(program, Some(Program::Stock(_)))
+            && (country.bytes() != *b"PL" || profile.streams() != 2 || profile.antenna_mask() != 3)
+        {
+            return Err(Error::Domain);
+        }
+        *slot = resolve_channel(band, row, environment, program);
         seen |= bit;
     }
     if seen != expected {

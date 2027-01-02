@@ -76,6 +76,9 @@ impl Source {
         {
             return Err(Error::Stale);
         }
+        if interface.wlan != link.interface_wlan {
+            return Err(Error::Stale);
+        }
         let parent = registry
             .active(interface.epoch, interface.wlan)
             .ok_or(Error::Stale)?;

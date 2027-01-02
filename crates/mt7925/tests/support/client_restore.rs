@@ -137,7 +137,19 @@ fn restores_exact_original_disconnected_basic_and_activates_both_owners() -> Res
             let (peer, removed) = retire(&mut registry, &original, connected, multi)?;
             let old = registry.tx_bss(original.interface)?.ok_or(Error::Target)?;
             assert_eq!(old.basic_station(), peer);
-            assert_eq!(old.membership.is_some(), multi);
+            let mode = if multi {
+                control::BssMode::Multi {
+                    primary: original.interface,
+                    link: 0,
+                    eml: false,
+                }
+            } else {
+                control::BssMode::Single
+            };
+            assert_eq!(
+                old.membership,
+                Some(control::BssMembership { mode, mac: LOCAL })
+            );
             assert!(old.channel.is_some());
             assert!(old.edca.is_some());
             registry.release_removed_after_fence(removed, peer)?;
@@ -203,6 +215,49 @@ fn restores_exact_original_disconnected_basic_and_activates_both_owners() -> Res
             assert_ne!(next, peer);
             assert!(registry.release_removed_after_fence(removed, next).is_err());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_restoration_without_a_device_fence_never_reuses_a_wire_identity() -> Result<(), Error> {
+    use wireless_mt7925::station::{Error as StationError, PEER_END};
+    for separate_bmc in [false, true] {
+        let mut registry = Registry::new(EPOCH);
+        let original = install(&mut registry, separate_bmc)?;
+        let mut retired = Vec::new();
+        let mut previous = None;
+        for _ in 1..PEER_END - u16::from(separate_bmc) {
+            let (peer, _) = retire(&mut registry, &original, true, false)?;
+            let removal = registry.removed_peer(original.interface, NonZeroU64::MIN)?;
+            if let Some(old) = previous {
+                assert!(registry.retire_peer_wcid(old, peer).is_err());
+            }
+            assert!(
+                registry
+                    .retire_peer_wcid(removal, original.broadcast)
+                    .is_err()
+            );
+            assert!(!retired.contains(&peer.wlan));
+            registry.retire_peer_wcid(removal, peer)?;
+            retired.push(peer.wlan);
+            previous = Some(removal);
+            let ticket = registry.begin_restore_client(original.interface)?;
+            let mut wire = [0; 36];
+            let request = control::restore_client(&registry, ticket, &mut wire)?;
+            assert_eq!(request.bytes(), original.wire);
+            Plan::new(&registry, ticket, &[request])?.complete(&mut registry, Outcome::Accepted)?;
+            registry.activate_restored_client(ticket)?;
+            for &wlan in &retired {
+                assert!(registry.active(EPOCH, wlan).is_none());
+            }
+        }
+        assert_eq!(
+            registry.reserve_peer(original.interface, NonZeroU64::MIN, 0, NonZeroU64::MIN),
+            Err(StationError::Full)
+        );
+        let another = registry.reserve_interface()?;
+        assert_eq!(registry.reserve_broadcast(another), Err(StationError::Full));
     }
     Ok(())
 }

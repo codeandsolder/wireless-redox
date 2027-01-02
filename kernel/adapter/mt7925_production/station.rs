@@ -304,10 +304,19 @@ pub(crate) struct PrivatePeer {
     pub(crate) returned: bool,
 }
 
+fn termination_frame(header: &[u8], body: &[u8]) -> dispatch::Result<KVVec<u8>> {
+    let length = header.len().checked_add(body.len()).ok_or(dispatch::Error::INVALID)?;
+    let mut bytes = KVVec::with_capacity(length, GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+    bytes.extend_from_slice(header, GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+    bytes.extend_from_slice(body, GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
+    Ok(bytes)
+}
+
 /// Terminal resources remain with the exact interface until the original
 /// cache hold and netlink delivery have joined.
 pub(crate) struct TerminalConnection {
     pub(crate) notice: super::mt7925_runtime_control::notices::Terminal,
+    pub(crate) frame: Option<(mlme::Ticket, KVVec<u8>)>,
     pub(crate) retired: Option<Retired<RequestBuffer>>,
     pub(crate) released: Option<wireless_cfg80211::runtime::connection::Released<RequestBuffer>>,
 }
@@ -351,6 +360,7 @@ pub(crate) struct StationOwner {
     qos_map: Option<KVVec<u8>>,
     admin_effect: Option<mlme::Effect>,
     termination_ies: Option<(mlme::Ticket, KVVec<u8>)>,
+    pub(crate) termination_frame: Option<(mlme::Ticket, KVVec<u8>)>,
     terminal_wait_capacity: bool,
     retirement_wait: bool,
 }
@@ -440,6 +450,7 @@ impl StationOwner {
             qos_map: None,
             admin_effect: None,
             termination_ies: None,
+            termination_frame: None,
             terminal_wait_capacity: false,
             retirement_wait: false,
         } ? Error))
@@ -898,7 +909,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             }
             closed_data |= was_open && owner.data_drain == DataDrain::Pending;
             if owner.management_effect.is_some() {
-                pass.effects = true;
+                pass.effects |= Self::management_effect_ready(owner);
                 continue;
             }
             pass.effects |= Self::retained_effect_ready(owner);
@@ -922,7 +933,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 Ok(effect) if effect != mlme::Effect::NONE => {
                     owner.observe_effect(effect);
                     owner.management_effect = Some(effect);
-                    pass.effects = true;
+                    pass.effects |= Self::management_effect_ready(owner);
                 }
                 Ok(_) => {
                     // A matching due deadline must advance, retire, or
@@ -1613,6 +1624,25 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .ok_or(dispatch::Error::STALE)?
             .returned = true;
         self.private_drain(id, ticket)?;
+        // SAFETY: the caller returned the exact CPU-only peer, and
+        // private_drain proves that no physical/shared producer was armed.
+        unsafe { self.join_retired_drain(registry, id, ticket, now) }
+    }
+
+    /// Complete a retained drain under Core. Only effects for this exact
+    /// ticket may have accumulated while the transport was being retired.
+    ///
+    /// # Safety
+    /// The caller has joined all producers that can access the original
+    /// connection's memory, transmit grants or management requests.
+    #[inline(never)]
+    pub(crate) unsafe fn join_retired_drain(
+        &mut self,
+        registry: &mut Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        now: u64,
+    ) -> dispatch::Result<Retired<RequestBuffer>> {
         let owner = self.station_mut(id)?;
         if let Some(effect) = owner.management_effect {
             if !matches!(effect.work, mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)
@@ -1625,12 +1655,29 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if admin.is_some_and(|effect| !matches!(effect.work, mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)) {
             return Err(dispatch::Error::BUSY);
         }
-        // SAFETY: the caller returned the exact CPU-only peer, and
-        // private_drain proves that no physical/shared producer was armed.
+        // SAFETY: the caller joined all original physical owners.
         let retired = unsafe { self.connection_drained(registry, id, ticket, now) }?;
         let owner = self.station_mut(id)?;
         owner.admin_effect = None;
         Ok(retired)
+    }
+
+    /// A finite RX/mailbox prefix exceeded one service budget. Return
+    /// this exact effect to the worker without waiting for another TX.
+    pub(crate) fn continue_retirement(
+        &mut self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+    ) -> dispatch::Result<()> {
+        let owner = self.station_mut(id)?;
+        if owner.admin_effect.is_none_or(|effect| {
+            !matches!(effect.work, mlme::Work::Drain(current, _) | mlme::Work::Recover(current) if current == ticket)
+        }) {
+            return Err(dispatch::Error::STALE);
+        }
+        owner.retirement_wait = false;
+        self.wake_deadline();
+        Ok(())
     }
 
     /// Select the original private vs exposed ownership path, not an
@@ -1923,10 +1970,12 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             Some(_) => return Err(dispatch::Error::STALE),
             None => &[],
         };
+        let notification = termination_frame(bytes, &[])?;
         owner
             .management_tx
             .reserve_termination(receipt, binding, &owner.native, bytes, ies)
             .map_err(management_tx_error)?;
+        owner.termination_frame = Some((ticket, notification));
         let (Some(frame), Some(storage)) = (frame.take(), storage.take()) else {
             return Err(dispatch::Error::PROTOCOL);
         };
@@ -2130,6 +2179,15 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
+    fn management_effect_ready(owner: &StationOwner) -> bool {
+        // A superseding administrative drain may consume the pending
+        // work without transmitting. Otherwise retire_management wakes
+        // the deadline and effect workers after the old slot is returned.
+        owner.management_effect.is_some_and(|effect| {
+            owner.admin_effect.is_some() || !owner.management_tx.blocks(effect.work)
+        })
+    }
+
     fn retained_effect_ready(owner: &StationOwner) -> bool {
         let Some(effect) = owner.admin_effect else {
             return false;
@@ -2159,7 +2217,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         self.stations
             .iter()
             .flatten()
-            .find(|owner| owner.management_effect.is_some() || Self::retained_effect_ready(owner))
+            .find(|owner| Self::management_effect_ready(owner) || Self::retained_effect_ready(owner))
             .map(|owner| owner.id)
     }
 
@@ -2304,9 +2362,19 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             },
             error,
         })?;
+        // Retain only the authenticated header and admitted body, with
+        // no hardware crypto trailer or stale DMA-backed references.
+        let termination = matches!(frame.header.control.subtype(), 10 | 12)
+            .then(|| termination_frame(frame.wire_header, frame.body))
+            .transpose()?;
         let effect = binding
             .receive(capture, &mut owner.native, &frame, scratch, now)
             .map_err(management_error)?;
+        if let (Some(bytes), mlme::Work::Drain(ticket, retirement)) = (termination, effect.work)
+            && matches!(retirement.cause, mlme::Cause::Peer(..))
+        {
+            owner.termination_frame = Some((ticket, bytes));
+        }
         owner.observe_effect(effect);
         // Only a beacon admitted against the actual installed association
         // may renew its exact original RF set. A changed or expired AP
@@ -2685,7 +2753,8 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 .terminal_connection
                 .as_ref()
                 .ok_or(dispatch::Error::STALE)?;
-            let event = terminal.notice.encode(notice, mlme, output)?;
+            let frame = terminal.frame.as_ref().map(|(ticket, bytes)| (*ticket, bytes.as_slice()));
+            let event = terminal.notice.encode(notice, mlme, frame, output)?;
             owner.mlme_inflight = Some(receipt);
             return Ok(event);
         }
@@ -4038,13 +4107,25 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             |_| dispatch::InterfaceState::default(),
             |owner| dispatch::InterfaceState {
                 connected: owner.native.connected(),
-                connection_owner: owner.connection.as_ref().and_then(|connection| {
-                    let binding = connection.binding();
-                    binding.socket_owner().or(binding.exchange_owner())
-                }),
+                // AUTHENTICATE binds its exchange, while ASSOCIATE can
+                // establish the durable owner on a separate socket.
+                connection_owner: owner
+                    .connection
+                    .as_ref()
+                    .and_then(|connection| connection.binding().socket_owner()),
                 ibss_joined: false,
             },
         )
+    }
+
+    /// Only the installed connection can identify an associated scan
+    /// entry. A cache hold also exists during authentication and teardown.
+    pub(crate) fn associated_bss(&self, id: InterfaceId) -> Option<dispatch::bss::Id> {
+        let owner = Self::find(&self.stations, id.wire()).ok()?;
+        let binding = owner.connection.as_ref()?.binding();
+        owner.native.association(binding.id())?;
+        let request = owner.native.request(binding.id())?;
+        (owner.id == id && !request.target.mld()).then_some(binding.bss())
     }
 
     pub(crate) fn ssid(&self, id: InterfaceId) -> Option<&[u8]> {

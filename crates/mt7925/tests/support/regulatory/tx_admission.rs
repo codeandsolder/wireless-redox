@@ -147,6 +147,7 @@ fn install_peer(
     Ok(PeerContext {
         link: RxLink {
             station,
+            interface_wlan: interface.wlan,
             peer: PEER,
             id,
             lifetime,

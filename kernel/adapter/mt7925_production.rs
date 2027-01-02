@@ -595,6 +595,20 @@ where
                 .copied()
                 .any(station_keys::supported_cipher);
         }
+        if matches!(
+            command,
+            u::NL80211_CMD_AUTHENTICATE
+                | u::NL80211_CMD_ASSOCIATE
+                | u::NL80211_CMD_DEAUTHENTICATE
+                | u::NL80211_CMD_DISASSOCIATE
+        ) {
+            return self.configuration.limits.auth_mask != 0
+                && self
+                    .profile
+                    .hardware()
+                    .roles()
+                    .contains(wireless_mt7925::profile::Role::Station);
+        }
         if command == u::NL80211_CMD_SET_STATION {
             return self
                 .profile
@@ -893,7 +907,7 @@ where
             .scan
             .as_ref()
             .ok_or(dispatch::Error::UNSUPPORTED)?
-            .next_bss(interface, after, now_ms))
+            .next_bss(interface, after, now_ms, self.data.associated_bss(interface.id)))
     }
 
     fn close(&mut self, registry: &mut Registry<'_, I>, _: WiphyId) {

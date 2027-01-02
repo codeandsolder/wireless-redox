@@ -362,32 +362,40 @@ where
                 let data = &mut (project)(frontend)?.data;
                 data.data_key_bindings(registry, route, &mut bindings)?;
                 // An identical reinstall succeeds without resetting hardware PN.
-                let first = producer
+                let install = producer
                     .data_key(route.binding.source(), scope, |table| {
                         if !table.has_programmed() {
-                            return Ok(true);
+                            return Ok(Some(wireless_mt7925::key::Admission::Initial));
                         }
-                        if table.epoch(route.index).is_none() {
+                        if table.epoch(route.index).is_some() {
+                            match table.stage(
+                                route.index,
+                                algorithm,
+                                initial,
+                                &mut proposed,
+                                &mut retired,
+                            ) {
+                                Ok(Install::Existing(_)) => return Ok(None),
+                                Err(wireless_mac80211::rx_security::Error::RetireRequired) => {}
+                                _ => return Err(dispatch::Error::UNSUPPORTED),
+                            }
+                        }
+                        let current = table
+                            .current_receive_group()
+                            .filter(|key| key.index != route.index)
+                            .ok_or(dispatch::Error::UNSUPPORTED)?;
+                        if table.epoch(current.index).map(|key| key.algorithm()) != Some(algorithm) {
                             return Err(dispatch::Error::UNSUPPORTED);
                         }
-                        match table.stage(
-                            route.index,
-                            algorithm,
-                            initial,
-                            &mut proposed,
-                            &mut retired,
-                        ) {
-                            Ok(Install::Existing(_)) => Ok(false),
-                            _ => Err(dispatch::Error::UNSUPPORTED),
-                        }
+                        Ok(Some(wireless_mt7925::key::Admission::Rotate(current)))
                     })
                     .map_err(errno)??;
-                if !first {
+                let Some(admission) = install else {
                     return Ok(None);
-                }
+                };
                 let tx = data.station_mut(route.interface)?.peer_mut()?;
                 producer
-                    .take_initial_key(scope, tx)
+                    .take_active_key(scope, admission, tx)
                     .map(Some)
                     .map_err(|_| dispatch::Error::BUSY)
             })?
@@ -395,6 +403,14 @@ where
         let Some(mut lease) = lease else {
             return Ok(ResultValue::Ack);
         };
+        if let wireless_mt7925::key::Admission::Rotate(current) = lease.admission() {
+            if lease.keys().end_receive_group_overlap(current).is_err() {
+                if live.association.restore_key(lease).is_err() {
+                    live.netdev_fault();
+                }
+                return Err(dispatch::Error::STALE);
+            }
+        }
         let mut fault = false;
         let result =
             match lease
@@ -413,10 +429,13 @@ where
                             {
                                 fault = true;
                             }
-                            if !table.stable() || table.has_programmed() {
+                            if !table.stable()
+                                || table.phase(operation.identity())
+                                    != Ok(wireless_mac80211::rx_security::Phase::Retryable)
+                            {
                                 fault = true;
                             }
-                            pr_warn!("mt7925: initial data key programming failed: {:?}\n", error);
+                            pr_warn!("mt7925: data key programming failed: {:?}\n", error);
                             Err(dispatch::Error::PROTOCOL)
                         }
                     }

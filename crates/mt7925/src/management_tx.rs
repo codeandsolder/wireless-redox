@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Exact native management transmission ownership, independent of data TXQs.
 
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64};
 use wireless_ieee80211::{block_ack, element::Elements, frame::Frame, management::Header};
 use wireless_mac80211::{
     mlme::{self, Transmission, policy::Algorithm, wire},
@@ -10,6 +10,20 @@ use wireless_mac80211::{
 };
 
 use crate::management_rx::Binding;
+
+/// Timing for the native host SME. Each management transmission owns
+/// a status slot until its exact completion or cancellation. The MLME
+/// must keep the corresponding TX ticket pending during that interval.
+#[must_use = "use the timing of the actual management transport"]
+pub const fn timing(driver_ms: NonZeroU32, external_ms: NonZeroU32) -> mlme::Timing {
+    mlme::Timing {
+        reports_ack: true,
+        firmware_sme: false,
+        driver_ms,
+        external_ms,
+        firmware_ms: external_ms,
+    }
+}
 
 /// Failure to qualify the original physical MLME transmission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -446,14 +460,13 @@ enum Phase {
     Armed,
 }
 
-/// One physical in-flight management packet for a station.
-///
-/// A newer
-/// timeout/retry may supersede its ticket, but cannot steal its slot.
-/// The same packet, PID and DMA owner must retire before a new reservation.
+/// One active management exchange, including the original receipts of
+/// timed-out attempts. Each physical packet retains its own DMA mapping,
+/// firmware token and status PID until its actual completion.
 #[derive(Debug, Default)]
 pub struct Slot {
     pending: Option<(Receipt, Phase)>,
+    superseded: [Option<Receipt>; mlme::policy::MAX_TRIES as usize - 1],
     serial: u64,
     terminal: Option<(mlme::Ticket, bool)>,
 }
@@ -461,8 +474,47 @@ pub struct Slot {
 impl Slot {
     /// Whether the original physical packet has not yet retired.
     #[must_use = "join physical ownership before retiring the connection"]
-    pub const fn occupied(&self) -> bool {
-        self.pending.is_some()
+    pub fn occupied(&self) -> bool {
+        self.pending.is_some() || self.superseded.iter().any(Option::is_some)
+    }
+
+    /// Only a new attempt of the same exchange may overtake an armed
+    /// frame. Wait for older attempts before starting a different exchange.
+    #[must_use = "retain blocked work for the physical completion wake"]
+    pub fn blocks(&self, work: mlme::Work) -> bool {
+        if !self.occupied() {
+            return false;
+        }
+        let (mlme::Work::SendAuthentication(next)
+        | mlme::Work::SendExternalAuthentication(_, next)
+        | mlme::Work::RetrySplitAuthentication(_, _, next)
+        | mlme::Work::SendAssociation(next, _)) = work
+        else {
+            return false;
+        };
+        let Some((receipt, Phase::Armed)) = self.pending else {
+            return true;
+        };
+        let Purpose::Mlme(old, kind) = receipt.purpose else {
+            return true;
+        };
+        if old.connection() != next.connection()
+            || old == next
+            || self.superseded.iter().all(Option::is_some)
+        {
+            return true;
+        }
+        match (kind, work) {
+            (Transmission::OpenAuthentication, mlme::Work::SendAuthentication(_)) => false,
+            (Transmission::Association { previous }, mlme::Work::SendAssociation(_, ap)) => {
+                previous != ap
+            }
+            (
+                Transmission::SplitAuthentication { exchange, .. },
+                mlme::Work::RetrySplitAuthentication(current, previous, _),
+            ) => exchange != current || old != previous,
+            _ => true,
+        }
     }
 
     /// Reserve exactly one current transmission prior to native staging.
@@ -528,9 +580,6 @@ impl Slot {
         station: &mlme::Station,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        if self.occupied() {
-            return Err(Error::Busy);
-        }
         if let Purpose::Action { serial, .. } = receipt.purpose
             && self.serial.checked_add(1) != Some(serial.get())
         {
@@ -538,6 +587,29 @@ impl Slot {
         }
         receipt.check(binding, station)?;
         receipt.check_frame(bytes)?;
+        if self.occupied() {
+            let Some((original, Phase::Armed)) = self.pending else {
+                return Err(Error::Busy);
+            };
+            let (Purpose::Mlme(old, kind), Purpose::Mlme(next, retry)) =
+                (original.purpose, receipt.purpose)
+            else {
+                return Err(Error::Busy);
+            };
+            if original.binding != binding
+                || kind != retry
+                || old == next
+                || station.transmission(old).is_ok()
+            {
+                return Err(Error::Busy);
+            }
+            let slot = self
+                .superseded
+                .iter_mut()
+                .find(|r| r.is_none())
+                .ok_or(Error::Busy)?;
+            *slot = Some(original);
+        }
         if let Purpose::Action { serial, .. } = receipt.purpose {
             self.serial = serial.get();
         }
@@ -643,6 +715,10 @@ impl Slot {
     /// Foreign receipt or inconsistent positive terminal evidence.
     pub fn finish(&mut self, receipt: Receipt, acked: bool) -> Result<(), Error> {
         self.check_finish(receipt, acked)?;
+        if let Some(slot) = self.superseded.iter_mut().find(|r| **r == Some(receipt)) {
+            *slot = None;
+            return Ok(());
+        }
         if let Purpose::Termination { ticket, .. } = receipt.purpose {
             self.terminal = Some((ticket, acked));
         }
@@ -654,6 +730,9 @@ impl Slot {
     /// # Errors
     /// Foreign or positive never-armed receipt.
     pub fn check_finish(&self, receipt: Receipt, acked: bool) -> Result<(), Error> {
+        if self.superseded.contains(&Some(receipt)) {
+            return Ok(());
+        }
         let (original, phase) = self.pending.ok_or(Error::Stale)?;
         if original != receipt {
             return Err(Error::Stale);

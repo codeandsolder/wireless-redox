@@ -563,14 +563,16 @@ impl ScanState {
         interface: InterfaceView,
         after: Option<bss::Id>,
         now_ms: u64,
+        associated: Option<bss::Id>,
     ) -> Option<replies::ScanResult<'_>> {
         let view = self.cache.view(self.cache.next(after, now_ms)?, now_ms)?;
         Some(replies::ScanResult {
             interface,
             generation: self.cache.generation(),
-            bss: view,
             now_ms,
-            status: None,
+            status: (view.held && associated == Some(view.id))
+                .then_some(replies::BssStatus::Associated(None)),
+            bss: view,
             // The currently implemented station path uses ordinary BSSs,
             // never fabricated multi-link usage.
             use_for: 1,
