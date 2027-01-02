@@ -167,11 +167,19 @@ PL indoor <valid-from-ms> <valid-until-ms>
 22 26 26 26 13 19 25 26
 ```
 
-For channel 36 replace the last two lines together.
+For channel 36 at 20 MHz replace the last two lines together.
 
 ```text
 5180 HE20 3 3 <permanent-address>
 37 25 26 26 9 15 21 26
+```
+
+For channel 36 at 80 MHz use the separate stock observation below.
+The primary is 5180 MHz and the center is 5210 MHz.
+
+```text
+5180 HE80 3 3 <permanent-address>
+37 25 26 26 9 15 21 26 28 28 28 28 28
 ```
 
 The timestamps use the same Unix millisecond window as the range format.
@@ -180,19 +188,23 @@ chain masks and the installed radio's permanent MAC address. The address
 is six colon-separated hexadecimal octets. Keep the actual record local.
 
 The last line holds the signed half-dBm caps for CCK, OFDM, HT20, VHT20,
-HE26, HE52, HE106 and HE242, in that order. The reference comes from the
-stock driver's `txpower_sku` report while associated on this channel.
+HE26, HE52, HE106 and HE242, in that order. The HE80 profile appends
+HT40, VHT40, VHT80, HE484 and HE996. The reference comes from the stock
+driver's `txpower_sku` report while associated at the specified width.
 Before provisioning, verify the self-managed PL domain, both active
-chains, permanent address and HE20 link, and compare every rate in each
-of these rows. A different table requires a separate profile. No
+chains, permanent address and negotiated HE link. Compare every rate in
+each of these rows. A different table requires a separate profile. No
 antenna gain or radiated power measurement is inferred from this report.
 The 5 GHz report includes an inactive CCK row. Keep its value for the
 evidence comparison. CCK has no entries in the 5 GHz transmit table.
 
 The board requires the original PCI identity, both firmware image
 digests, a matching permanent address, two chains and HE capability.
-The host restricts the selected band to 20 MHz and excludes EHT.
-Only the selected primary receives transmit rates. Both regulatory owners enforce
+The host limits the selected band to the profile width and excludes EHT.
+The HE80 record covers the four 20 MHz components of the contiguous
+5170–5250 MHz block. A narrower link must retain channel 36 as its
+primary. Channels 40, 44 and 48 cannot act as independent transmit
+primaries. Both regulatory owners enforce
 the current country and board limits. Firmware rules can narrow the
 table further, including disabling CCK. The shared policy requires
 fresh network evidence for client traffic and never permits initiation.
