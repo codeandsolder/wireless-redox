@@ -681,16 +681,97 @@ fn check_client(
         0,
     ))?;
     assert!(board.power(bonded).is_none());
+    check_client_grant(r.shared, &board, def, row.limit)
+}
+
+#[test]
+fn eighty_mhz_reference_bonds_components_only_under_channel_36() -> Result<(), String> {
+    let record = "wireless-redox-wyse-stock-v1\nPL indoor 100 10100\n5180 HE80 3 3 02:01:02:03:04:05\n37 25 26 26 9 15 21 26 28 28 28 28 28\n";
+    for invalid in [
+        record.replace("HE80", "HE20"),
+        record.replace("5180", "5200"),
+        record.replace("28 28", "28 29"),
+        record.replace("28 28 28 28 28", ""),
+    ] {
+        assert!(calibrated_board(&invalid, caps()?).is_err());
+    }
+    let board = calibrated_board(record, caps()?)?;
+    let profile = checked(Profile::new(caps()?, board.profile_limits(FRONTEND)))?;
+    let mut ws = Workspace::new(profile, &board);
+    let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
+    let mut out = vec![host_regulatory::empty(); r.snapshot.channels.len()];
+    let native = checked(host_regulatory::resolve(
+        profile,
+        r.domain,
+        r.snapshot,
+        |c| board.limit(c),
+        &mut out,
+    ))?;
+    let primary = ch(Band::Ghz5, 36);
+    let def = checked(rf::ChannelDef::new(
+        primary,
+        rf::Width::Mhz80,
+        5_210_000,
+        None,
+        0,
+    ))?;
+    let mut active = Vec::new();
+    for row in native
+        .channels
+        .iter()
+        .filter(|row| row.access != Access::Listen)
+    {
+        active.push(row.channel.number);
+        assert_eq!(row.width, Width::Mhz80);
+        assert_eq!(row.limit, 28);
+        assert_eq!(row.secondary_only, row.channel != primary);
+        let rates = row.rates.ok_or("no bonded SKU")?;
+        assert_eq!(rates.mcs, [[26; 10], [28; 10], [28; 10], [-127; 10]]);
+        assert_eq!(rates.he, [9, 15, 21, 26, 28, 28, -127].map(|cap| [cap; 12]));
+        let same_span = checked(rf::ChannelDef::new(
+            row.channel,
+            rf::Width::Mhz80,
+            5_210_000,
+            None,
+            0,
+        ))?;
+        assert_eq!(board.power(same_span).is_some(), row.channel == primary);
+    }
+    assert_eq!(active, [36, 40, 44, 48]);
+    for width in [rf::Width::Mhz20, rf::Width::Mhz40] {
+        assert!(
+            board
+                .power(checked(def.primary_contiguous(width))?)
+                .is_some()
+        );
+    }
+    let too_wide = checked(rf::ChannelDef::new(
+        primary,
+        rf::Width::Mhz160,
+        5_250_000,
+        None,
+        0,
+    ))?;
+    assert!(board.power(too_wide).is_none());
+    check_client_grant(r.shared, &board, def, 28)
+}
+
+fn check_client_grant(
+    policy: rf::Policy<'_>,
+    board: &Board<&[PowerRange]>,
+    def: rf::ChannelDef,
+    limit: i8,
+) -> Result<(), String> {
     let history = rf::History::fresh(
         NonZeroU64::MIN,
         0,
-        vec![rf::DfsSlot::empty(); r.shared.channels.len()],
+        vec![rf::DfsSlot::empty(); policy.channels.len()],
     )
     .map_err(|(e, _)| format!("{e:?}"))?;
     let mut authority = rf::Authority::start(
         rf::Resources {
             history,
-            policy: r.shared,
+            policy,
             grants: [rf::GrantSlot::empty(); 1],
             networks: [rf::NetworkSlot::empty(); 1],
         },
@@ -718,10 +799,7 @@ fn check_client(
     ))?;
     request.operation = rf::Operation::Client(network);
     let grant = checked(owner.request(request, 2))?;
-    assert_eq!(
-        grant.admission.conducted_mbm,
-        Some(i32::from(row.limit) * 50)
-    );
+    assert_eq!(grant.admission.conducted_mbm, Some(i32::from(limit) * 50));
     assert_eq!(grant.admission.expires_ms, 5000);
     checked(owner.withdraw_network(network, 3))?;
     assert!(owner.validate(grant.ticket, true, 3).is_err());

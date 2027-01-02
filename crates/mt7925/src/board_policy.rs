@@ -531,7 +531,7 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
             let ceiling = if let Some(reference) = self.installation.reference
                 && reference.primary().band == band
             {
-                limit.width = Width::Mhz20;
+                limit.width = limit.width.min(reference.calibration.width);
                 reference.calibration.ceiling
             } else {
                 ceiling
@@ -576,7 +576,9 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
     #[must_use = "missing installation evidence means receive-only"]
     pub fn limit(&self, channel: Channel) -> Option<Program<'static>> {
         if let Some(reference) = self.installation.reference {
-            return (channel == reference.primary()).then_some(Program::Stock(reference));
+            return reference
+                .component(channel)
+                .then_some(Program::Stock(reference));
         }
         let freq = channel.frequency_khz()?;
         self.span_power(freq.checked_sub(10_000)?, freq.checked_add(10_000)?)

@@ -282,6 +282,7 @@ const fn host(band: Band, number: u16, limit: i8) -> HostChannel<'static> {
         ofdm_width: Width::Mhz160,
         he_width: Width::Mhz160,
         access: Access::Initiate,
+        secondary_only: false,
         limit,
         rates: None,
         density: None,
@@ -850,6 +851,51 @@ fn bonded_sku_intersects_density_and_rate_envelopes() -> Result<(), String> {
     assert_eq!(&record[1..110], &[(-20_i8).to_le_bytes()[0]; 109]);
     assert_eq!(&record[110..122], &[(-14_i8).to_le_bytes()[0]; 12]);
     assert_eq!(&record[434..], &[(-5_i8).to_le_bytes()[0]; 16]);
+    Ok(())
+}
+
+#[test]
+fn secondary_components_carry_a_bonded_client_but_cannot_be_primaries() -> Result<(), String> {
+    let image = image()?;
+    let config = configure(&image, 1)?;
+    let channels = [36, 40, 44, 48].map(|n| HostChannel {
+        secondary_only: n != 36,
+        access: Access::Client,
+        ..host(Band::Ghz5, n, 28)
+    });
+    let policy = Policy {
+        country: check(Country::new(*b"PL"))?,
+        environment: Environment::Indoor,
+        world_fallback: false,
+        unii: 0x1f,
+        eht: false,
+        streams: 2,
+        channels: &channels,
+    };
+    let mut radio = Regulatory::new(EPOCH);
+    let mut table = Table::new();
+    let mut link = RegulatoryLink::default();
+    let mut session = Session::new(EPOCH);
+    let mut rx = [0; 1024];
+    let mut tx = [0; 8192];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut rx);
+    check(radio.apply(config, policy, &mut table, &mut transport, &mut tx))?;
+    let client = Usage::Client(Client::Legacy);
+    for row in channels {
+        let n = row.channel.number;
+        let info = radio
+            .advertisement(&table, row.channel)
+            .ok_or("missing component")?;
+        assert_eq!(info.conducted.is_some(), n == 36);
+        for (center, width) in [(42, Bandwidth::Mhz80), (n, Bandwidth::Mhz20)] {
+            let context = channel(Band::Ghz5, n, center, width);
+            check(radio.permit(&table, context, Usage::Listen, Phy::He))?;
+            assert_eq!(
+                radio.permit(&table, context, client, Phy::He).is_ok(),
+                n == 36
+            );
+        }
+    }
     Ok(())
 }
 

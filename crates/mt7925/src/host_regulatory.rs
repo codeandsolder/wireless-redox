@@ -123,6 +123,7 @@ pub const fn empty() -> HostChannel<'static> {
         ofdm_width: Width::Mhz20,
         he_width: Width::Mhz20,
         access: Access::Listen,
+        secondary_only: false,
         limit: -127,
         rates: None,
         density: None,
@@ -189,7 +190,7 @@ fn resolve_channel(
         Program::Bounds(bounds) => bounds,
         Program::Stock(reference) => {
             let calibration = reference.calibration;
-            if snapshot.channel == reference.primary()
+            if reference.component(snapshot.channel)
                 && environment == Environment::Indoor
                 && snapshot.reg_power_dbm == calibration.reg_power_dbm
                 && snapshot.antenna_gain_dbi == 6
@@ -202,6 +203,7 @@ fn resolve_channel(
                     && limit > -127
                 {
                     resolved.access = Access::Client;
+                    resolved.secondary_only = snapshot.channel != reference.primary();
                     resolved.limit = limit;
                     resolved.rates = Some(&calibration.rates);
                 }
