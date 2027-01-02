@@ -185,26 +185,29 @@ fn resolve_channel(
     let Some(board) = board else {
         return resolved;
     };
-    let Program::Bounds(board) = board else {
-        use crate::board_policy::stock;
-        if snapshot.channel == stock::PRIMARY
-            && environment == Environment::Indoor
-            && snapshot.reg_power_dbm == 20
-            && snapshot.antenna_gain_dbi == 6
-            && bits & flags::PSD == 0
-            && stock::matches_band(band)
-            && access(snapshot, environment, Access::Client) == Access::Client
-        {
-            let cap = snapshot.power_dbm.min(band.power_dbm()).saturating_mul(2);
-            if let Ok(limit) = i8::try_from(cap.min(i32::from(stock::CEILING)))
-                && limit > -127
+    let board = match board {
+        Program::Bounds(bounds) => bounds,
+        Program::Stock(reference) => {
+            let calibration = reference.calibration;
+            if snapshot.channel == reference.primary()
+                && environment == Environment::Indoor
+                && snapshot.reg_power_dbm == calibration.reg_power_dbm
+                && snapshot.antenna_gain_dbi == 6
+                && bits & flags::PSD == 0
+                && reference.matches_band(band)
+                && access(snapshot, environment, Access::Client) == Access::Client
             {
-                resolved.access = Access::Client;
-                resolved.limit = limit;
-                resolved.rates = Some(&stock::RATES);
+                let cap = snapshot.power_dbm.min(band.power_dbm()).saturating_mul(2);
+                if let Ok(limit) = i8::try_from(cap.min(i32::from(calibration.ceiling)))
+                    && limit > -127
+                {
+                    resolved.access = Access::Client;
+                    resolved.limit = limit;
+                    resolved.rates = Some(&calibration.rates);
+                }
             }
+            return resolved;
         }
-        return resolved;
     };
     if board.conducted == i8::MIN
         || board.sar == i8::MIN

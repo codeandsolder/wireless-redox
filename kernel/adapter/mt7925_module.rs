@@ -1308,12 +1308,16 @@ unsafe impl Host for Wyse {
             pump_budget: const { NonZeroUsize::new(32).unwrap() },
         };
         let installation = self.installation.take().ok_or(ENODEV)?;
+        let station = installation.reference;
         let (initial, board) =
             board_policy::prepare::<Self, _>(self.identity, live, &mut boot, installation)?;
-        let station = board.stock_client();
         self.board = Some(Arc::new(board, GFP_KERNEL)?);
-        if station {
-            pr_info!("MT7925 native firmware boot and 2412 MHz station transaction acknowledged\n");
+        if let Some(reference) = station {
+            let mhz = reference.primary().frequency_khz().ok_or(EINVAL)? / 1_000;
+            pr_info!(
+                "MT7925 native firmware boot and {} MHz station transaction acknowledged\n",
+                mhz
+            );
         } else {
             pr_info!(
                 "MT7925 native firmware boot and receive-only regulatory transaction acknowledged\n"
