@@ -7,7 +7,7 @@ use wireless_mac80211::{
     rx_security::{Algorithm, Install, Keys, Phase, Scope, Traffic},
 };
 use wireless_mt7925::{
-    key::{Batch, Binding, Error, Failure, Inventory, PAYLOAD_LEN},
+    key::{Admission, Batch, Binding, Error, Failure, Inventory, PAYLOAD_LEN},
     pci::RingKind,
     session::{Epoch, Session},
     station::{self, Registry},
@@ -227,6 +227,28 @@ fn all_data_ciphers_program_exact_firmware_fields_and_retire_key() -> Result<(),
 }
 
 #[test]
+fn disconnect_removes_the_pairwise_key_after_closing_the_parent() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let (parent, binding) = peer(&mut registry, 0)?;
+    registry.close(binding.station)?;
+    let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
+    let install = stage(&mut keys, Algorithm::Ccmp128, 0)?;
+    let mut mock = Mock::new(Mode::Accepted);
+    let mut storage = Inventory::new();
+    let batch = Batch::new(&registry, &keys, install, &[binding], &mut storage)?;
+    assert_eq!(execute(&batch, &mut keys, &mut mock, &mut registry), Ok(()));
+
+    registry.close(parent)?;
+    let remove = keys.begin_remove(install.identity())?;
+    let batch = Batch::new(&registry, &keys, remove, &[binding], &mut storage)?;
+    assert_eq!(execute(&batch, &mut keys, &mut mock, &mut registry), Ok(()));
+    assert_eq!(keys.phase(install.identity())?, Phase::Retired);
+    assert_eq!(registry.record(binding.station)?.data_key(), None);
+    assert_eq!(mock.payloads.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn complete_mlo_inventory_and_partial_failure() -> Result<(), Error> {
     for (mode, expected) in [
         (Mode::Accepted, Phase::Live),
@@ -410,6 +432,113 @@ fn one_hardware_key_per_scope_and_no_reinstall() -> Result<(), Error> {
         Batch::new(&registry, &keys, second, &[binding], &mut Inventory::new()),
         Err(Error::MultipleKeys)
     ));
+    assert!(
+        Batch::build(
+            &registry,
+            &keys,
+            second,
+            &[binding],
+            &mut Inventory::new(),
+            Admission::Rotate(operation.identity()),
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn rotate_receive_group_without_clearing_firmware_or_reprogramming_the_peer() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let (interface, binding) = peer(&mut registry, 0)?;
+    let peer_before = registry.record(binding.station)?;
+    let mut keys = Keys::new(
+        Scope::Group {
+            peer: PEER,
+            link: NonZeroU64::MIN.saturating_add(100),
+        },
+        true,
+    );
+    let mut inventory = Inventory::new();
+    let mut mock = Mock::new(Mode::Accepted);
+    let mut preceding = None;
+    for (index, fill) in [(1, 0x11), (2, 0x22), (1, 0x33), (2, 0x44)] {
+        let current = keys.current_receive_group();
+        if let Some(key) = current {
+            keys.end_receive_group_overlap(key)?;
+            if let Some(previous) = preceding {
+                assert_eq!(keys.phase(previous)?, Phase::Retired);
+            }
+        }
+        let mut proposed = Some(vec![fill; 16]);
+        let mut retired = None;
+        let Install::Program(operation) =
+            keys.stage(index, Algorithm::Ccmp128, None, &mut proposed, &mut retired)?
+        else {
+            return Err(Error::Inventory);
+        };
+        assert_eq!(retired.is_some(), preceding.is_some());
+        if let Some(old) = current {
+            assert!(
+                Batch::initial(&registry, &keys, operation, &[binding], &mut inventory).is_err()
+            );
+            assert!(
+                Batch::build(
+                    &registry,
+                    &keys,
+                    operation,
+                    &[binding],
+                    &mut inventory,
+                    Admission::Rotate(operation.identity()),
+                )
+                .is_err()
+            );
+            assert_eq!(keys.phase(old)?, Phase::Live);
+        }
+        let admission = current.map_or(Admission::Initial, Admission::Rotate);
+        let batch = Batch::build(
+            &registry,
+            &keys,
+            operation,
+            &[binding],
+            &mut inventory,
+            admission,
+        )?;
+        assert_eq!(execute(&batch, &mut keys, &mut mock, &mut registry), Ok(()));
+        let wire = mock.payloads.last().ok_or(Error::Inventory)?;
+        assert_eq!(u16::from(wire[1]), interface.wlan);
+        assert_eq!((wire[12], wire[24]), (1, index));
+        assert_eq!(
+            registry.record(interface)?.data_key(),
+            Some(operation.identity())
+        );
+        assert_eq!(registry.record(binding.station)?, peer_before);
+        if let Some(old) = current {
+            assert_eq!(keys.live(old.index), Some(old));
+            assert!(keys.end_receive_group_overlap(old).is_err());
+        }
+        assert_eq!(
+            keys.stage(
+                index,
+                Algorithm::Ccmp128,
+                None,
+                &mut Some(vec![fill; 16]),
+                &mut None
+            )?,
+            Install::Existing(operation.identity())
+        );
+        preceding = current;
+    }
+    registry.close(binding.station)?;
+    registry.close(interface)?;
+    let current = keys.current_receive_group().ok_or(Error::Inventory)?;
+    keys.end_receive_group_overlap(current)?;
+    let operation = keys.begin_remove(current)?;
+    let batch = Batch::new(&registry, &keys, operation, &[binding], &mut inventory)?;
+    assert_eq!(execute(&batch, &mut keys, &mut mock, &mut registry), Ok(()));
+    assert_eq!(mock.payloads.len(), 5);
+    assert_eq!(mock.payloads[4][12], 0);
+    assert_eq!(registry.record(interface)?.data_key(), None);
+    assert_eq!(keys.current_receive_group(), None);
     Ok(())
 }
 
@@ -616,6 +745,25 @@ fn first_group_install_leaves_pairwise_owner_and_activation_unchanged() -> Resul
         true,
     );
     let group_op = stage(&mut gtk, Algorithm::Gcmp128, 2)?;
+    // The device attributes group data to the parent WCID. Do not select
+    // its child by address or by the presence of a pairwise key.
+    let mut raw = [0_u32; 24];
+    raw[0] = 2 << 27;
+    raw[1] = u32::from(interface.wlan) | (1 << 16) | (2 << 21);
+    raw[2] = 10 << 16;
+    raw[3] = (1 << 8) | (2 << 16);
+    raw[8] = 8;
+    raw[12] = 0x4208;
+    let bytes = raw
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let mut metadata =
+        wireless_mt7925::mac_rx::parse(bytes.chunks(7)).map_err(|_| Error::Geometry)?;
+    let resolve = |registry: &Registry, metadata: &wireless_mt7925::mac_rx::Metadata| {
+        wireless_mt7925::rx_admission::data_peer(registry, EPOCH, metadata)
+    };
+    assert_eq!(resolve(&registry, &metadata), None);
     assert_eq!(
         execute(
             &Batch::initial(&registry, &gtk, group_op, &[binding], &mut inventory)?,
@@ -631,5 +779,11 @@ fn first_group_install_leaves_pairwise_owner_and_activation_unchanged() -> Resul
     assert_eq!(after.activation(), interface_before.activation());
     assert_eq!(after.data_key(), Some(group_op.identity()));
     assert_eq!(mock.payloads.len(), 2);
+    assert_eq!(resolve(&registry, &metadata), Some((binding.station, PEER)));
+    metadata.address_type = 1;
+    assert_eq!(resolve(&registry, &metadata), None);
+    metadata.address_type = 3;
+    registry.close(binding.station)?;
+    assert_eq!(resolve(&registry, &metadata), None);
     Ok(())
 }

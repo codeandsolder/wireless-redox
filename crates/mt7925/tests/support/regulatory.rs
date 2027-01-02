@@ -12,13 +12,15 @@ use wireless_mt7925::{
     regulatory::{self, Access, Client, HostChannel, Phy, Policy, Regulatory, Table, Usage, flags},
 };
 
+const NO_CCK: u32 = 1 << 1;
+
 const RULES: [Rule; 6] = [
     Rule {
         start_khz: 2_402_000,
         end_khz: 2_482_000,
         bandwidth_khz: 40_000,
         eirp: 0,
-        flags: 2,
+        flags: NO_CCK,
     },
     Rule {
         start_khz: 5_170_000,
@@ -195,6 +197,7 @@ struct RegulatoryLink {
     sent: Vec<(u8, Vec<u8>)>,
     response: Vec<u8>,
     fail_at: Option<usize>,
+    allow_cck_2ghz: bool,
 }
 
 impl Link for RegulatoryLink {
@@ -222,7 +225,11 @@ impl Link for RegulatoryLink {
             );
             body[8] = u8::try_from(RULES.len()).map_err(|_| Publication::Unpublished(2))?;
             body[12] = 2;
-            for (bytes, rule) in body[28..].as_chunks_mut::<32>().0.iter_mut().zip(RULES) {
+            let mut rules = RULES;
+            if self.allow_cck_2ghz {
+                rules[0].flags &= !NO_CCK;
+            }
+            for (bytes, rule) in body[28..].as_chunks_mut::<32>().0.iter_mut().zip(rules) {
                 for (word, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
                     rule.start_khz / 1000,
                     rule.end_khz / 1000,
@@ -1194,4 +1201,97 @@ mod client_power {
         assert!(ClientPowerPlan::ceiling(-6301).is_err());
         assert!(ClientPowerPlan::ceiling(i32::MIN).is_err());
     }
+}
+
+#[path = "wyse.rs"]
+mod wyse;
+
+#[test]
+fn firmware_sku_has_only_the_referenced_client_channel() -> Result<(), String> {
+    verify_client_sku(false, -127)?;
+    verify_client_sku(true, 22)
+}
+
+fn verify_client_sku(allow_cck_2ghz: bool, expected_cck: i8) -> Result<(), String> {
+    use wireless_mt7925::{
+        board_policy::{Board, Digests, Identity, PowerRange, record::Record},
+        host_regulatory,
+        profile::{BandLimit, Limits, Modes, Profile, Role, Roles},
+    };
+
+    let image = image()?;
+    let mut config = configure(&image, 1)?;
+    config.capabilities.mac = Some([2, 1, 2, 3, 4, 5]);
+    let record = check(Record::parse(wyse::STOCK.as_bytes()))?;
+    let installation = check(record.install(&[] as &[PowerRange], 100, 0))?;
+    let board = check(Board::new(
+        Identity::WYSE,
+        config.capabilities,
+        Digests::WYSE,
+        config.clc,
+        installation,
+        0,
+    ))?;
+    let limits = board.profile_limits(Limits {
+        roles: Roles::one(Role::Station),
+        bands: [Some(BandLimit {
+            width: Width::Mhz160,
+            modes: Modes::ALL,
+            power_dbm: 30,
+        }); 3],
+        streams: 2,
+        random_scan: false,
+    });
+    let profile = check(Profile::new(config.capabilities, limits))?;
+    let mut ws = wyse::Workspace::new(profile, &board);
+    let r = check(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
+    let mut out = vec![host_regulatory::empty(); r.snapshot.channels.len()];
+    let policy = check(host_regulatory::resolve(
+        profile,
+        r.domain,
+        r.snapshot,
+        |c| board.limit(c),
+        &mut out,
+    ))?;
+    let mut radio = Regulatory::new(EPOCH);
+    let mut table = Table::new();
+    let mut link = RegulatoryLink {
+        allow_cck_2ghz,
+        ..Default::default()
+    };
+    let mut session = Session::new(EPOCH);
+    let mut rx = [0; 1024];
+    let mut tx = [0; 8192];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut rx);
+    check(radio.apply(config, policy, &mut table, &mut transport, &mut tx))?;
+
+    let mut active = Vec::new();
+    for (cid, body) in &link.sent {
+        if *cid != 0x2c || body.len() < power::HEADER_LEN || body[4] != 1 {
+            continue;
+        }
+        let (records, remainder) = body[power::HEADER_LEN..].as_chunks::<{ power::RECORD_LEN }>();
+        assert_eq!(remainder, []);
+        for row in records {
+            if row[1..]
+                .iter()
+                .any(|&value| value != (-127_i8).to_le_bytes()[0])
+            {
+                active.push((body[13], row[0]));
+                assert_eq!(&row[1..5], &[expected_cck.cast_unsigned(); 4]);
+                assert_eq!(&row[5..13], &[26; 8]);
+                assert_eq!(&row[110..122], &[13; 12]);
+                assert_eq!(&row[122..134], &[19; 12]);
+                assert_eq!(&row[134..146], &[25; 12]);
+                assert_eq!(&row[146..158], &[26; 12]);
+                assert!(
+                    row[158..]
+                        .iter()
+                        .all(|&value| value == (-127_i8).to_le_bytes()[0])
+                );
+            }
+        }
+    }
+    assert_eq!(active, [(1, 1)]);
+    Ok(())
 }

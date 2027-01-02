@@ -353,6 +353,69 @@ fn independent_addresses_remain_owned_through_creation_change_and_retirement() -
 }
 
 #[test]
+fn station_activation_publishes_one_unassigned_link_until_drained() -> Test {
+    let (mut inventory, wiphy, _) = init()?;
+    let mut registry = inventory.registry();
+    let id = reserve(&mut registry, wiphy)?;
+    registry.bind_ifindex(NS, id, NonZeroU32::MIN)?;
+    registry.publish_interface(id)?;
+    let mut admin = Admin::new(id);
+    admin.start_legacy(&mut registry, NS)?;
+    assert!(registry.resolve_link(id, LinkNumber::Legacy).is_err());
+    admin.publish(&mut registry)?;
+    let first = registry.resolve_link(id, LinkNumber::Legacy)?;
+    let link = registry.live_link(first)?;
+    assert_eq!(link.address, [2, 0, 0, 0, 0, 1]);
+    assert_eq!(link.radio, RADIO);
+    assert_eq!((link.channel, link.beacon_interval), (None, None));
+
+    admin.stop(&mut registry)?;
+    admin.stop(&mut registry)?;
+    assert!(registry.resolve_link(id, LinkNumber::Legacy).is_err());
+    assert!(admin.legacy_closing());
+    assert!(!admin.finish(&mut registry, true)?);
+    admin.joined();
+    assert!(!admin.finish(&mut registry, false)?);
+    assert_eq!(admin.start_legacy(&mut registry, NS), Err(Error::BUSY));
+    assert!(admin.finish(&mut registry, true)?);
+
+    admin.start_legacy(&mut registry, NS)?;
+    admin.publish(&mut registry)?;
+    let next = registry.resolve_link(id, LinkNumber::Legacy)?;
+    assert_ne!(first.lifetime(), next.lifetime());
+    assert!(registry.live_link(first).is_err());
+    admin.close(&mut registry)?;
+    admin.close(&mut registry)?;
+    assert!(registry.resolve_link(id, LinkNumber::Legacy).is_err());
+    assert!(!admin.finish(&mut registry, true)?);
+    admin.joined();
+    assert!(admin.finish(&mut registry, true)?);
+    registry.retire_interface_drained(id)?;
+    Ok(())
+}
+
+#[test]
+fn unexposed_single_link_start_can_roll_back_before_host_publication() -> Test {
+    let (mut inventory, wiphy, _) = init()?;
+    let mut registry = inventory.registry();
+    let id = reserve(&mut registry, wiphy)?;
+    registry.bind_ifindex(NS, id, NonZeroU32::MIN)?;
+    registry.publish_interface(id)?;
+    let mut admin = Admin::new(id);
+    admin.start_legacy(&mut registry, NS)?;
+    admin.stop(&mut registry)?;
+    assert!(admin.finish(&mut registry, true)?);
+    admin.start_legacy(&mut registry, NS)?;
+    admin.publish(&mut registry)?;
+    assert!(registry.resolve_link(id, LinkNumber::Legacy).is_ok());
+    admin.close(&mut registry)?;
+    admin.joined();
+    assert!(admin.finish(&mut registry, true)?);
+    registry.retire_interface_drained(id)?;
+    Ok(())
+}
+
+#[test]
 fn administrative_host_join_does_not_release_original_link_or_physical_capacity() -> Test {
     let (mut inventory, wiphy, _) = init()?;
     let mut registry = inventory.registry();

@@ -23,6 +23,7 @@ const EPOCH: Epoch = Epoch {
     generation: NonZeroU64::MIN,
 };
 const MAC: [u8; 6] = [2, 1, 2, 3, 4, 5];
+const LOCAL: [u8; 6] = [2, 0, 0, 0, 0, 9];
 const SELECTORS: Selectors = Selectors {
     own_mac: 0,
     radio: Some(0),
@@ -2074,7 +2075,7 @@ fn unassociated_interface(registry: &mut Registry) -> Result<Station, Error> {
     let target = registry.target(ticket)?;
     let mut device = [0; 16];
     let mut bss = [0; 128];
-    let dev = control::device(target, SELECTORS, [2, 0, 0, 0, 0, 9], true, &mut device)?;
+    let dev = control::device(target, SELECTORS, LOCAL, true, &mut device)?;
     let mut record = Bss::new(target, SELECTORS, &mut bss)?;
     record.basic(registry, basic(interface, BssState::Disconnected))?;
     Plan::new(registry, ticket, &[dev, record.finish()?])?.complete(registry, Outcome::Accepted)?;
@@ -2102,7 +2103,7 @@ fn unassociated_peer_on(registry: &mut Registry, interface: Station) -> Result<S
     let mut sta_bytes = [0; 128];
     let mut edca = [0; 52];
     let requests = [
-        initial.bss(registry, target, &mut bss_bytes)?,
+        initial.bss(registry, target, LOCAL, &mut bss_bytes)?,
         initial.station(registry, target, &mut sta_bytes)?,
         initial.contention(registry, target, &mut edca)?,
     ];
@@ -2125,6 +2126,25 @@ fn unassociated_peer_on(registry: &mut Registry, interface: Station) -> Result<S
 }
 
 #[test]
+fn prepared_client_can_transmit_the_first_authentication_frame() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let (interface, _) = unassociated_peer(&mut registry)?;
+    let bss = registry.tx_bss_ref(interface)?.ok_or(Error::Target)?;
+    assert_eq!(
+        bss.membership,
+        Some(control::BssMembership {
+            mode: control::BssMode::Single,
+            mac: LOCAL,
+        })
+    );
+    let link = wireless_mt7925::mac_tx::Link::management(bss, initial_peer()?.phy.peer())
+        .map_err(|_| Error::Target)?;
+    assert!(!link.mld);
+    assert_eq!(link.own_mac, SELECTORS.own_mac);
+    Ok(())
+}
+
+#[test]
 fn preparation_failure_retains_the_original_firmware_prefix() -> Result<(), Error> {
     let mut registry = Registry::new(EPOCH);
     let interface = unassociated_interface(&mut registry)?;
@@ -2139,12 +2159,16 @@ fn preparation_failure_retains_the_original_firmware_prefix() -> Result<(), Erro
     let mut bss_bytes = [0; 128];
     let mut sta_bytes = [0; 128];
     let initial = initial_peer()?;
+    assert!(matches!(
+        initial.bss(&registry, target, MAC, &mut bss_bytes),
+        Err(Error::Target)
+    ));
     assert!(
         control::InitialPeer {
             address: [0; 6],
             ..initial
         }
-        .bss(&registry, target, &mut bss_bytes)
+        .bss(&registry, target, LOCAL, &mut bss_bytes)
         .is_err()
     );
     assert!(
@@ -2157,10 +2181,21 @@ fn preparation_failure_retains_the_original_firmware_prefix() -> Result<(), Erro
     );
     let mut edca = [0; 52];
     let requests = [
-        initial.bss(&registry, target, &mut bss_bytes)?,
+        initial.bss(&registry, target, LOCAL, &mut bss_bytes)?,
         initial.station(&registry, target, &mut sta_bytes)?,
         initial.contention(&registry, target, &mut edca)?,
     ];
+    // The first firmware command still reaches the radio on a partial
+    // failure. Its BSS_INFO_MLD must identify our interface, not the AP.
+    assert_eq!(
+        requests[0].bytes().get(44..64),
+        Some(
+            [
+                26, 0, 20, 0, 255, 32, 2, 0, 0, 0, 0, 9, 255, 255, 0, 0, 0, 0, 0, 0
+            ]
+            .as_slice()
+        )
+    );
     let plan = Plan::new(&registry, ticket, &requests)?;
     let outcome = execute_association(&plan, ResultMode::Partial);
     assert_eq!(outcome, Outcome::Failed);

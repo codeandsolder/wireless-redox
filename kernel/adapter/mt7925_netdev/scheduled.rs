@@ -651,10 +651,6 @@ where
     if slot
         .as_ref()
         .is_none_or(|r| r.reservation() != publication.mac().reservation())
-        || !proofs
-            .waveforms
-            .iter()
-            .any(|proof| proof.grant == publication.grant())
     {
         return Err(StageFailure::Private(EINVAL));
     }
@@ -662,11 +658,12 @@ where
         .encode(|registry| {
             route.check(registry, selected).map_err(|_| EACCES)?;
             let (interface, _) = registry.interface(selected).map_err(|_| EACCES)?;
-            if !proofs
-                .waveforms
-                .iter()
-                .any(|entry| entry.interface == interface && entry.grant == publication.grant())
-            {
+            // Admitted beacons renew the live grant while the original
+            // programmed waveform stays pinned. Require the exact interface,
+            // ticket and constraints, allowing only an expiry extension.
+            if !proofs.waveforms.iter().any(|entry| {
+                entry.interface == interface && publication.grant().extends(&entry.grant)
+            }) {
                 return Err(EACCES);
             }
             let record = registry.record(selected).map_err(|_| EACCES)?;

@@ -295,7 +295,7 @@ impl<T, C: Completions<T>, S: ReceiveSink> TxFreeSink<T, C, S> {
     }
 }
 
-impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
+impl<T: Send + 'static, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
     fn discontinuity(&mut self, epoch: Epoch, kind: RingKind) {
         self.other.discontinuity(epoch, kind);
     }
@@ -315,6 +315,7 @@ impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
         if epoch != self.tx.epoch {
             return Err(EINVAL);
         }
+        let mut needs_reap = false;
         let result: Result = {
             let mut slot = self.tx.queue.lock();
             let queue = slot.as_mut().ok_or(ENODEV)?;
@@ -328,7 +329,9 @@ impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
                                 .and_then(|wlan| self.tx.completions.pair_station(owner, wlan));
                         })
                         .map_err(|_| EIO)?;
-                    if let FirmwareProgress::Complete(owner) = progress {
+                    if let FirmwareProgress::Pending = progress {
+                        needs_reap = true;
+                    } else if let FirmwareProgress::Complete(owner) = progress {
                         // Wire count <= 1023, each indication can return at
                         // most one owner. The entire batch capacity is reserved.
                         self.retired
@@ -352,6 +355,14 @@ impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
         result?;
         for record in note.records() {
             self.tx.completions.record(epoch, record);
+        }
+        // A quiet queue may not generate another TX interrupt. Like
+        // mt76, use a firmware release as a second trigger for DMA
+        // cleanup. First consume every ID in this notification under
+        // the queue lock. Only the hardware consumer index can retire
+        // a descriptor, and at most one ring can predate this event.
+        if needs_reap {
+            let _ = self.tx.reap(RingKind::TxData.capacity())?;
         }
         Ok(())
     }

@@ -305,11 +305,13 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         &self,
         mailbox: &Mailbox,
         admission: wireless_mt7925::rx_admission::Link,
-    ) -> core::result::Result<cnm_residency::StationRequest, super::mt7925_setup::DiagnosticFailure> {
+    ) -> core::result::Result<cnm_residency::StationRequest, super::mt7925_setup::DiagnosticFailure>
+    {
         use super::mt7925_setup::DiagnosticFailure;
         let registry = self.registry.lock();
         let boundary = mailbox.boundary().map_err(DiagnosticFailure::Kernel)?;
-        self.cnm.lock()
+        self.cnm
+            .lock()
             .begin_station_probe(&registry, admission, boundary)
             .map_err(DiagnosticFailure::Association)
     }
@@ -319,9 +321,13 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         &self,
         admission: Option<wireless_mt7925::rx_admission::Link>,
         reply: cnm_residency::StationReply<'a>,
-    ) -> core::result::Result<cnm_residency::StationDiagnostic<'a>, super::mt7925_setup::DiagnosticFailure> {
+    ) -> core::result::Result<
+        cnm_residency::StationDiagnostic<'a>,
+        super::mt7925_setup::DiagnosticFailure,
+    > {
         let registry = self.registry.lock();
-        self.cnm.lock()
+        self.cnm
+            .lock()
             .finish_station_probe(&registry, admission, reply)
             .map_err(super::mt7925_setup::DiagnosticFailure::Association)
     }
@@ -445,8 +451,23 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         let result = engine.command(|transport| plan.execute(transport));
         let outcome = match &result {
             Ok(Ok(())) => Outcome::Accepted,
-            Ok(Err(failure)) => failure.outcome,
-            Err(_) => Outcome::Unpublished,
+            Ok(Err(failure)) => {
+                pr_warn!(
+                    "MT7925 {:?} command {} failed: {:?}\n",
+                    ticket.operation(),
+                    failure.index,
+                    failure.reason
+                );
+                failure.outcome
+            }
+            Err(error) => {
+                pr_warn!(
+                    "MT7925 {:?} command submission failed: {:?}\n",
+                    ticket.operation(),
+                    error
+                );
+                Outcome::Unpublished
+            }
         };
         if outcome == Outcome::Accepted
             && ticket.operation() == Operation::Remove
@@ -560,7 +581,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         keys: &mut Keys<K>,
         operation: rx_security::Operation,
         bindings: &[key::Binding],
-        initial: bool,
+        admission: key::Admission,
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
         let (phase, _) = keys
@@ -574,18 +595,14 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             .write(const { key::Inventory::new() });
         let batch = {
             let registry = self.registry.lock();
-            if initial {
-                key::Batch::initial(&registry, keys, operation, bindings, &mut inventory)
-            } else {
-                key::Batch::new(&registry, keys, operation, bindings, &mut inventory)
-            }
+            key::Batch::build(&registry, keys, operation, bindings, &mut inventory, admission)
         }
         .map_err(Failure::Key)?;
         if !context.ready_for(self.status.epoch()) {
             return Err(Failure::Hardware(boot::Error::WrongEpoch));
         }
         for station in batch.affected() {
-            if !initial && self.registry.lock().record(station)?.phase != Phase::Prepared {
+            if !admission.active() && self.registry.lock().record(station)?.phase != Phase::Prepared {
                 self.status.quiesced(station)?;
             }
         }
@@ -716,6 +733,19 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             }
             return Err(error.into());
         }
+        Ok(())
+    }
+
+    /// Keep the closed TXS pool reserved until the device fence. A late
+    /// report cannot be delivered to a replacement peer with the same PID.
+    pub(crate) fn retire_peer_wcid(
+        &self,
+        receipt: station::RemovedPeer,
+        station: Station,
+    ) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        self.status.quiesced(station)?;
+        self.registry.lock().retire_peer_wcid(receipt, station)?;
         Ok(())
     }
 

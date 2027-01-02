@@ -35,7 +35,7 @@ use wireless_mt7925::{
     mac_txs::Status,
     management_rx::{Capture as ManagementCapture, Source as ManagementSource},
     rx::PacketKind,
-    rx_admission::{Binding, DataPolicy, Error as AdmissionError, Link, Policy},
+    rx_admission::{self, Binding, DataPolicy, Error as AdmissionError, Link, Policy},
     rx_dispatch::{
         self, Mpdu, Software,
         peer::{self, KeyLease, Lane, LaneTicket, LinkState, Peer, Released},
@@ -451,7 +451,12 @@ kernel::impl_has_delayed_work! {
 
 fn record_matches(record: Record, link: Link) -> bool {
     record.station == link.station
-        && matches!(record.kind, Kind::Peer { peer, link: id, lifetime, .. } if peer == link.peer && id == link.id && lifetime == link.lifetime)
+        && matches!(
+            record.kind,
+            Kind::Peer { interface, peer, link: id, lifetime }
+                if interface.wlan == link.interface_wlan
+                    && peer == link.peer && id == link.id && lifetime == link.lifetime
+        )
 }
 
 /// Scoped access under the native delivery gate. The original source
@@ -628,11 +633,12 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Producer<'_,
             .ok_or(ENOENT)?
     }
 
-    /// Check out a virgin key scope while the active station identities
-    /// stay in place. Revoke the shared pairwise view only after checkout.
-    pub(crate) fn take_initial_key(
+    /// Check out an initial key or a receive GTK rotation while retaining
+    /// the active station identities. Only a PTK changes the TX view.
+    pub(crate) fn take_active_key(
         &self,
         scope: Scope,
+        admission: wireless_mt7925::key::Admission,
         tx: &mut TxPeer<HardwareKeys>,
     ) -> core::result::Result<Lease, Failure> {
         let mut state = self.association.state.lock();
@@ -645,11 +651,14 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Producer<'_,
         if peer != tx.lifetime() {
             return Err(EINVAL.into());
         }
-        let lease = state
-            .peer(peer)
-            .ok_or(ENOENT)?
-            .owner
-            .take_initial_key(scope)?;
+        let owner = &mut state.peer(peer).ok_or(ENOENT)?.owner;
+        let lease = match admission {
+            wireless_mt7925::key::Admission::Initial => owner.take_initial_key(scope)?,
+            wireless_mt7925::key::Admission::Rotate(key) if key.scope == scope => {
+                owner.take_group_rotation(key)?
+            }
+            _ => return Err(EINVAL.into()),
+        };
         if matches!(scope, Scope::Pairwise { .. }) {
             tx.revoke_hardware_keys();
         }
@@ -1703,7 +1712,9 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         if !self.admitted(&state) {
             return None;
         }
-        let (station, peer) = self.identity(epoch, metadata.wlan)?;
+        let (station, peer) = self
+            .stations
+            .encode(|registry| rx_admission::data_peer(registry, epoch, metadata))?;
         state
             .peer(peer)?
             .owner

@@ -7,6 +7,7 @@
 
 use super::{Error as DispatchError, Mpdu, Rejected, Software};
 use crate::{
+    key::Admission,
     rx_admission::{Binding, DataPolicy, Error as AdmissionError, Link, Policy},
     session::Epoch,
     status::Station,
@@ -99,7 +100,7 @@ pub struct KeyLease<K> {
     epoch: Epoch,
     scope: Scope,
     table: K,
-    initial: bool,
+    admission: Admission,
 }
 
 impl<K> KeyLease<K> {
@@ -115,10 +116,16 @@ impl<K> KeyLease<K> {
         self.scope
     }
 
-    /// Whether this lease keeps the original active WCIDs in place.
-    #[must_use = "the lease determines whether WCID replacement is allowed"]
+    /// Whether this is a first-ever installation on active WCIDs.
+    #[must_use = "do not reprogram an existing key as an initial install"]
     pub const fn initial(&self) -> bool {
-        self.initial
+        matches!(self.admission, Admission::Initial)
+    }
+
+    /// Original admission state, including the predecessor for a rotation.
+    #[must_use = "select the key batch from the original lease"]
+    pub const fn admission(&self) -> Admission {
+        self.admission
     }
 
     /// Borrow the exclusive original table for key programming.
@@ -441,7 +448,7 @@ where
     where
         K: DerefMut<Target = Keys<M>>,
     {
-        self.take_key_with_mode(scope, false)
+        self.take_key_with_mode(scope, Admission::Closed)
     }
 
     /// Take a virgin association key table without retiring its WCIDs.
@@ -454,14 +461,37 @@ where
     where
         K: DerefMut<Target = Keys<M>>,
     {
-        self.take_key_with_mode(scope, true)
+        self.take_key_with_mode(scope, Admission::Initial)
     }
 
-    fn take_key_with_mode<M>(&mut self, scope: Scope, initial: bool) -> Result<KeyLease<K>, Error>
+    /// Take the original receive-only table during GTK rotation. Taking
+    /// this table excludes data admission on its link until restoration.
+    ///
+    /// # Errors
+    /// The original GTK is stale, its owner is closed, or a lease is out.
+    pub fn take_group_rotation<M>(
+        &mut self,
+        previous: wireless_mac80211::rx_security::Identity,
+    ) -> Result<KeyLease<K>, Error>
     where
         K: DerefMut<Target = Keys<M>>,
     {
-        let eligible = |table: &K| !initial || (table.stable() && !table.has_programmed());
+        self.take_key_with_mode(previous.scope, Admission::Rotate(previous))
+    }
+
+    fn take_key_with_mode<M>(
+        &mut self,
+        scope: Scope,
+        admission: Admission,
+    ) -> Result<KeyLease<K>, Error>
+    where
+        K: DerefMut<Target = Keys<M>>,
+    {
+        let eligible = |table: &K| match admission {
+            Admission::Closed => true,
+            Admission::Initial => table.stable() && !table.has_programmed(),
+            Admission::Rotate(previous) => table.current_receive_group() == Some(previous),
+        };
         let table = match scope {
             Scope::Pairwise { peer } if peer == self.identity => {
                 if self
@@ -469,7 +499,7 @@ where
                     .as_ref()
                     .iter()
                     .flatten()
-                    .any(|slot| slot.open != initial || slot.group.is_none())
+                    .any(|slot| slot.open != admission.active() || slot.group.is_none())
                 {
                     return Err(Error::State);
                 }
@@ -489,7 +519,7 @@ where
                     .flatten()
                     .find(|slot| slot.link.lifetime == link)
                     .ok_or(Error::Missing)?;
-                if slot.open != initial || !slot.group.as_ref().is_some_and(eligible) {
+                if slot.open != admission.active() || !slot.group.as_ref().is_some_and(eligible) {
                     return Err(Error::State);
                 }
                 slot.group.take().ok_or(Error::State)?
@@ -500,7 +530,7 @@ where
             epoch: self.epoch,
             scope,
             table,
-            initial,
+            admission,
         })
     }
 
@@ -515,21 +545,18 @@ where
         if lease.epoch != self.epoch || lease.table.scope() != lease.scope {
             return Err(lease);
         }
-        let target =
-            match lease.scope {
-                Scope::Pairwise { peer } if peer == self.identity => &mut self.pairwise,
-                Scope::Group { peer, link } if peer == self.identity => {
-                    let Some(slot) =
-                        self.links.as_mut().iter_mut().flatten().find(|slot| {
-                            slot.link.lifetime == link && (lease.initial || !slot.open)
-                        })
-                    else {
-                        return Err(lease);
-                    };
-                    &mut slot.group
-                }
-                _ => return Err(lease),
-            };
+        let target = match lease.scope {
+            Scope::Pairwise { peer } if peer == self.identity => &mut self.pairwise,
+            Scope::Group { peer, link } if peer == self.identity => {
+                let Some(slot) = self.links.as_mut().iter_mut().flatten().find(|slot| {
+                    slot.link.lifetime == link && (lease.admission.active() || !slot.open)
+                }) else {
+                    return Err(lease);
+                };
+                &mut slot.group
+            }
+            _ => return Err(lease),
+        };
         if target.is_some() {
             return Err(lease);
         }

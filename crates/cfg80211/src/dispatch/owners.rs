@@ -474,7 +474,7 @@ pub fn connect<P: ProfileSource>(
     ))
 }
 
-fn binding<P: ProfileSource>(
+fn connection_binding<P: ProfileSource>(
     registry: &Registry<'_, P>,
     socket: Socket,
     target: Target,
@@ -485,9 +485,20 @@ fn binding<P: ProfileSource>(
     {
         return Err(Error::STALE);
     }
-    if connection.socket.is_some_and(|s| s != socket)
-        || connection.exchange_owner.is_some_and(|s| s != socket)
-    {
+    if connection.socket.is_some_and(|s| s != socket) {
+        return Err(Error::PERMISSION);
+    }
+    Ok(())
+}
+
+fn binding<P: ProfileSource>(
+    registry: &Registry<'_, P>,
+    socket: Socket,
+    target: Target,
+    connection: &ConnectionBinding,
+) -> Result<()> {
+    connection_binding(registry, socket, target, connection)?;
+    if connection.exchange_owner.is_some_and(|s| s != socket) {
         return Err(Error::PERMISSION);
     }
     Ok(())
@@ -552,9 +563,10 @@ pub struct AssociationTarget<'a> {
 
 /// Continue the original split authentication with a qualified association.
 ///
-/// For external algorithms this request from the exact SME is the explicit
-/// verification boundary. Association-specific data must be retained for
-/// the subsequent authenticated-state and association preparation effects.
+/// A split SME can authenticate on its command socket and request durable
+/// ownership on a dedicated association socket. Only the successful
+/// association transfers ownership. Authentication retries remain bound
+/// to the original socket until then.
 /// # Errors
 /// Stale owner, foreign socket, wrong topology or native phase.
 pub fn associate<P: ProfileSource>(
@@ -566,8 +578,16 @@ pub fn associate<P: ProfileSource>(
     selection: AssociationTarget<'_>,
     now: u64,
 ) -> Result<mlme::Effect> {
-    binding(registry, socket, request.target, connection)?;
-    if connection.exchange_owner != Some(socket) {
+    connection_binding(registry, socket, request.target, connection)?;
+    let exchange = connection.exchange_owner.ok_or(Error::PERMISSION)?;
+    // Both commands require namespace administration. A different live
+    // port must explicitly take ownership, and a recycled authentication
+    // port must never stand in for its previous incarnation.
+    if exchange != socket
+        && (!request.socket_owner
+            || exchange.namespace != socket.namespace
+            || exchange.port == socket.port)
+    {
         return Err(Error::PERMISSION);
     }
     selected(request, selection.topology)?;

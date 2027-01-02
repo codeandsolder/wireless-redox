@@ -27,6 +27,12 @@ has carried encrypted TCP in both directions on the integrated 2.4 GHz
 radio. This is an opt-in diagnostic configuration. Production lifecycle
 and performance qualification remain in progress.
 
+The x86-64 Wyse target pairs a MediaTek MT7925 PCIe station with the
+Wave AP. The native module supports passive scanning without an installation
+record. The experimental [stock client profile](docs/qualification/wyse-board-policy.md#stock-client-profile)
+selects userspace SAE on one 2.4 GHz channel. The profile is specific to
+the installed card and firmware.
+
 See [architecture](docs/architecture.md) and [reference](docs/reference.md).
 Host tests use Cargo. Target modules use the kernel's Kbuild and exact
 Rust toolchain. All protocol crates must compile without std or external

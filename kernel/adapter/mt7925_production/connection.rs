@@ -27,7 +27,7 @@ use wireless_cfg80211::{
     inventory::{InterfaceId, ProfileSource, Registry, WiphyId},
     runtime::connection::{
         Authentication, AuthenticationTx, Connection, Decode, DriverCompletion,
-        ManagementProtection, Released, Request, Retired, Selection, Superseded,
+        ManagementProtection, PrivateTerminal, Released, Request, Retired, Selection, Superseded,
     },
 };
 use wireless_ieee80211::channel::{Band, Channel};
@@ -246,6 +246,11 @@ where
         advertisement: &bss::Advertisement<'_>,
         band: Band,
     ) -> DResult<()> {
+        // The station frontend offers only protected AKMs. Open System
+        // authentication for PMKSA caching must not admit a plaintext BSS.
+        if advertisement.capability & 0x10 == 0 {
+            return Err(dispatch::Error::PERMISSION);
+        }
         // 6 GHz does not permit legacy unprotected association or a
         // legacy PSK AKM. Split auth may precede the STA RSNE; the AP must
         // already advertise required PMF and usable RSN evidence.
@@ -266,7 +271,8 @@ where
                     .ok_or(dispatch::Error::PERMISSION)?;
                 if !sta.capable()
                     || request.crypto.mfp == 0
-                    || sta.akm_suites()
+                    || sta
+                        .akm_suites()
                         .any(|suite| matches!(suite, 0x000f_ac02 | 0x000f_ac06))
                 {
                     return Err(dispatch::Error::PERMISSION);
@@ -1270,9 +1276,22 @@ where
             private,
             crate::mt7925::monotonic_ms(),
         )?;
+        self.preserve_terminal(id, retired, notice, storage)
+    }
+
+    #[inline(never)]
+    fn preserve_terminal(
+        &mut self,
+        id: InterfaceId,
+        retired: RetiredConnection,
+        notice: notices::Terminal,
+        storage: KBox<core::mem::MaybeUninit<TerminalConnection>>,
+    ) -> DResult<Effect> {
         let effect = retired.effect;
-        self.data.station_mut(id)?.terminal_connection = Some(storage.write(TerminalConnection {
+        let owner = self.data.station_mut(id)?;
+        owner.terminal_connection = Some(storage.write(TerminalConnection {
             notice,
+            frame: owner.termination_frame.take(),
             retired: Some(retired),
             released: None,
         }));
@@ -1583,13 +1602,15 @@ where
                         return self.fail_private_prepare(ticket, advance_error(error), true);
                     }
                     Err(PrepareFailure::Uncertain(error)) => {
+                        pr_err!("MT7925 peer preparation could not roll back: {:?}\n", error);
                         live.interface_fault(EIO);
                         return Err(advance_error(error));
                     }
                 };
                 let joined =
                     self.join_prepared_peer(&live, ticket, &config, source, proofs, permit, basic);
-                if joined.is_err() {
+                if let Err(error) = &joined {
+                    pr_err!("MT7925 peer preparation join failed: {:?}\n", error);
                     live.interface_fault(kernel::error::code::EIO);
                 }
                 joined
@@ -1604,6 +1625,7 @@ where
         error: dispatch::Error,
         restored: bool,
     ) -> DResult<Effect> {
+        pr_warn!("MT7925 peer preparation rejected: {:?}\n", error);
         let result = self.core.terminal(self.wiphy, |frontend, _| {
             let device = (self.project)(frontend)?;
             if restored {
@@ -1636,8 +1658,8 @@ where
 
     /// Close the upper scheduler, drain its original FIFO owners, then
     /// perform actual native firmware key/BSS/STA retirement under Port.
-    /// No Core lock spans the firmware wait. The original event-fence
-    /// requirement is deliberately separate from acknowledged removal.
+    /// No Core lock spans a firmware wait. The removed peer WCID and
+    /// closed TX status pool stay reserved for this device epoch.
     #[inline(never)]
     fn drain_exposed(&self, ticket: Ticket) -> DResult<Effect> {
         let (origin, peer, recovery) = self.core.terminal(self.wiphy, |frontend, _| {
@@ -1648,26 +1670,52 @@ where
             )
         })??;
         self.join_host_close(ticket.connection())?;
+        let storage = KBox::new_uninit(GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
         // The original terminal worker owns closed CPU FIFO retirement.
         // Its final empty transition wakes this retained drain effect.
         let result = self.port.with_live(|mut live| {
-            let shared = self.core.terminal(self.wiphy, |frontend, _| {
-                (self.project)(frontend)?.data.retire_shared_for_drain(self.interface, ticket, peer)
+            let notice = self.core.terminal(self.wiphy, |frontend, _| {
+                let device = (self.project)(frontend)?;
+                if !device.data.retire_shared_for_drain(self.interface, ticket, peer)? {
+                    return Err(dispatch::Error::BUSY);
+                }
+                let owner = device.data.station_mut(self.interface)?;
+                let association = owner.connection.as_ref()
+                    .is_some_and(|connection| connection.association().is_some());
+                notices::Terminal::capture(&owner.native, ticket, association)
             })??;
-            if !shared {
-                return Err(dispatch::Error::BUSY);
-            }
             let receipts = live.remove_closed_association(origin, peer).map_err(advance_error)?;
-            if receipts.is_empty() {
+            if receipts.len() != 1 {
                 return Err(dispatch::Error::PROTOCOL);
             }
-            // Every acknowledged receipt is retained in the native
-            // registry. Without producer exclusion we cannot join the
-            // host prefixes, release WCIDs, restore BSS admission or
-            // complete the original MLME drain. Request real recovery.
-            pr_warn!("mt7925: acknowledged peer removal still requires physical RX/TXS producer exclusion
-");
-            Err(dispatch::Error::UNSUPPORTED)
+            let Some(restore) = live.retire_single_client(origin, peer).map_err(advance_error)? else {
+                self.core.terminal(self.wiphy, |frontend, _| {
+                    (self.project)(frontend)?.data.continue_retirement(self.interface, ticket)
+                })??;
+                return Ok(Effect::NONE);
+            };
+            let result = self.core.terminal(self.wiphy, |frontend, registry| {
+                let device = (self.project)(frontend)?;
+                // SAFETY: Port is exclusive, host and shared scheduler
+                // owners have drained, and native keys, BSS, TX and the
+                // exact peer have retired. RX prefixes joined and the old
+                // WCID stays reserved. Late wire events cannot reach this
+                // connection, its grants or a future peer.
+                let retired = unsafe {
+                    device.data.join_retired_drain(
+                        registry, self.interface, ticket, crate::mt7925::monotonic_ms(),
+                    )
+                }?;
+                device.preserve_terminal(self.interface, retired, notice, storage)
+            }).and_then(|result| result).and_then(|effect| {
+                live.stations.activate_restored_client(restore)
+                    .map_err(|error| advance_error(error.into()))?;
+                Ok(effect)
+            });
+            if result.is_err() {
+                live.interface_fault(EIO);
+            }
+            result
         }).map_err(platform)?;
         match result {
             Err(dispatch::Error::BUSY) if !recovery => Ok(Effect::NONE),
@@ -1688,7 +1736,7 @@ where
                     let device = (self.project)(frontend)?;
                     let private = device.data.private_drain(self.interface, ticket)?;
                     let owner = device.data.station_mut(self.interface)?;
-                    let notice = notices::Terminal::capture(&owner.native, ticket)?;
+                    let notice = PrivateTerminal::capture(&owner.native, ticket)?.into_terminal();
                     Ok::<_, dispatch::Error>((private, notice))
                 })??;
                 if !private.returned {
@@ -1760,6 +1808,7 @@ where
         plan: &wireless_mt7925::regulatory::ClientPowerPlan,
     ) -> DResult<wireless_mt7925::regulatory::Permit> {
         if let Err(error) = live.apply_client_power(config.interface, plan) {
+            pr_warn!("MT7925 client power transaction failed: {:?}\n", error);
             if live.context.regulatory().state() == wireless_mt7925::regulatory::State::Faulted {
                 live.interface_fault(EIO);
             }
@@ -1797,7 +1846,8 @@ where
         permit: wireless_mt7925::regulatory::Permit,
         basic: u8,
     ) -> DResult<Effect> {
-        let descriptor = Self::management_descriptor(live, source.interface(), config.initial.phy)?;
+        let descriptor = Self::management_descriptor(live, source.interface(), config.initial.phy)
+            .inspect_err(|_| pr_err!("MT7925 management descriptor rejected\n"))?;
         if descriptor.basic_rate != basic {
             return Err(dispatch::Error::STALE);
         }
@@ -1820,18 +1870,22 @@ where
                 }
                 // Commit the exact staged context only after the
                 // physical ACK and before management publication.
-                device.data.commit_client(
-                    registry,
-                    self.interface,
-                    ticket,
-                    &proofs,
-                    permit,
-                    crate::mt7925::monotonic_ms(),
-                )?;
+                device
+                    .data
+                    .commit_client(
+                        registry,
+                        self.interface,
+                        ticket,
+                        &proofs,
+                        permit,
+                        crate::mt7925::monotonic_ms(),
+                    )
+                    .inspect_err(|_| pr_err!("MT7925 client context commit failed\n"))?;
                 device.data.station_mut(self.interface)?.private_peer = None;
                 device
                     .data
-                    .bind_management(registry, self.interface, source)?;
+                    .bind_management(registry, self.interface, source)
+                    .inspect_err(|_| pr_err!("MT7925 management source rejected\n"))?;
                 device.data.station_mut(self.interface)?.prepared = Some(ManagementContext {
                     channel: config.initial.channel,
                     permit,
@@ -1840,12 +1894,14 @@ where
                     phy: config.initial.phy,
                     edca: config.initial.edca,
                 });
-                device.complete_connection(
-                    self.interface,
-                    ticket,
-                    DriverCompletion::Prepared(true),
-                    crate::mt7925::monotonic_ms(),
-                )
+                device
+                    .complete_connection(
+                        self.interface,
+                        ticket,
+                        DriverCompletion::Prepared(true),
+                        crate::mt7925::monotonic_ms(),
+                    )
+                    .inspect_err(|_| pr_err!("MT7925 MLME rejected prepared station\n"))
             })
             .and_then(|result| result)
     }

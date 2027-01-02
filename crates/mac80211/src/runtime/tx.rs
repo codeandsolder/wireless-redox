@@ -1078,6 +1078,18 @@ where
         if let Err(reason) = valid {
             return Err(Rejected { reason, packet });
         }
+        // Netdev data can wait for credit. A userspace EAPOL reply cannot
+        // be retried by the netdev, and rejecting it tears down the link
+        // during periodic group-key changes on an otherwise busy radio.
+        if peer.security.policy.protected_data
+            && !route.control()
+            && self.scheduler.last_packet_slot()
+        {
+            return Err(Rejected {
+                reason: tx::Error::Full.into(),
+                packet,
+            });
+        }
         self.enqueue_admitted(route, packet, intent, now)
     }
 

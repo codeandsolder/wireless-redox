@@ -72,6 +72,7 @@ pub(crate) fn load(pdev: &pci::Device<Core>) -> Result<Installation<Ranges>> {
                     .checked_add(24 * 60 * 60 * 1000)
                     .ok_or(EOVERFLOW)?,
                 ranges: Ranges(KVVec::new()),
+                reference: None,
             });
         }
         Err(error) => return Err(error),
@@ -95,10 +96,14 @@ pub(crate) fn load(pdev: &pci::Device<Core>) -> Result<Installation<Ranges>> {
         pr_err!("MT7925 installation record outside validity or invalid\n");
         EINVAL
     })?;
-    pr_info!(
-        "MT7925 installation record accepted: {} spectral ranges\n",
-        count
-    );
+    if installation.reference.is_some() {
+        pr_info!("MT7925 stock power reference parsed for 2412 MHz HE20\n");
+    } else {
+        pr_info!(
+            "MT7925 installation record accepted: {} spectral ranges\n",
+            count
+        );
+    }
     Ok(installation)
 }
 
@@ -135,6 +140,8 @@ pub(crate) fn prepare<H: Host, R: AsRef<[PowerRange]>>(
     live.context
         .qualify_retirement_layouts(board.station_layout(), board.hif_layout())?;
     boot.profile = board.profile_limits(boot.profile);
+    boot.common = board.frontend().capabilities();
+    boot.configuration.limits = board.frontend().limits();
     let profile = Profile::new(live.inventory.capabilities, boot.profile).map_err(|_| EINVAL)?;
     let count = profile.bands().map(|band| band.channels().count()).sum();
     let mut snapshot = Arena::allocate(count, || ChannelSnapshot {

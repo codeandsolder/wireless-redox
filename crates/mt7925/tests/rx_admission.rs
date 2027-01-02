@@ -39,6 +39,7 @@ const EPOCH: Epoch = Epoch {
     generation: NonZeroU64::MIN,
 };
 const LINK: Link = Link {
+    interface_wlan: 19,
     station: Station {
         epoch: EPOCH,
         wlan: 3,
@@ -581,6 +582,71 @@ fn split_mpdu_has_one_replay_commit_and_no_partial_output() -> Result<(), String
         Err(Error::Key(rx_security::Error::Replay))
     ));
     assert!(out.iter().all(Option::is_none));
+    Ok(())
+}
+
+#[test]
+fn protected_interface_wcid_receives_only_group_data_and_checks_the_gtk_floor() -> Result<(), String>
+{
+    let mut group = Keys::new(
+        Scope::Group {
+            peer: LINK.peer,
+            link: LINK.lifetime,
+        },
+        true,
+    );
+    let gtk = install(&mut group, Algorithm::Ccmp128, 1)?;
+    let mut tables = KeyTables {
+        pairwise: None,
+        group: Some(&mut group),
+    };
+    for (number, receiver, classification) in [(1, [0xff; 6], 2), (2, GROUP, 3)] {
+        let mut packet = Spec {
+            receiver,
+            key: 1,
+            translated: true,
+            ..Spec::native(1, number)
+        }
+        .packet(&ethernet(receiver, SOURCE, 0x0800, b"group"))?;
+        packet.metadata.wlan = LINK.interface_wlan;
+        packet.metadata.address_type = classification;
+        let part = packet.part(LINK, stamped(POLICY), &tables)?;
+        assert_eq!(part.binding.link(), LINK);
+        let mut out = [None];
+        let _admitted = check(rx_admission::admit(
+            &[part],
+            LINK,
+            stamped(POLICY),
+            AggregateFormat::Plain,
+            &mut tables,
+            &mut out,
+        ))?;
+        assert_eq!(payload(&mut out[0], 0x0800)?, b"group");
+        assert_eq!(floor(&tables, gtk)?, Some(pn(number)?));
+        let mut out = [None];
+        assert!(matches!(
+            rx_admission::admit(
+                &[part],
+                LINK,
+                stamped(POLICY),
+                AggregateFormat::Plain,
+                &mut tables,
+                &mut out,
+            ),
+            Err(Error::Key(rx_security::Error::Replay))
+        ));
+        assert!(out[0].is_none());
+        let other = Link {
+            interface_wlan: 18,
+            ..LINK
+        };
+        assert!(packet.part(other, stamped(POLICY), &tables).is_err());
+        packet.metadata.address_type = 1;
+        assert!(packet.part(LINK, stamped(POLICY), &tables).is_err());
+        packet.metadata.address_type = classification;
+        packet.metadata.security.decrypted = false;
+        assert!(packet.part(LINK, stamped(POLICY), &tables).is_err());
+    }
     Ok(())
 }
 
@@ -1335,6 +1401,76 @@ fn first_key_lease_blocks_capture_without_changing_live_link_revision() -> Resul
         Some((first, Some(group_identity)))
     );
     assert!(owner.take_initial_key(group).is_err());
+    assert!(owner.take_group_rotation(identity).is_err());
+    let rotation = check(owner.take_group_rotation(group_identity))?;
+    assert!(!rotation.initial());
+    assert!(owner.with_link(first.station, |_, _, _| ()).is_none());
+    assert!(owner.with_link(second.station, |_, _, _| ()).is_some());
+    check(owner.restore_key(rotation))?;
+    assert_eq!(
+        owner.with_link(first.station, |link, _, _| link),
+        Some(first)
+    );
+    Ok(())
+}
+
+#[test]
+fn only_a_fresh_authenticated_group_frame_ends_receive_overlap() -> Result<(), String> {
+    let scope = Scope::Group {
+        peer: LINK.peer,
+        link: LINK.lifetime,
+    };
+    let mut keys = Keys::new(scope, true);
+    let old = install(&mut keys, Algorithm::Ccmp128, 1)?;
+    let mut material = Some(vec![0x71; 16]);
+    let Install::Program(update) = check(keys.stage(
+        2,
+        Algorithm::Ccmp128,
+        Some(pn(12)?),
+        &mut material,
+        &mut None,
+    ))?
+    else {
+        return Err("missing GTK update".into());
+    };
+    check(keys.finish_install(update, Outcome::Accepted))?;
+    let mut tables = KeyTables {
+        pairwise: None,
+        group: Some(&mut keys),
+    };
+    for (index, number) in [(1, 6), (2, 12), (1, 7), (2, 13), (1, 8)] {
+        let packet = Spec {
+            receiver: GROUP,
+            key: index,
+            ..Spec::native(1, number)
+        }
+        .packet(&llc(0x0800, b"group"))?;
+        let part = packet.part(LINK, stamped(POLICY), &tables);
+        if number == 8 {
+            assert!(part.is_err());
+            continue;
+        }
+        let mut out = [None];
+        let result = rx_admission::admit(
+            &[part?],
+            LINK,
+            stamped(POLICY),
+            AggregateFormat::Plain,
+            &mut tables,
+            &mut out,
+        );
+        if number == 12 {
+            assert!(matches!(
+                result,
+                Err(Error::Key(rx_security::Error::Replay))
+            ));
+        } else {
+            let _admitted = check(result)?;
+            assert_eq!(payload(&mut out[0], 0x0800)?, b"group");
+        }
+    }
+    assert_eq!(floor(&tables, old)?, Some(pn(7)?));
+    assert_eq!(floor(&tables, update.identity())?, Some(pn(13)?));
     Ok(())
 }
 

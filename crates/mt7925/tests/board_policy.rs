@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#[path = "support/wyse.rs"]
+mod wyse;
+
 use core::num::NonZeroU64;
 use wireless_cfg80211::regulatory as rf;
 use wireless_ieee80211::channel::{Band, Channel};
@@ -7,10 +10,11 @@ use wireless_mt7925::{
     capability::Capabilities,
     clc::{Clc, Country, Environment},
     eeprom::Encapsulation,
-    host_regulatory::{self, ChannelSnapshot},
+    host_regulatory,
     profile::{BandLimit, Limits, Modes, Profile, Role, Roles, Width},
     regulatory::{Access, flags},
 };
+use wyse::{STOCK, Workspace};
 
 fn checked<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
     r.map_err(|e| format!("{e:?}"))
@@ -63,6 +67,7 @@ fn installation(ranges: &[PowerRange]) -> Result<Installation<&[PowerRange]>, St
         country: checked(Country::new(*b"PL"))?,
         environment: Environment::Indoor,
         expires_ms: 10_000,
+        reference: None,
         ranges,
     })
 }
@@ -102,49 +107,6 @@ const POWER: Power = Power {
 };
 const fn ch(band: Band, number: u16) -> Channel {
     Channel { band, number }
-}
-
-struct Workspace {
-    native: Vec<ChannelSnapshot>,
-    radio: Vec<rf::RadioChannel>,
-    rules: Vec<rf::Rule>,
-}
-
-impl Workspace {
-    fn new(profile: Profile, board: &Board<impl AsRef<[PowerRange]>>) -> Self {
-        let channels: Vec<_> = profile
-            .bands()
-            .flat_map(wireless_mt7925::profile::BandProfile::channels)
-            .collect();
-        Self {
-            native: channels
-                .iter()
-                .map(|&channel| ChannelSnapshot {
-                    channel,
-                    flags: 0,
-                    power_dbm: 0,
-                    reg_power_dbm: 0,
-                    antenna_gain_dbi: 0,
-                    dfs_state: 0,
-                    psd_dbm_mhz: 0,
-                })
-                .collect(),
-            radio: channels
-                .iter()
-                .map(|&channel| rf::RadioChannel {
-                    channel,
-                    max_bw_khz: 20_000,
-                    ofdm_bw_khz: 0,
-                    he_bw_khz: 0,
-                    eht_bw_khz: 0,
-                    restrictions: rf::Restrictions::NO_20,
-                    features: rf::RadioFeatures::NONE,
-                    radar_regions: rf::DfsRegions::NONE,
-                })
-                .collect(),
-            rules: board.board_rules().collect(),
-        }
-    }
 }
 
 fn request(
@@ -599,5 +561,170 @@ fn imported_owned_ranges_constrain_real_board_after_source_is_gone() -> Result<(
     }
     assert_eq!(board.expires_ms(), 10_000);
     assert_eq!(resolved.shared.expires_ms, 10_000);
+    Ok(())
+}
+
+fn stock_board(caps: Capabilities) -> Result<Board<&'static [PowerRange]>, String> {
+    let record = checked(wireless_mt7925::board_policy::record::Record::parse(
+        STOCK.as_bytes(),
+    ))?;
+    let installation = checked(record.install(&[] as &[PowerRange], 100, 0))?;
+    let bytes = clc_bytes(2, false);
+    checked(Board::new(
+        Identity::WYSE,
+        caps,
+        Digests::WYSE,
+        Some(checked(Clc::parse(
+            &bytes,
+            Encapsulation::from_hardware_type(1),
+        ))?),
+        installation,
+        0,
+    ))
+}
+
+#[test]
+fn stock_reference_binds_one_radio_and_one_calibration() -> Result<(), String> {
+    use wireless_mt7925::board_policy::record::Record;
+    for invalid in [
+        STOCK.replace("indoor", "unknown"),
+        STOCK.replace("indoor", "outdoor"),
+        STOCK.replace("2412", "2437"),
+        STOCK.replace("HE20", "HE40"),
+        STOCK.replace("3 3", "1 3"),
+        STOCK.replace("02:01", "03:01"),
+        STOCK.replace("19 25", "19 26"),
+        format!("{STOCK}2402000 2422000 client 20 20 20 0 0\n"),
+    ] {
+        assert!(Record::parse(invalid.as_bytes()).is_err());
+    }
+    let record = checked(Record::parse(STOCK.as_bytes()))?;
+    assert!(record.install(&[], 10100, 0).is_err());
+    let mut other = caps()?;
+    other.mac = Some([2, 1, 2, 3, 4, 6]);
+    assert!(stock_board(other).is_err());
+    other.mac = None;
+    assert!(stock_board(other).is_err());
+    Ok(())
+}
+
+#[test]
+fn stock_sku_and_shared_grant_require_the_same_twenty_mhz_client() -> Result<(), String> {
+    let board = stock_board(caps()?)?;
+    let profile = checked(Profile::new(caps()?, board.profile_limits(FRONTEND)))?;
+    let mut ws = Workspace::new(profile, &board);
+    let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
+    let mut out = vec![host_regulatory::empty(); r.snapshot.channels.len()];
+    let native = checked(host_regulatory::resolve(
+        profile,
+        r.domain,
+        r.snapshot,
+        |c| board.limit(c),
+        &mut out,
+    ))?;
+    let primary = ch(Band::Ghz2, 1);
+    let mut clients = native
+        .channels
+        .iter()
+        .filter(|row| row.access != Access::Listen);
+    let row = clients.next().ok_or("no client")?;
+    assert!(clients.next().is_none());
+    assert_eq!(
+        (row.channel, row.width, row.access, row.limit),
+        (primary, Width::Mhz20, Access::Client, 26)
+    );
+    let sku = row.rates.ok_or("no SKU")?.encode(Band::Ghz2);
+    assert_eq!(&sku[0..4], &[22; 4]);
+    assert_eq!(&sku[4..12], &[26; 8]);
+    assert_eq!(&sku[52..60], &[-127; 8]);
+    assert_eq!(&sku[109..121], &[13; 12]);
+    assert_eq!(&sku[145..157], &[26; 12]);
+    assert!(sku[157..].iter().all(|&limit| limit == -127));
+    let def = checked(rf::ChannelDef::new(
+        primary,
+        rf::Width::Mhz20,
+        2_412_000,
+        None,
+        0,
+    ))?;
+    let bonded = checked(rf::ChannelDef::new(
+        primary,
+        rf::Width::Mhz40,
+        2_422_000,
+        None,
+        0,
+    ))?;
+    assert!(board.power(bonded).is_none());
+    let history = rf::History::fresh(
+        NonZeroU64::MIN,
+        0,
+        vec![rf::DfsSlot::empty(); r.shared.channels.len()],
+    )
+    .map_err(|(e, _)| format!("{e:?}"))?;
+    let mut authority = rf::Authority::start(
+        rf::Resources {
+            history,
+            policy: r.shared,
+            grants: [rf::GrantSlot::empty(); 1],
+            networks: [rf::NetworkSlot::empty(); 1],
+        },
+        0,
+    )
+    .map_err(|(e, _)| format!("{e:?}"))?;
+    let mut owner = authority.owner();
+    let mut request = rf::Request {
+        channel: def,
+        operation: rf::Operation::Initiate(rf::PowerClass::Legacy),
+        phy: rf::Phy::He,
+        power: board.power(def),
+        expires_ms: 10_000,
+    };
+    assert!(owner.request(request, 0).is_err());
+    let network = checked(owner.authorize_network(
+        rf::NetworkEvidence {
+            bssid: [2, 0, 0, 0, 0, 1],
+            channel: def,
+            class: rf::PowerClass::Legacy,
+            limits: rf::Limits::default(),
+            expires_ms: 5000,
+        },
+        1,
+    ))?;
+    request.operation = rf::Operation::Client(network);
+    let grant = checked(owner.request(request, 2))?;
+    assert_eq!(
+        grant.admission.conducted_mbm,
+        Some(i32::from(row.limit) * 50)
+    );
+    assert_eq!(grant.admission.expires_ms, 5000);
+    checked(owner.withdraw_network(network, 3))?;
+    assert!(owner.validate(grant.ticket, true, 3).is_err());
+    Ok(())
+}
+
+#[test]
+fn discovery_never_advertises_station_authentication_without_a_reference() -> Result<(), String> {
+    use wireless_cfg80211::nl80211::uapi as u;
+    let passive = board(&[])?.frontend();
+    let client = stock_board(caps()?)?.frontend();
+    for frontend in [passive, client] {
+        assert!(frontend.supports(u::NL80211_CMD_TRIGGER_SCAN));
+        assert_eq!(frontend.limits().scan_ssids, 0);
+        assert!(!frontend.supports(u::NL80211_CMD_CONNECT));
+        assert!(!frontend.supports(u::NL80211_CMD_START_AP));
+    }
+    for command in [
+        u::NL80211_CMD_AUTHENTICATE,
+        u::NL80211_CMD_ASSOCIATE,
+        u::NL80211_CMD_NEW_KEY,
+        u::NL80211_CMD_CONTROL_PORT_FRAME,
+    ] {
+        assert!(!passive.supports(command));
+        assert!(client.supports(command));
+    }
+    assert_eq!(passive.limits().ciphers, []);
+    assert_eq!(passive.capabilities().features, 0);
+    assert_ne!(client.capabilities().features & (1 << 5), 0);
+    assert_eq!(client.limits().akms, &[0x000f_ac08]);
     Ok(())
 }

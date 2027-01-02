@@ -96,8 +96,8 @@ the returned Board alongside Initial and uses Board::power for every
 subsequent waveform admission. Installation changes require replacing
 the complete policy through the existing revoke/drain/regulatory path;
 do not silently extend expired evidence. The supplied country must be
-PL; environment must be independently established. Empty ranges
-produce receive-only operation, not a fictional transmit qualification.
+PL; environment must be independently established. An empty range record
+permits reception only.
 The initial owner still programs and verifies current CLC before
 registration. The production physical host binding belongs to #359.
 
@@ -110,7 +110,7 @@ directory (normally `/lib/firmware/wireless-redox/`); the standard Linux
 firmware search order applies, including updates and release-specific
 overrides. Do not copy synthetic test rows onto hardware.
 
-The UTF-8 record starts with the exact line
+The UTF-8 range record starts with the exact line
 `wireless-redox-wyse-installation-v1`. Its second line has four
 whitespace-separated fields: country (currently only PL), environment
 (`unknown`, `indoor`, or `outdoor`), valid-from Unix milliseconds
@@ -142,9 +142,9 @@ for future TX. Rebinding with consistent clocks cannot renew the record.
 The parsed rows move into an owned allocation retained by the physical
 Board; no borrowed firmware-buffer lifetime or static empty slice is
 needed. The frontend cap is 30 dBm, narrowed by actual board evidence
-before either RF policy is programmed. Production command admission
-remains passive discovery until the live MLME/keys and per-WCID fencing
-gates are satisfied.
+before either RF policy is programmed. The range format keeps the physical
+frontend in passive mode. The station frontend requires the separate
+stock client profile below.
 
 Focused tests exercise owned evidence through native and shared policy,
 complete intervals, expiry, absence of rows, malformed inputs and
@@ -154,6 +154,45 @@ override, proves malformed and expired probes expose no wiphy, installs
 a short-lived **empty** record and exercises the normal passive-scan
 and clean-rebind sequence, then removes only its own record. No
 positive-power test values are installed.
+
+## Stock client profile
+
+The experimental station frontend uses the same firmware request path
+as the range record. Supply exactly four lines in this order.
+
+```text
+wireless-redox-wyse-stock-v1
+PL indoor <valid-from-ms> <valid-until-ms>
+2412 HE20 3 3 <permanent-address>
+22 26 26 26 13 19 25 26
+```
+
+The timestamps use the same Unix millisecond window as the range format.
+The third line identifies the primary frequency, channel mode, TX and RX
+chain masks and the installed radio's permanent MAC address. The address
+is six colon-separated hexadecimal octets. Keep the actual record local.
+
+The last line holds the signed half-dBm caps for CCK, OFDM, HT20, VHT20,
+HE26, HE52, HE106 and HE242, in that order. The reference comes from the
+stock driver's `txpower_sku` report while associated on this channel.
+Before provisioning, verify the self-managed PL domain, both active
+chains, permanent address and HE20 link, and compare every rate in each
+of these rows. A different table requires a separate profile. No
+antenna gain or radiated power measurement is inferred from this report.
+
+The board requires the original PCI identity, both firmware image
+digests, a matching permanent address, two chains and HE capability.
+The host restricts the 2.4 GHz profile to 20 MHz and excludes EHT.
+Only channel 1 receives transmit rates. Both regulatory owners enforce
+the current country and board limits. Firmware rules can narrow the
+table further, including disabling CCK. The shared policy requires
+fresh network evidence for client traffic and never permits initiation.
+
+The frontend advertises split authentication and association, SAE,
+CCMP-128, BIP-CMAC-128 and a netlink control port. Scans stay passive.
+Use one association per PCI bind and retire the device after the trial.
+Reassociating with a reused peer slot and replacing installed data keys
+are outside this profile.
 
 ## Reproduction and verification
 

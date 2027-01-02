@@ -1229,16 +1229,17 @@ fn native_admission(
 ) -> Result<wireless_mt7925::rx_admission::Link, String> {
     use wireless_mt7925::{rx_admission, rx_normalize::Context, station::Kind};
     let Kind::Peer {
+        interface,
         peer,
         link,
         lifetime,
-        ..
     } = check(registry.record(station))?.kind
     else {
         return Err("not an association peer".into());
     };
     Ok(rx_admission::Link {
         station,
+        interface_wlan: interface.wlan,
         peer,
         id: link,
         lifetime,

@@ -54,7 +54,7 @@ const PROFILE: Profile<'static> = Profile {
     combinations: &[],
 };
 const CIPHERS: [u32; 3] = [0x000f_ac04, 0x000f_ac08, 0x000f_ac06];
-const AKMS: [u32; 1] = [0x000f_ac02];
+const AKMS: [u32; 2] = [0x000f_ac02, 0x000f_ac08];
 type TestAuthority = Authority<
     Profile<'static>,
     Vec<Option<Wiphy<Profile<'static>>>>,
@@ -1210,6 +1210,7 @@ fn accept_split_association(
     request: &station::Connect<'_>,
     selection: owners::AssociationTarget<'_>,
     next: wireless_mac80211::mlme::Ticket,
+    socket: Socket,
 ) -> TestResult<wireless_mac80211::mlme::Ticket> {
     use wireless_mac80211::mlme::Work;
     let ctx = context();
@@ -1222,13 +1223,25 @@ fn accept_split_association(
         Err(Error::PERMISSION)
     );
     assert_eq!(
-        owners::associate(registry, ctx.socket, native, binding, request, selection, 5),
+        owners::associate(registry, socket, native, binding, request, selection, 5),
         Err(Error::NOT_CONNECTED)
     );
     assert_eq!(binding.exchange_owner(), Some(ctx.socket));
+    assert_eq!(binding.socket_owner(), None);
     checked(native.split_tx_status(next, true, 6))?;
+    if socket != ctx.socket {
+        let unowned = station::Connect {
+            socket_owner: false,
+            ..*request
+        };
+        assert_eq!(
+            owners::associate(registry, socket, native, binding, &unowned, selection, 7),
+            Err(Error::PERMISSION)
+        );
+        assert_eq!(binding.exchange_owner(), Some(ctx.socket));
+    }
     let Work::MarkAuthenticated(mark) = checked(owners::associate(
-        registry, ctx.socket, native, binding, request, selection, 7,
+        registry, socket, native, binding, request, selection, 7,
     ))?
     .work
     else {
@@ -1237,8 +1250,14 @@ fn accept_split_association(
     assert_eq!(binding.exchange_owner(), None);
     assert_eq!(
         binding.socket_owner(),
-        request.socket_owner.then_some(ctx.socket)
+        request.socket_owner.then_some(socket)
     );
+    if socket != ctx.socket {
+        assert_eq!(
+            checked(owners::socket_closed(native, binding, ctx.socket, 8))?,
+            wireless_mac80211::mlme::Effect::NONE
+        );
+    }
     Ok(mark)
 }
 
@@ -1269,7 +1288,12 @@ fn split_sae_dispatch_socket_and_bss_binding() -> TestResult {
         peer: NS,
         authentication: mlme::AuthOwner::External(Algorithm::SAE),
     };
-    for durable in [false, true] {
+    let dedicated = Socket {
+        port: NonZeroU32::new(9).ok_or("port")?,
+        incarnation: NonZeroU64::new(3).ok_or("socket")?,
+        ..ctx.socket
+    };
+    for (durable, socket) in [(false, ctx.socket), (true, ctx.socket), (true, dedicated)] {
         let mut native = native_station(target)?;
         let (mut binding, exchange) = start_split(&registry, &mut native, &req, &selected)?;
         reject_foreign_split(
@@ -1292,7 +1316,7 @@ fn split_sae_dispatch_socket_and_bss_binding() -> TestResult {
             Work::ExternalFrame(exchange)
         );
         let assoc = station_assoc_message(durable)?;
-        let request = station_request(ctx, &assoc, &registry, &frontend)?;
+        let request = station_request(Context { socket, ..ctx }, &assoc, &registry, &frontend)?;
         let selection = owners::AssociationTarget {
             bss: &hold,
             topology: &selected.topology,
@@ -1304,16 +1328,11 @@ fn split_sae_dispatch_socket_and_bss_binding() -> TestResult {
             &request,
             selection,
             next,
+            socket,
         )?;
         if durable {
             assert!(matches!(
-                checked(owners::socket_closed(
-                    &mut native,
-                    &mut binding,
-                    ctx.socket,
-                    8
-                ))?
-                .work,
+                checked(owners::socket_closed(&mut native, &mut binding, socket, 8))?.work,
                 Work::Drain(_, _)
             ));
             assert!(native.authenticated(mark, true, 9).is_err());
@@ -2787,6 +2806,113 @@ fn retained_ap_command_preserves_original_beacon_bytes_and_sender_across_busy_ph
         Some(Error::BUSY)
     );
     assert_eq!(rejected.as_ref().ok_or("rejected")?.as_ptr(), allocation);
+    Ok(())
+}
+
+#[test]
+fn split_sae_accepts_wpa3_without_the_wpa2_bit_and_still_requires_pmf() -> TestResult {
+    use wireless_cfg80211::runtime::connection::Authentication;
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let limits = frontend.limits(target.id().wiphy());
+    let rsne = [
+        48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0xc0, 0,
+    ];
+    let auth = station_auth_message(4, Some(&[1, 0, 126, 0, 19, 0]), false)?;
+    let request = station_request(context(), &auth, &registry, &frontend)?;
+    let sae = checked(Authentication::native_candidate(
+        &request, limits, 0x11, &rsne,
+    ))?;
+    for (versions, mfp, allowed) in [(4, 1, true), (6, 1, true), (1, 1, false), (4, 0, false)] {
+        let assoc = message(u::NL80211_CMD_ASSOCIATE, |a| {
+            index(a)?;
+            a.push(u::NL80211_ATTR_MAC, &PEER)?;
+            a.push(u::NL80211_ATTR_SSID, b"test")?;
+            a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
+            a.flag(u::NL80211_ATTR_PRIVACY)?;
+            a.u32(u::NL80211_ATTR_WPA_VERSIONS, versions)?;
+            a.u32(u::NL80211_ATTR_CIPHER_SUITE_GROUP, CIPHERS[0])?;
+            a.push(
+                u::NL80211_ATTR_CIPHER_SUITES_PAIRWISE,
+                &CIPHERS[0].to_ne_bytes(),
+            )?;
+            a.push(u::NL80211_ATTR_AKM_SUITES, &AKMS[1].to_ne_bytes())?;
+            a.u32(u::NL80211_ATTR_USE_MFP, mfp)?;
+            a.push(u::NL80211_ATTR_IE, &rsne)
+        })?;
+        let request = station_request(context(), &assoc, &registry, &frontend)?;
+        let result = sae.association_candidate(&request, limits, 0x11, &rsne);
+        if allowed {
+            assert!(checked(result)?.pmf);
+        } else {
+            assert!(matches!(result, Err(dispatch::Error::PERMISSION)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn split_open_authentication_requires_one_pmkid_and_pmf_only_for_cached_sae() -> TestResult {
+    use wireless_cfg80211::runtime::connection::Authentication;
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let limits = frontend.limits(target.id().wiphy());
+    let mut ap = [
+        48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0x80, 0,
+    ];
+    let auth = station_auth_message(0, None, false)?;
+    let request = station_request(context(), &auth, &registry, &frontend)?;
+    for (suite, count, pmf, allowed) in [
+        (AKMS[0], 0_u8, false, true),
+        (AKMS[0], 1, false, true),
+        (AKMS[1], 0, true, false),
+        (AKMS[1], 1, true, true),
+        (AKMS[1], 2, true, false),
+        (AKMS[1], 1, false, false),
+    ] {
+        ap[16..20].copy_from_slice(&suite.to_be_bytes());
+        let open = checked(Authentication::native_candidate(
+            &request, limits, 0x11, &ap,
+        ))?;
+        let mut sta = ap.to_vec();
+        sta[1] += 2 + count * 16;
+        sta[20] = if pmf { 0x80 } else { 0 };
+        sta.extend([count, 0]);
+        sta.resize(2 + usize::from(sta[1]), 0x55);
+        let assoc = message(u::NL80211_CMD_ASSOCIATE, |a| {
+            index(a)?;
+            a.push(u::NL80211_ATTR_MAC, &PEER)?;
+            a.push(u::NL80211_ATTR_SSID, b"test")?;
+            a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
+            a.flag(u::NL80211_ATTR_PRIVACY)?;
+            a.u32(
+                u::NL80211_ATTR_WPA_VERSIONS,
+                if suite == AKMS[1] { 4 } else { 2 },
+            )?;
+            a.u32(u::NL80211_ATTR_CIPHER_SUITE_GROUP, CIPHERS[0])?;
+            a.push(
+                u::NL80211_ATTR_CIPHER_SUITES_PAIRWISE,
+                &CIPHERS[0].to_ne_bytes(),
+            )?;
+            a.push(u::NL80211_ATTR_AKM_SUITES, &suite.to_ne_bytes())?;
+            a.u32(u::NL80211_ATTR_USE_MFP, u32::from(pmf))?;
+            a.push(u::NL80211_ATTR_IE, &sta)
+        })?;
+        let association = station_request(context(), &assoc, &registry, &frontend)?;
+        let result = open.association_candidate(&association, limits, 0x11, &ap);
+        if allowed {
+            assert_eq!(checked(result)?.pmf, pmf);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    ap[16..20].copy_from_slice(&AKMS[1].to_be_bytes());
+    ap[20] = 0;
+    assert!(Authentication::native_candidate(&request, limits, 0x11, &ap).is_err());
     Ok(())
 }
 

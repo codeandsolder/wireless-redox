@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Connac3 `KEY_V3` data-key programming across exact station incarnations.
 //!
-//! The reference firmware interface removes a key by WCID and key type,
-//! not by a populated key index. Keep one offloaded data key per scope;
-//! management integrity keys remain host-owned. A reinstallation must
-//! not reset firmware TX packet numbers or host replay floors.
+//! The firmware removes keys by WCID and key type. Keep a single transmit
+//! key per scope. Station GTK rotation installs the next receive index
+//! alongside the old one and clears the entire scope on disconnect.
+//! Management integrity keys remain host-owned.
 
 use wireless_mac80211::rx_security::{
     self, Algorithm, Identity, Keys, Operation, Outcome, Phase, Scope,
@@ -159,6 +159,32 @@ impl Default for Inventory {
     }
 }
 
+/// Which WCID admission state is required for a key transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Admission {
+    /// Full station and queue quiescence.
+    Closed,
+    /// First key on an active station, with no prior key state.
+    Initial,
+    /// A fresh receive-only GTK at a new index on the same station.
+    Rotate(Identity),
+}
+
+impl Admission {
+    /// Whether link admission stays open under an exclusive table lease.
+    #[must_use = "closed keys require station and status quiescence"]
+    pub const fn active(self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+
+    const fn previous(self) -> Option<Identity> {
+        match self {
+            Self::Rotate(previous) => Some(previous),
+            Self::Closed | Self::Initial => None,
+        }
+    }
+}
+
 /// One complete key transaction. It contains identities and addresses,
 /// never key material. The association owner serializes topology and
 /// ensures TX, RX, reorder and deferred completion quiescence.
@@ -167,7 +193,7 @@ pub struct Batch<'a> {
     epoch: Epoch,
     operation: Operation,
     phase: Phase,
-    initial: bool,
+    admission: Admission,
     inventory: &'a mut Inventory,
 }
 
@@ -187,7 +213,14 @@ impl<'a> Batch<'a> {
         bindings: &[Binding],
         inventory: &'a mut Inventory,
     ) -> Result<Self, Error> {
-        Self::build(registry, keys, operation, bindings, inventory, false)
+        Self::build(
+            registry,
+            keys,
+            operation,
+            bindings,
+            inventory,
+            Admission::Closed,
+        )
     }
 
     /// Prepare a first-ever association key while retaining active WCIDs.
@@ -204,22 +237,50 @@ impl<'a> Batch<'a> {
         bindings: &[Binding],
         inventory: &'a mut Inventory,
     ) -> Result<Self, Error> {
-        Self::build(registry, keys, operation, bindings, inventory, true)
+        Self::build(
+            registry,
+            keys,
+            operation,
+            bindings,
+            inventory,
+            Admission::Initial,
+        )
     }
 
-    fn build<K>(
+    /// Prepare a key operation against the original association lease.
+    /// A receive rotation must retain the previous GTK on every target
+    /// and leave the pairwise TX key and all station incarnations untouched.
+    ///
+    /// # Errors
+    /// The operation or exact firmware inventory does not fit the lease.
+    pub fn build<K>(
         registry: &Registry,
         keys: &Keys<K>,
         operation: Operation,
         bindings: &[Binding],
         inventory: &'a mut Inventory,
-        initial: bool,
+        admission: Admission,
     ) -> Result<Self, Error> {
         let (phase, _) = keys.programming(operation)?;
-        if initial && (phase != Phase::Installing || keys.has_programmed()) {
+        if admission == Admission::Initial && (phase != Phase::Installing || keys.has_programmed())
+        {
             return Err(Error::Reinstall);
         }
-        if keys.live_count_after(operation)? > 1 {
+        let live = keys.live_count_after(operation)?;
+        if let Admission::Rotate(previous) = admission {
+            let next = operation.identity();
+            if phase != Phase::Installing
+                || !matches!(next.scope, Scope::Group { .. })
+                || !keys.receive_only()
+                || next.scope != previous.scope
+                || next.index == previous.index
+                || next.generation <= previous.generation
+                || live != 2
+                || keys.phase(previous)? != Phase::Live
+            {
+                return Err(Error::Coverage);
+            }
+        } else if live > 1 {
             return Err(Error::MultipleKeys);
         }
         if phase == Phase::Installing && !keys.fresh_install(operation)? {
@@ -231,7 +292,7 @@ impl<'a> Batch<'a> {
             epoch: registry.epoch(),
             operation,
             phase,
-            initial,
+            admission,
             inventory,
         };
         match (operation.identity().scope, keys.receive_only()) {
@@ -249,7 +310,7 @@ impl<'a> Batch<'a> {
     }
 
     fn admissible(&self, phase: station::Phase) -> bool {
-        if self.initial {
+        if self.admission.active() {
             phase == station::Phase::Active
         } else {
             matches!(phase, station::Phase::Closing | station::Phase::Prepared)
@@ -265,6 +326,13 @@ impl<'a> Batch<'a> {
                 continue;
             };
             let record = registry.record(target.station)?;
+            if let Admission::Rotate(previous) = self.admission {
+                if record.data_key() != Some(previous) {
+                    return Err(Error::Coverage);
+                }
+                pending += 1;
+                continue;
+            }
             match (self.phase, record.data_key()) {
                 (Phase::Installing | Phase::Extending, None) => pending += 1,
                 (Phase::Extending, Some(key))
@@ -309,7 +377,15 @@ impl<'a> Batch<'a> {
             }
             binding.validate()?;
             let (interface, bss) = registry.interface(station)?;
-            if registry.record(interface)?.phase != station::Phase::Active {
+            // A full client teardown closes both the peer and its BSS
+            // before removing the PTK. A closing BSS must never acquire
+            // fresh key coverage.
+            let parent = registry.record(interface)?;
+            if parent.phase != station::Phase::Active
+                && !(self.phase == Phase::Removing
+                    && parent.phase == station::Phase::Closing
+                    && !parent.programming())
+            {
                 return Err(Error::Inventory);
             }
             self.affect(station);
@@ -429,7 +505,7 @@ impl<'a> Batch<'a> {
             self.operation,
             bindings,
             scratch,
-            self.initial,
+            self.admission,
         )?;
         if current.epoch != self.epoch
             || current.phase != self.phase
@@ -483,7 +559,7 @@ impl<'a> Batch<'a> {
             epoch: self.epoch,
             identity: self.operation.identity(),
             phase: self.phase,
-            initial: self.initial,
+            admission: self.admission,
             targets: &self.inventory.targets,
         })
     }
@@ -544,7 +620,7 @@ pub struct Receipt<'a> {
     epoch: Epoch,
     identity: Identity,
     phase: Phase,
-    initial: bool,
+    admission: Admission,
     targets: &'a [Option<Target>; STATION_COUNT],
 }
 
@@ -560,13 +636,13 @@ impl Receipt<'_> {
         let (expected, next) = if self.phase == Phase::Removing {
             (Some(self.identity), None)
         } else {
-            (None, Some(self.identity))
+            (self.admission.previous(), Some(self.identity))
         };
         for station in self.targets.iter().flatten().map(|target| target.station) {
             let record = registry.record(station)?;
             if record.programming()
                 || record.data_key() != expected
-                || if self.initial {
+                || if self.admission.active() {
                     record.phase != station::Phase::Active
                 } else {
                     !matches!(
@@ -579,7 +655,7 @@ impl Receipt<'_> {
             }
         }
         for station in self.targets.iter().flatten().map(|target| target.station) {
-            registry.update_key(station, expected, next, self.initial)?;
+            registry.update_key(station, expected, next, self.admission.active())?;
         }
         Ok(())
     }

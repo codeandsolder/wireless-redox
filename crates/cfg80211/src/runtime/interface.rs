@@ -8,8 +8,17 @@
 
 use crate::{
     dispatch::{Error, Result, Socket},
-    inventory::{Activation, InterfaceId, ProfileSource, Registry},
+    inventory::{
+        Activation, InterfaceId, LinkId, LinkNumber, LinkSpec, Namespace, ProfileSource, Registry,
+    },
 };
+
+#[derive(Clone, Copy, Debug)]
+enum LegacyLink {
+    Absent,
+    Live(LinkId),
+    Closing(LinkId),
+}
 
 /// Original administrative activation retained independently of Linux host
 /// registration and role-specific firmware resources.
@@ -20,6 +29,7 @@ use crate::{
 pub struct Admin {
     id: InterfaceId,
     activation: Option<Activation>,
+    legacy: LegacyLink,
     stopping: bool,
     host_joined: bool,
     closed: bool,
@@ -32,6 +42,7 @@ impl Admin {
         Self {
             id,
             activation: None,
+            legacy: LegacyLink::Absent,
             stopping: false,
             host_joined: true,
             closed: false,
@@ -85,6 +96,65 @@ impl Admin {
         Ok(active)
     }
 
+    /// Start a single-link interface with its registered radio and address.
+    /// The logical link has no channel or beacon interval until role setup.
+    /// Publish the activation separately after native admission succeeds.
+    ///
+    /// # Errors
+    /// Closed, already active, or no capacity for the activation or link.
+    pub fn start_legacy<P: ProfileSource>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        namespace: Namespace,
+    ) -> Result<()> {
+        self.check_start()?;
+        let view = registry.terminal_interface(namespace, self.id)?;
+        let active = self.start(registry)?;
+        let spec = LinkSpec {
+            number: LinkNumber::Legacy,
+            radio: view.spec.radio,
+            address: view.spec.address,
+            channel: None,
+            beacon_interval: None,
+        };
+        let link = match registry.reserve_link(active, spec) {
+            Ok(link) => link,
+            Err(error) => {
+                self.rollback_start(registry)?;
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = registry.publish_link(link) {
+            registry.cancel_link(link)?;
+            self.rollback_start(registry)?;
+            return Err(error.into());
+        }
+        self.legacy = LegacyLink::Live(link);
+        Ok(())
+    }
+
+    fn rollback_start<P: ProfileSource>(&mut self, registry: &mut Registry<'_, P>) -> Result<()> {
+        self.stop(registry)?;
+        if !self.finish(registry, true)? {
+            return Err(Error::BUSY);
+        }
+        Ok(())
+    }
+
+    /// The link is hidden from new operations but retained for draining.
+    #[must_use = "drain the role-specific resources before retiring a closed link"]
+    pub const fn legacy_closing(&self) -> bool {
+        matches!(self.legacy, LegacyLink::Closing(_))
+    }
+
+    fn close_legacy<P: ProfileSource>(&mut self, registry: &mut Registry<'_, P>) -> Result<()> {
+        if let LegacyLink::Live(link) = self.legacy {
+            registry.close_link(link)?;
+            self.legacy = LegacyLink::Closing(link);
+        }
+        Ok(())
+    }
+
     /// Commit only after the actual administrative role setup, not an
     /// association or RF grant. The caller opens the host endpoint next.
     ///
@@ -111,7 +181,7 @@ impl Admin {
             registry.stop(active)?;
             self.stopping = true;
         }
-        Ok(())
+        self.close_legacy(registry)
     }
 
     /// Permanently hide this original interface; the host and physical
@@ -125,7 +195,7 @@ impl Admin {
             self.closed = true;
             self.stopping = self.activation.is_some();
         }
-        Ok(())
+        self.close_legacy(registry)
     }
 
     /// Actual host FIFO/worker join, including an unpublished rollback.
@@ -156,6 +226,14 @@ impl Admin {
         };
         if !self.can_finish() || !physical_drained {
             return Ok(false);
+        }
+        match self.legacy {
+            LegacyLink::Live(_) => return Ok(false),
+            LegacyLink::Closing(link) => {
+                registry.retire_link_drained(link)?;
+                self.legacy = LegacyLink::Absent;
+            }
+            LegacyLink::Absent => (),
         }
         match registry.stopped_drained(active) {
             Ok(()) => (),

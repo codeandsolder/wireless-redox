@@ -11,6 +11,10 @@ use wireless_ieee80211::{
 };
 use wireless_mac80211::mlme::{AuthOwner, policy::Algorithm};
 
+// NL80211_WPA_VERSION_2 and NL80211_WPA_VERSION_3 both select RSN.
+// In particular wpa_supplicant can send just VERSION_3 after split SAE.
+const RSN_VERSIONS: u32 = (1 << 1) | (1 << 2);
+
 fn beacon(ies: &[u8]) -> Result<bool> {
     let mut result = None;
     for element in Elements::new(ies) {
@@ -154,7 +158,7 @@ impl ManagementProtection {
         if privacy != request.crypto.requires_protection()
             || privacy != ap.is_some()
             || privacy != sta.is_some()
-            || privacy && request.crypto.wpa_versions & 2 == 0
+            || privacy && request.crypto.wpa_versions & RSN_VERSIONS == 0
             || request.crypto.handshake_1x
         {
             return Err(Error::PERMISSION);
@@ -197,9 +201,15 @@ impl Authentication {
                 || !rsn
                     .pairwise_suites()
                     .any(|cipher| limits.ciphers.contains(&cipher))
-                || !rsn
-                    .akm_suites()
-                    .any(|suite| limits.akms.contains(&suite) && native_akm(wire, suite))
+                || !rsn.akm_suites().any(|suite| {
+                    // wpa_supplicant uses Open System for PMKSA caching.
+                    // The station RSNE and PMKID arrive only at ASSOCIATE.
+                    let cached_sae = request.mode == Mode::Authenticate
+                        && wire == Algorithm::OPEN
+                        && rsn.capable()
+                        && native_akm(Algorithm::SAE, suite);
+                    limits.akms.contains(&suite) && (native_akm(wire, suite) || cached_sae)
+                })
                 || wire == Algorithm::SAE && !rsn.capable()
                 || rsn.required() && !limits.ciphers.contains(&rsn.management_cipher())
             {
@@ -242,7 +252,17 @@ impl Authentication {
         let management = ManagementProtection::candidate(request, limits, capability, ap_ies)?;
         let algorithm = station::algorithm_from_uapi(self.algorithm)?;
         match Rsn::from_ies(request.ies).map_err(|_| Error::INVALID)? {
-            Some(sta) if sta.akm_suites().all(|suite| native_akm(algorithm, suite)) => {}
+            Some(sta) => {
+                let cached_sae = algorithm == Algorithm::OPEN
+                    && management.pmf
+                    && sta.pmkids.is_some_and(|ids| ids.len() == 1)
+                    && sta
+                        .akm_suites()
+                        .all(|suite| native_akm(Algorithm::SAE, suite));
+                if !cached_sae && !sta.akm_suites().all(|suite| native_akm(algorithm, suite)) {
+                    return Err(Error::UNSUPPORTED);
+                }
+            }
             None if algorithm == Algorithm::OPEN => {}
             _ => return Err(Error::UNSUPPORTED),
         }

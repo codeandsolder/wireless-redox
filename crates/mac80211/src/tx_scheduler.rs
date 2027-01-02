@@ -756,6 +756,15 @@ where
             || self.stop_mask(index) & (StopReason::Flush as u8 | peer_pause::PAUSED) != 0
     }
 
+    /// Keep a control credit in multi-packet arenas. A single-packet radio
+    /// must still be able to send ordinary data.
+    pub(crate) fn last_packet_slot(&self) -> bool {
+        self.packets.len() > 1
+            && self
+                .free
+                .is_some_and(|slot| self.packets[slot].next.is_none())
+    }
+
     /// Enqueue an original packet. No allocation on the hot path.
     /// A stopped queue may retain packets, but flush and close block admission.
     ///

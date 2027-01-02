@@ -341,6 +341,9 @@ pub enum Error {
 pub struct Registry {
     epoch: Epoch,
     serial: u64,
+    // Peer WCIDs whose old wire reports may still arrive. The status
+    // service keeps their closed pools until this entire epoch retires.
+    retired_wcids: u16,
     records: [Option<Record>; STATION_COUNT],
     tx_bss: [Option<crate::control::TxBss>; BSS_COUNT as usize],
     initial_client: [Option<crate::control::InitialClient>; BSS_COUNT as usize],
@@ -353,6 +356,7 @@ impl Registry {
         Self {
             epoch,
             serial: 0,
+            retired_wcids: 0,
             records: [None; STATION_COUNT],
             tx_bss: [None; BSS_COUNT as usize],
             initial_client: [None; BSS_COUNT as usize],
@@ -425,7 +429,9 @@ impl Registry {
 
     fn reserve_dynamic(&mut self, kind: Kind) -> Result<Station, Error> {
         let wlan = (GLOBAL + 1..PEER_END)
-            .find(|&index| self.records[usize::from(index)].is_none())
+            .find(|&index| {
+                self.retired_wcids & (1 << index) == 0 && self.records[usize::from(index)].is_none()
+            })
             .ok_or(Error::Full)?;
         self.reserve(wlan, kind)
     }
@@ -777,9 +783,9 @@ impl Registry {
     }
 
     /// Reserve restoration of the original disconnected client BASIC.
-    /// All peer WCIDs must already have been released after their real
-    /// producer/event fence; the interface and its BMC remain closed.
-    /// The caller must also exclude and join the retained BSS/link producers.
+    /// Each peer WCID must have been fenced and released or permanently
+    /// reserved for this device epoch. The caller must join the retained
+    /// BSS/link producers while the interface and its BMC remain closed.
     ///
     /// # Errors
     /// Missing original client BASIC, non-inactive BSS, retained dependents,
@@ -1411,13 +1417,24 @@ impl Registry {
         station: Station,
         expected: Option<Identity>,
         next: Option<Identity>,
-        initial: bool,
+        active: bool,
     ) -> Result<(), Error> {
         let record = self.exact_mut(station)?;
         if record.programming()
             || record.data_key != expected
-            || if initial {
-                record.phase != Phase::Active || expected.is_some() || next.is_none()
+            || if active {
+                record.phase != Phase::Active
+                    || match (expected, next) {
+                        (None, Some(_)) => false,
+                        (Some(old), Some(new)) => {
+                            !matches!(record.kind, Kind::Interface { .. } | Kind::Broadcast { .. })
+                                || !matches!(old.scope, Scope::Group { .. })
+                                || old.scope != new.scope
+                                || old.index == new.index
+                                || old.generation >= new.generation
+                        }
+                        _ => true,
+                    }
             } else {
                 !matches!(record.phase, Phase::Closing | Phase::Prepared)
             }
@@ -1611,6 +1628,28 @@ impl Registry {
         {
             return Err(Error::Stale);
         }
+        Ok(())
+    }
+
+    /// Detach one removed single-link peer without ever reassigning its
+    /// numeric WCID in this device epoch. RX can no longer resolve the old
+    /// peer and late TX status cannot be matched to a replacement. The
+    /// caller keeps the original closed status pool until device teardown.
+    ///
+    /// # Errors
+    /// Foreign or partial removal, dependent records, or a stale station.
+    pub fn retire_peer_wcid(
+        &mut self,
+        receipt: RemovedPeer,
+        station: Station,
+    ) -> Result<(), Error> {
+        if receipt.members != 1 || self.removed_peer(receipt.origin, receipt.peer)? != receipt {
+            return Err(Error::Stale);
+        }
+        self.check_removed_peer_member(receipt, station)?;
+        self.check_release(station)?;
+        self.retired_wcids |= 1 << station.wlan;
+        self.records[usize::from(station.wlan)] = None;
         Ok(())
     }
 

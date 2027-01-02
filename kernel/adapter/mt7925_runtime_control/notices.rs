@@ -22,7 +22,7 @@ pub(crate) struct Receipt {
     pub(crate) kind: Kind,
 }
 
-pub(crate) use wireless_cfg80211::runtime::connection::PrivateTerminal as Terminal;
+pub(crate) use wireless_cfg80211::runtime::connection::Terminal;
 
 impl Receipt {
     pub(crate) fn connection(self) -> ConnectionId {

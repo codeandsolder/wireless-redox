@@ -258,7 +258,7 @@ impl<P: Frontend, T: Transmit> Interfaces<P, T> {
         let metadata = &mut record.metadata;
         metadata.admin.check_start()?;
         data.station_idle(id)?;
-        metadata.admin.start(registry)?;
+        metadata.admin.start_legacy(registry, metadata.namespace)?;
         if let Err(error) = data.admin_up(id) {
             metadata.admin.stop(registry)?;
             if !metadata.admin.finish(registry, true)? {

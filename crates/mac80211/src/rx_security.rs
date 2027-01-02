@@ -751,6 +751,40 @@ impl<K> Keys<K> {
     pub const fn new(scope: Scope, receive_only: bool) -> Self {
         Self::new_inner(scope, receive_only)
     }
+
+    /// Most recently installed live GTK for this remote transmitter. A
+    /// staged or uncertain operation cannot designate an active key.
+    #[must_use = "rotate only the current receive-only GTK"]
+    pub fn current_receive_group(&self) -> Option<Identity> {
+        if !self.receive_only || !matches!(self.scope, Scope::Group { .. }) || !self.stable() {
+            return None;
+        }
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|record| record.phase == Phase::Live)
+            .map(|record| record.identity)
+            .max_by_key(|identity| identity.generation)
+    }
+
+    /// Stop accepting older GTKs once this transmitter has switched to the
+    /// new key, another rotation starts, or its receive admission closes.
+    /// This changes only host admission. Keep the old material and replay
+    /// floors until index replacement or removal of the entire group scope.
+    ///
+    /// # Errors
+    /// The caller did not identify the newest live receive-only group key.
+    pub fn end_receive_group_overlap(&mut self, current: Identity) -> Result<(), Error> {
+        if self.current_receive_group() != Some(current) {
+            return Err(Error::WrongIdentity);
+        }
+        for record in self.slots.iter_mut().flatten() {
+            if record.phase == Phase::Live && record.identity != current {
+                record.phase = Phase::Retired;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<K> BipKeys<K> {

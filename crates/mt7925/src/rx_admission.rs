@@ -25,6 +25,7 @@ use crate::{
     mac_rx::{Aggregate, Metadata, Payload},
     rx_normalize::{Context, Format},
     session::Epoch,
+    station::{Kind, Phase, Registry},
     status::Station,
 };
 
@@ -34,6 +35,8 @@ use crate::{
 pub struct Link {
     /// Exact firmware WCID lifetime.
     pub station: Station,
+    /// Parent BSS WCID, used by firmware for protected group downlink.
+    pub interface_wlan: u16,
     /// Host MAC station incarnation shared by its links.
     pub peer: NonZeroU64,
     /// Negotiated link identifier within the station.
@@ -44,6 +47,45 @@ pub struct Link {
     pub revision: NonZeroU64,
     /// Current link addresses.
     pub addresses: Context,
+}
+
+const fn group_downlink(metadata: &Metadata) -> bool {
+    matches!(metadata.address_type, 2 | 3)
+        && metadata.security.decrypted
+        && metadata.security.pn.is_some()
+}
+
+/// Resolve an RX descriptor under the live station registry lock.
+///
+/// Firmware reports decrypted broadcast/multicast frames on the interface
+/// WCID. Its installed group key names the remote peer and the exact link lifetime.
+/// The caller still checks the link and captures the indexed GTK below.
+#[must_use = "discard descriptors without an active peer and matching BSS"]
+pub fn data_peer(
+    registry: &Registry,
+    epoch: Epoch,
+    metadata: &Metadata,
+) -> Option<(Station, NonZeroU64)> {
+    let record = registry.active_ref(epoch, metadata.wlan)?;
+    match record.kind {
+        Kind::Peer { peer, .. } => Some((record.station, peer)),
+        Kind::Interface { .. } if group_downlink(metadata) => {
+            let Scope::Group { peer, link } = record.data_key()?.scope else {
+                return None;
+            };
+            let mut owners = registry.records_ref().filter(|candidate| {
+                candidate.phase == Phase::Active
+                    && matches!(
+                        candidate.kind,
+                        Kind::Peer { interface, peer: id, lifetime, .. }
+                            if interface == record.station && id == peer && lifetime == link
+                    )
+            });
+            let owner = owners.next()?;
+            owners.next().is_none().then_some((owner.station, peer))
+        }
+        _ => None,
+    }
 }
 
 /// The receive framing and integrity guarantees of the programmed firmware.
@@ -522,7 +564,10 @@ pub fn capture<K>(
 ) -> Result<Binding, Error> {
     let data_revision = policy.revision;
     let policy = policy.configuration();
-    if link.station.epoch != epoch || link.station.wlan != input.metadata.wlan {
+    let via_interface = link.interface_wlan == input.metadata.wlan
+        && policy.role == Role::Station
+        && group_downlink(input.metadata);
+    if link.station.epoch != epoch || link.station.wlan != input.metadata.wlan && !via_interface {
         return Err(Error::Link);
     }
     policy.port()?;
@@ -835,7 +880,15 @@ fn commit<K>(
     let table = tables.get_mut(key.identity().scope)?;
     table.check_epoch(key)?;
     let ticket = table.preflight(key.identity(), binding.traffic, numbers)?;
-    Ok(Admitted::Protected(table.commit_authenticated(ticket)?))
+    let proof = table.commit_authenticated(ticket)?;
+    // A replayed frame cannot signal a GTK cutover. Until the first
+    // authenticated frame with the new key, accept the prior GTK too.
+    if matches!(key.identity().scope, Scope::Group { .. })
+        && table.current_receive_group() == Some(key.identity())
+    {
+        table.end_receive_group_overlap(key.identity())?;
+    }
+    Ok(Admitted::Protected(proof))
 }
 
 /// Admit a complete MPDU after any necessary software reorder.

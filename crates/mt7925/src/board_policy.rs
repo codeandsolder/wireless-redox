@@ -6,8 +6,12 @@
 //! select the current board CLC and acknowledge its signed PL record.
 //! Missing installation evidence permits only reception.
 
+#[path = "board_policy/frontend.rs"]
+pub mod frontend;
 #[path = "board_policy/record.rs"]
 pub mod record;
+#[path = "board_policy/stock.rs"]
+pub mod stock;
 
 use wireless_cfg80211::regulatory as rf;
 use wireless_ieee80211::channel::{Band, Channel};
@@ -15,7 +19,7 @@ use wireless_ieee80211::channel::{Band, Channel};
 use crate::{
     capability::Capabilities,
     clc::{Clc, Country, Environment},
-    host_regulatory::{BoardLimit, ChannelSnapshot, Domain, Snapshot},
+    host_regulatory::{BoardLimit, ChannelSnapshot, Domain, Program, Snapshot},
     profile::{self, BandProfile, Mode, Modes, Profile, Width},
     regulatory::{Access, flags},
 };
@@ -148,6 +152,8 @@ pub struct Installation<R> {
     pub environment: Environment,
     /// Absolute monotonic expiry of this authority.
     pub expires_ms: u64,
+    /// Optional installed stock controller, mutually exclusive with measured ranges.
+    pub reference: Option<stock::Reference>,
     /// Sorted, disjoint power evidence intervals. Gaps confer no TX grant.
     pub ranges: R,
 }
@@ -370,6 +376,8 @@ fn range_valid(range: &PowerRange) -> bool {
 fn installation_valid<R: AsRef<[PowerRange]>>(installation: &Installation<R>, now: u64) -> bool {
     let ranges = installation.ranges.as_ref();
     installation.expires_ms > now
+        && (installation.reference.is_none()
+            || ranges.is_empty() && installation.environment == Environment::Indoor)
         && ranges.iter().all(range_valid)
         && ranges
             .windows(2)
@@ -409,6 +417,12 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
         if !installation_valid(&installation, now) {
             return Err(Error::Installation);
         }
+        if installation
+            .reference
+            .is_some_and(|reference| !reference.matches(caps))
+        {
+            return Err(Error::Identity);
+        }
         let scan_layout =
             crate::scan::retirement::Layout::qualify(digests).ok_or(Error::Firmware)?;
         let station_layout =
@@ -436,7 +450,8 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
                 unii &= rule.channel_flags();
             }
         }
-        let eht = caps.phy.supports_eht()
+        let eht = installation.reference.is_none()
+            && caps.phy.supports_eht()
             && clc
                 .eht
                 .is_some_and(|table| !table.blocks_eht(installation.country));
@@ -448,6 +463,12 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
             unii,
             eht,
         })
+    }
+
+    /// The installed stock controller only supports a client on one primary.
+    #[must_use = "publish the approved station profile only for its matched installation"]
+    pub const fn stock_client(&self) -> bool {
+        self.installation.reference.is_some()
     }
 
     /// Absolute expiry of the already validated installation authority.
@@ -507,6 +528,12 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
                 .map(|range| range.power.ceiling())
                 .max()
                 .unwrap_or(-126);
+            let ceiling = if self.stock_client() && band == Band::Ghz2 {
+                limit.width = Width::Mhz20;
+                stock::CEILING
+            } else {
+                ceiling
+            };
             limit.power_dbm = limit.power_dbm.min(i32::from(ceiling).div_euclid(2));
             if band == Band::Ghz2 {
                 limit.width = limit.width.min(Width::Mhz40);
@@ -545,16 +572,23 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
 
     /// Original native board limit for the full primary occupied spectrum.
     #[must_use = "missing installation evidence means receive-only"]
-    pub fn limit(&self, channel: Channel) -> Option<BoardLimit<'static>> {
+    pub fn limit(&self, channel: Channel) -> Option<Program<'static>> {
+        if let Some(reference) = self.installation.reference {
+            return (channel == stock::PRIMARY).then_some(Program::Stock(reference));
+        }
         let freq = channel.frequency_khz()?;
         self.span_power(freq.checked_sub(10_000)?, freq.checked_add(10_000)?)
             .map(Power::board_limit)
+            .map(Program::Bounds)
     }
 
     /// Shared RF waveform evidence for the entire operating definition,
     /// including every subchannel. No unmeasured PSD spreading credit.
     #[must_use = "use actual installation evidence for every TX grant"]
     pub fn power(&self, definition: rf::ChannelDef) -> Option<rf::PowerEvidence> {
+        if self.stock_client() {
+            return stock::power(definition);
+        }
         let mut power: Option<Power> = None;
         for sub in definition.subchannels() {
             let current = self.span_power(sub.center_khz - 10_000, sub.center_khz + 10_000)?;
@@ -603,7 +637,17 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
                     .filter(|&edge| cursor < edge && edge < next)
                     .min()
                     .unwrap_or(next);
-                let result = board_rule(band, cursor, edge, power);
+                let stock = self.stock_client() && band == Band::Ghz2;
+                let edge = if stock && cursor < stock::END {
+                    edge.min(stock::END)
+                } else {
+                    edge
+                };
+                let mut result = board_rule(band, cursor, edge, power);
+                if stock && cursor == stock::START && edge == stock::END {
+                    result.restrictions = NO_IR;
+                    result.limits.conducted_mbm = Some(i32::from(stock::CEILING) * 50);
+                }
                 cursor = edge;
                 Some(result)
             })
@@ -631,6 +675,13 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
             || board.len() != self.board_rules().count()
         {
             return Err(Error::Output);
+        }
+        if self.stock_client()
+            && (profile.antenna_mask() != 3
+                || profile.streams() != 2
+                || !profile.bands().any(stock::matches_band))
+        {
+            return Err(Error::Installation);
         }
         for ((band, channel), (snap, rf)) in profile
             .bands()

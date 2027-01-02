@@ -19,6 +19,7 @@ pub struct Record<'a> {
     valid_from_unix_ms: u64,
     valid_until_unix_ms: u64,
     rows: Lines<'a>,
+    reference: Option<super::stock::Reference>,
 }
 
 fn field<T: FromStr>(fields: &mut SplitAsciiWhitespace<'_>) -> Result<T, Error> {
@@ -61,8 +62,8 @@ fn range(line: &str) -> Result<PowerRange, Error> {
 impl<'a> Record<'a> {
     /// Validate the complete original byte record. The first line is the
     /// installation format/board identity, the second is country,
-    /// environment, not-before and not-after UNIX milliseconds. Every
-    /// remaining line is an explicit spectral power range in half-dB units.
+    /// environment, not-before and not-after UNIX milliseconds. The
+    /// remaining input is either measured ranges or a fixed stock reference.
     /// No row may be ignored, reordered, silently clamped or inferred.
     ///
     /// # Errors
@@ -71,9 +72,11 @@ impl<'a> Record<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         let text = core::str::from_utf8(bytes).map_err(|_| Error::Installation)?;
         let mut lines = text.lines();
-        if lines.next() != Some("wireless-redox-wyse-installation-v1") {
-            return Err(Error::Identity);
-        }
+        let stock = match lines.next() {
+            Some("wireless-redox-wyse-installation-v1") => false,
+            Some("wireless-redox-wyse-stock-v1") => true,
+            _ => return Err(Error::Identity),
+        };
         let mut metadata = lines
             .next()
             .ok_or(Error::Installation)?
@@ -96,6 +99,16 @@ impl<'a> Record<'a> {
         {
             return Err(Error::Installation);
         }
+        let reference = if stock {
+            let radio = lines.next().ok_or(Error::Installation)?;
+            let powers = lines.next().ok_or(Error::Installation)?;
+            if environment != Environment::Indoor || lines.next().is_some() {
+                return Err(Error::Installation);
+            }
+            Some(super::stock::Reference::parse(radio, powers)?)
+        } else {
+            None
+        };
         let mut previous_end = None;
         for row in lines.clone() {
             let current = range(row)?;
@@ -110,6 +123,7 @@ impl<'a> Record<'a> {
             valid_from_unix_ms,
             valid_until_unix_ms,
             rows: lines,
+            reference,
         })
     }
 
@@ -155,6 +169,7 @@ impl<'a> Record<'a> {
             country: self.country,
             environment: self.environment,
             expires_ms,
+            reference: self.reference,
             ranges,
         };
         if !installation_valid(&installation, monotonic_now_ms) {
