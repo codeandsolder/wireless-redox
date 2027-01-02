@@ -4,7 +4,7 @@
 
 use super::ingress::Routed;
 use wireless_cfg80211::{
-    dispatch::{self, replies},
+    dispatch::{self, replies, station::Mode},
     inventory::InterfaceId,
     runtime::production::EventWork,
 };
@@ -51,6 +51,17 @@ impl Receipt {
             Kind::Live(notice) => station.accepts_notice(notice),
             Kind::External(ticket) => station.split_exchange(ticket.connection()) == Some(ticket),
         }
+    }
+
+    /// Once the authentication frame is encoded, userspace can reply
+    /// before multicast returns. Its delivery receipt still owns the
+    /// frame, but finishing that receipt does not advance the MLME.
+    pub(crate) fn accepts_response(self, station: &mlme::Station, mode: Mode) -> bool {
+        matches!(
+            (self.kind, mode),
+            (Kind::External(_), Mode::Authenticate | Mode::Associate)
+                | (Kind::Live(Notice::Authenticated(_)), Mode::Associate)
+        ) && self.current(station)
     }
 
     pub(crate) fn encode(

@@ -2210,12 +2210,18 @@ impl<R: rf::PolicyProvider> Datapath<R> {
 
     /// New SME commands cannot overwrite outstanding native effects,
     /// prior management transmissions or an administrative drain.
-    pub(crate) fn connection_command_ready(&mut self, id: InterfaceId) -> dispatch::Result<()> {
+    pub(crate) fn connection_command_ready(
+        &mut self,
+        id: InterfaceId,
+        mode: dispatch::station::Mode,
+    ) -> dispatch::Result<()> {
         let owner = self.station_mut(id)?;
         if owner.management_effect.is_some()
             || owner.management_tx.occupied()
             || owner.admin_effect.is_some()
-            || owner.mlme_inflight.is_some()
+            || owner
+                .mlme_inflight
+                .is_some_and(|notice| !notice.accepts_response(&owner.native, mode))
             || owner.terminal_connection.is_some()
         {
             return Err(dispatch::Error::BUSY);

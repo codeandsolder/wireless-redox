@@ -280,7 +280,7 @@ where
         if connection.target.activation != Some(registry.running(id)?) {
             return Err(dispatch::Error::STALE);
         }
-        self.data.connection_command_ready(id)?;
+        self.data.connection_command_ready(id, connection.mode)?;
         let transport = self.management_transport(id)?;
         let work = KBox::new_uninit(GFP_KERNEL).map_err(|_| dispatch::Error::NO_MEMORY)?;
         // Last fallible operation before transferring the actual request.
