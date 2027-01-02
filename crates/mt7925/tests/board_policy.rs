@@ -565,8 +565,15 @@ fn imported_owned_ranges_constrain_real_board_after_source_is_gone() -> Result<(
 }
 
 fn stock_board(caps: Capabilities) -> Result<Board<&'static [PowerRange]>, String> {
+    calibrated_board(STOCK, caps)
+}
+
+fn calibrated_board(
+    input: &str,
+    caps: Capabilities,
+) -> Result<Board<&'static [PowerRange]>, String> {
     let record = checked(wireless_mt7925::board_policy::record::Record::parse(
-        STOCK.as_bytes(),
+        input.as_bytes(),
     ))?;
     let installation = checked(record.install(&[] as &[PowerRange], 100, 0))?;
     let bytes = clc_bytes(2, false);
@@ -610,7 +617,17 @@ fn stock_reference_binds_one_radio_and_one_calibration() -> Result<(), String> {
 
 #[test]
 fn stock_sku_and_shared_grant_require_the_same_twenty_mhz_client() -> Result<(), String> {
-    let board = stock_board(caps()?)?;
+    check_client(STOCK, ch(Band::Ghz2, 1), 26, 22, [13, 19, 25, 26])
+}
+
+fn check_client(
+    record: &str,
+    primary: Channel,
+    ceiling: i8,
+    cck: i8,
+    he: [i8; 4],
+) -> Result<(), String> {
+    let board = calibrated_board(record, caps()?)?;
     let profile = checked(Profile::new(caps()?, board.profile_limits(FRONTEND)))?;
     let mut ws = Workspace::new(profile, &board);
     let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
@@ -622,7 +639,7 @@ fn stock_sku_and_shared_grant_require_the_same_twenty_mhz_client() -> Result<(),
         |c| board.limit(c),
         &mut out,
     ))?;
-    let primary = ch(Band::Ghz2, 1);
+    let center = primary.frequency_khz().ok_or("no frequency")?;
     let mut clients = native
         .channels
         .iter()
@@ -631,26 +648,27 @@ fn stock_sku_and_shared_grant_require_the_same_twenty_mhz_client() -> Result<(),
     assert!(clients.next().is_none());
     assert_eq!(
         (row.channel, row.width, row.access, row.limit),
-        (primary, Width::Mhz20, Access::Client, 26)
+        (primary, Width::Mhz20, Access::Client, ceiling)
     );
-    let sku = row.rates.ok_or("no SKU")?.encode(Band::Ghz2);
-    assert_eq!(&sku[0..4], &[22; 4]);
-    assert_eq!(&sku[4..12], &[26; 8]);
+    let sku = row.rates.ok_or("no SKU")?.encode(primary.band);
+    assert_eq!(&sku[0..4], &[cck; 4]);
+    assert_eq!(&sku[4..12], &[ceiling; 8]);
     assert_eq!(&sku[52..60], &[-127; 8]);
-    assert_eq!(&sku[109..121], &[13; 12]);
-    assert_eq!(&sku[145..157], &[26; 12]);
+    for (row, cap) in sku[109..157].chunks_exact(12).zip(he) {
+        assert_eq!(row, &[cap; 12]);
+    }
     assert!(sku[157..].iter().all(|&limit| limit == -127));
     let def = checked(rf::ChannelDef::new(
         primary,
         rf::Width::Mhz20,
-        2_412_000,
+        center,
         None,
         0,
     ))?;
     let bonded = checked(rf::ChannelDef::new(
         primary,
         rf::Width::Mhz40,
-        2_422_000,
+        center + 10_000,
         None,
         0,
     ))?;
