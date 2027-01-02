@@ -96,6 +96,7 @@ impl ApSelf {
 pub(crate) struct Owner {
     binding: Binding,
     single: Single,
+    delivered: peer::DeletionReceipts,
     boot: BootIdentity,
     purpose: Purpose,
     scratch: KVVec<u8>,
@@ -165,6 +166,7 @@ impl Owner {
         Ok(storage.write(Self {
             binding,
             single,
+            delivered: peer::DeletionReceipts::new(single.link()),
             boot,
             purpose,
             scratch,
@@ -183,6 +185,10 @@ impl Owner {
 
     pub(crate) const fn identity(&self) -> Single {
         self.single
+    }
+
+    pub(crate) fn delivered_deletion(&mut self, receipt: peer::Receipt) -> Result {
+        self.delivered.record(receipt).map_err(|_| EINVAL)
     }
 
     /// The original physical peer is not undergoing a control/key change.
@@ -256,7 +262,7 @@ impl Owner {
     }
 
     fn snapshot<P: htc::Protocol>(&self, runtime: &Runtime<'_, P>) -> Result<Snapshot> {
-        self.with_peer(runtime, |peers| peers.snapshot(self.single.link()))
+        self.with_peer(runtime, |peers| peers.snapshot_after(self.delivered))
     }
 
     /// Access the actual firmware map before admitting data. The caller
@@ -704,8 +710,9 @@ impl Owner {
     /// release of the station/link IDs.
     ///
     /// # Safety
-    /// All original firmware events, attached queues, packets and readers
-    /// are drained. Detached cache flushes retain their own allocations.
+    /// All attached queues, packets, readers and non-deletion events are
+    /// drained. Detached cache flushes retain their own allocations. The
+    /// registry checks deferred deletion receipts at the point of release.
     pub(crate) unsafe fn release_drained<P: htc::Protocol>(
         &mut self,
         runtime: &Runtime<'_, P>,
@@ -718,11 +725,15 @@ impl Owner {
             || self.unmapped.is_some()
             || self.awaiting.is_some()
             || self.queues.is_some()
-            || !self.snapshot(runtime)?.retirable
         {
             return Err(EBUSY);
         }
-        self.with_peer(runtime, |peers| peers.retire_single_drained(self.single))?;
+        self.with_peer(runtime, |peers| {
+            if !peers.snapshot_after(self.delivered)?.retirable {
+                return Err(peer::Error::Busy);
+            }
+            peers.retire_single_drained(self.single)
+        })?;
         self.retired = true;
         Ok(())
     }

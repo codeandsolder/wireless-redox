@@ -3,8 +3,8 @@ use core::num::NonZeroU64;
 use wireless_ath12k::{
     htt::{MloPeerMap, PeerMap},
     peer::{
-        Error, Generations, LinkId, LinkSlot, LinkSpec, MLD_BIT, MLD_COUNT, MldReceipt, Mode,
-        Phase, Receipt, Registry, StationSlot, Ticket, Unmap, WireEvent,
+        DeletionReceipts, Error, Generations, LinkId, LinkSlot, LinkSpec, MLD_BIT, MLD_COUNT,
+        MldReceipt, Mode, Phase, Receipt, Registry, StationSlot, Ticket, Unmap, WireEvent,
     },
     rx_route::Origin,
     rx_wire::{LinkMetadata, PeerMetadata},
@@ -485,23 +485,47 @@ fn delete_requires_both_events_in_either_order() -> Result<(), Error> {
             assert_ne!(first, second);
             assert_eq!(table.publication(first).err(), Some(Error::WrongOperation));
             table.publication(second)?.commit();
-            if ack_first {
-                table.delete_response(0, boot(0), event)?;
+            let mut delivered = DeletionReceipts::new(link);
+            let ack = WireEvent::Wmi(Event::Deleted(event));
+            let unmap = WireEvent::Unmap(42);
+            let (early, late) = if ack_first {
+                (ack, unmap)
             } else {
-                assert!(!table.unmap_link(0, boot(0), 42)?.recovery_required);
-            }
+                (unmap, ack)
+            };
+            let first_notice = table.receive(boot(0), early)?;
             assert_eq!(table.retire_link_drained(link), Err(Error::WrongPhase));
             assert!(table.has_vif(a.vif));
-            if ack_first {
-                assert!(!table.unmap_link(0, boot(0), 42)?.recovery_required);
-            } else {
-                table.delete_response(0, boot(0), event)?;
-            }
+            let last_notice = table.receive(boot(0), late)?;
+            assert!(table.snapshot(link)?.retirable);
+            assert!(!table.snapshot_after(delivered)?.retirable);
+            delivered.record(first_notice)?;
+            assert!(!table.snapshot_after(delivered)?.retirable);
+            delivered.record(last_notice)?;
+            assert!(table.snapshot_after(delivered)?.retirable);
             assert_eq!(table.timeout(second), Err(Error::WrongOperation));
-            assert_eq!(table.delete_response(0, boot(0), event), Ok(link));
-            assert!(!table.unmap_link(0, boot(0), 42)?.recovery_required);
+            // A duplicate accepted between observing readiness and releasing
+            // the owner also has a deferred consumer.
+            let duplicate = table.receive(boot(0), early)?;
+            assert_eq!(duplicate, first_notice);
+            assert!(!table.snapshot_after(delivered)?.retirable);
+            let other = table.receive(boot(0), late)?;
+            assert_eq!(other, last_notice);
+            delivered.record(duplicate)?;
+            assert!(!table.snapshot_after(delivered)?.retirable);
+            delivered.record(other)?;
+            assert!(table.snapshot_after(delivered)?.retirable);
             table.retire_link_drained(link)?;
             assert!(!table.has_vif(a.vif));
+            let replacement = table.create_link(station, a)?;
+            assert!(table.snapshot_after(delivered).is_err());
+            assert_eq!(
+                delivered.record(Receipt::Deleted(replacement)),
+                Err(Error::WrongOperation)
+            );
+            let fresh = DeletionReceipts::new(replacement);
+            assert!(table.snapshot_after(fresh)?.retirable);
+            table.retire_link_drained(replacement)?;
             Ok(())
         })?;
     }

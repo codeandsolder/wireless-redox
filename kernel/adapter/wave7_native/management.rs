@@ -94,7 +94,7 @@ struct BaFlow {
 }
 
 impl BaFlow {
-    fn retry_command(&mut self) -> DResult<bool> {
+    fn retry_command(&mut self) -> DResult<BaStep> {
         let now = crate::monitor_control::now_ms();
         let deadline = self
             .command_retry_deadline_ms
@@ -102,8 +102,14 @@ impl BaFlow {
         if now >= *deadline {
             return Err(platform(ETIMEDOUT));
         }
-        Ok(false)
+        Ok(BaStep::Wait)
     }
+}
+
+enum BaStep {
+    Done,
+    Continue,
+    Wait,
 }
 
 enum BaStage {
@@ -225,7 +231,7 @@ impl State {
         Ok(())
     }
 
-    fn has_ba(&self) -> bool {
+    pub(super) fn has_ba(&self) -> bool {
         self.ba.is_some()
     }
 
@@ -446,6 +452,7 @@ struct Queues {
     rx: Fifo<Reception, Arena<Option<Reception>>>,
     retired: Fifo<htc::management::Retired, Arena<Option<htc::management::Retired>>>,
     flush_at: Option<u64>,
+    ba_ready: bool,
     orphan: Option<KBox<wmi::Tx>>,
     sealed: bool,
 }
@@ -490,6 +497,7 @@ impl Route {
             retired: Fifo::new(Arena::allocate(mgmt_tx::MAX_PENDING, || None)?)
                 .map_err(|_| EINVAL)?,
             flush_at: None,
+            ba_ready: false,
             orphan: None,
             sealed: false,
         };
@@ -553,6 +561,16 @@ impl Route {
         } else if management {
             drop(queues);
             this.observe(Stage::ManagementRxQueueFull);
+        }
+    }
+
+    /// An REO command completed while a Block Ack exchange was in progress.
+    /// Preserve the wakeup across the worker's final timer selection.
+    pub(super) fn ba_ready(this: &Arc<Self>) {
+        let mut queues = this.queues.lock();
+        if !queues.sealed && !queues.ba_ready {
+            queues.ba_ready = true;
+            crate::irq_lock::reschedule(this.clone(), 0);
         }
     }
 
@@ -947,13 +965,15 @@ impl WorkItem for Route {
             }
         }
         this.service_flushes();
+        this.queues.lock().ba_ready = false;
         let management = this.timeout();
         let queues = this.queues.lock();
         if !queues.sealed && queues.rx.is_empty() && queues.retired.is_empty() {
             let flush = queues
                 .flush_at
                 .map(|at| at.saturating_sub(crate::monitor_control::now_ms()));
-            if let Some(delay) = [management, flush].into_iter().flatten().min() {
+            let ready = queues.ba_ready.then_some(0);
+            if let Some(delay) = [management, flush, ready].into_iter().flatten().min() {
                 crate::irq_lock::reschedule(
                     this.clone(),
                     kernel::time::msecs_to_jiffies(u32::try_from(delay).unwrap_or(u32::MAX)),
@@ -976,16 +996,23 @@ impl Device {
         runtime: &Runtime<'_, Protocol>,
         registry: &mut Registry<'_, Published>,
     ) -> DResult<()> {
-        // Core is held for this one step. Temporarily split off the existing
-        // allocation so the large TX owner stays in place. Restore the
+        // With Core held, split off the existing allocation so the large
+        // TX owner stays in place across synchronous steps. Restore the
         // always-present state on all outcomes, including physical errors.
         let mut state = self.management.take().ok_or(dispatch::Error::NO_DEVICE)?;
         let result = if let Some(flow) = state.ba.as_mut() {
-            self.step_ba(runtime, registry, flow)
+            // Request -> optional REO completion -> reply -> TX preparation
+            // -> publication. Only a new TX reservation can repeat the TX stage.
+            loop {
+                match self.step_ba(runtime, registry, flow) {
+                    Ok(BaStep::Continue) => flow.command_retry_deadline_ms = None,
+                    result => break result,
+                }
+            }
         } else {
-            Ok(false)
+            Ok(BaStep::Wait)
         };
-        if matches!(result, Ok(true)) {
+        if matches!(result, Ok(BaStep::Done)) {
             state.ba = None;
         }
         self.management = Some(state);
@@ -997,29 +1024,21 @@ impl Device {
         result.map(|_| ())
     }
 
-    /// The caller holds the same radio pause until this step returns true
-    /// or the original WMI TX has received its terminal callback.
+    /// Keep the radio paused until the negotiation or its original TX retires.
     #[inline(never)]
     fn step_ba(
         &mut self,
         runtime: &Runtime<'_, Protocol>,
         registry: &mut Registry<'_, Published>,
         flow: &mut BaFlow,
-    ) -> DResult<bool> {
-        use crate::wave7_control::{
-            ba::{Completion, Received},
-            management::Progress,
-        };
+    ) -> DResult<BaStep> {
+        use crate::wave7_control::{ba::Completion, management::Progress};
+
         let identity = flow.peer;
         match &mut flow.stage {
             BaStage::Request(action) => {
-                let received = self.receive_ba(runtime, registry, identity, *action)?;
-                flow.stage = match received {
-                    Received::Ignored | Received::Complete => return Ok(true),
-                    Received::Pending(pending) => BaStage::Pending(Some(pending)),
-                    Received::Reply(reply) => BaStage::Reply(reply),
-                    Received::Retry => return flow.retry_command(),
-                };
+                let action = *action;
+                return self.step_ba_request(runtime, registry, flow, action);
             }
             BaStage::Pending(owner) => {
                 let result = self.with_ba_remote(identity, |remote| {
@@ -1030,19 +1049,18 @@ impl Device {
                 })?;
                 match result {
                     Completion::Retry => return flow.retry_command(),
-                    Completion::Wait if owner.is_some() => (),
+                    Completion::Wait if owner.is_some() => {
+                        flow.command_retry_deadline_ms = None;
+                        return Ok(BaStep::Wait);
+                    }
                     Completion::Wait => return Err(dispatch::Error::PROTOCOL),
-                    Completion::Complete => return Ok(true),
+                    Completion::Complete => return Ok(BaStep::Done),
                     Completion::Reply(reply) => flow.stage = BaStage::Reply(reply),
                 }
             }
             BaStage::Reply(reply) => {
-                let original = self.prepare_ba_reply(runtime, registry, identity, *reply)?;
-                let now = crate::monitor_control::now_ms();
-                flow.stage = BaStage::Tx {
-                    original,
-                    publish_deadline_ms: Some(now.saturating_add(BA_TX_PUBLICATION_MS)),
-                };
+                let reply = *reply;
+                self.start_ba_tx(runtime, registry, identity, reply, &mut flow.stage)?;
             }
             BaStage::Tx {
                 original,
@@ -1056,15 +1074,65 @@ impl Device {
                     // response timer held by the management TX owner.
                     return Err(platform(ETIMEDOUT));
                 }
+                let had_reservation = original.pending_identity().is_some();
                 match self.advance_ba_tx(runtime, registry, identity, original)? {
-                    Progress::Retired => return Ok(true),
-                    Progress::Response { .. } => *publish_deadline_ms = None,
-                    Progress::Again | Progress::Wait => (),
+                    Progress::Retired => return Ok(BaStep::Done),
+                    Progress::Response { .. } => {
+                        *publish_deadline_ms = None;
+                    }
+                    // Preparation must acquire the reservation before we
+                    // recheck the peer and key and try to publish in Core.
+                    Progress::Again => {
+                        if had_reservation || original.pending_identity().is_none() {
+                            return Err(dispatch::Error::PROTOCOL);
+                        }
+                        return Ok(BaStep::Continue);
+                    }
+                    Progress::Wait => (),
                 }
+                return Ok(BaStep::Wait);
             }
         }
-        flow.command_retry_deadline_ms = None;
-        Ok(false)
+        Ok(BaStep::Continue)
+    }
+
+    // Keep the decision and the original TX in separate stack frames.
+    #[inline(never)]
+    fn step_ba_request(
+        &mut self,
+        runtime: &Runtime<'_, Protocol>,
+        registry: &mut Registry<'_, Published>,
+        flow: &mut BaFlow,
+        action: crate::wave7_control::ba::QualifiedAction,
+    ) -> DResult<BaStep> {
+        use crate::wave7_control::ba::Received;
+
+        let received = self.receive_ba(runtime, registry, flow.peer, action)?;
+        match received {
+            Received::Ignored | Received::Complete => return Ok(BaStep::Done),
+            Received::Pending(pending) => flow.stage = BaStage::Pending(Some(pending)),
+            Received::Reply(reply) => flow.stage = BaStage::Reply(reply),
+            Received::Retry => return flow.retry_command(),
+        }
+        Ok(BaStep::Continue)
+    }
+
+    #[inline(never)]
+    fn start_ba_tx(
+        &mut self,
+        runtime: &Runtime<'_, Protocol>,
+        registry: &mut Registry<'_, Published>,
+        identity: Single,
+        reply: crate::wave7_control::ba::Reply,
+        stage: &mut BaStage,
+    ) -> DResult<()> {
+        let original = self.prepare_ba_reply(runtime, registry, identity, reply)?;
+        let now = crate::monitor_control::now_ms();
+        *stage = BaStage::Tx {
+            original,
+            publish_deadline_ms: Some(now.saturating_add(BA_TX_PUBLICATION_MS)),
+        };
+        Ok(())
     }
 
     // Keep the command/REO scratch disjoint from the management TX owner.

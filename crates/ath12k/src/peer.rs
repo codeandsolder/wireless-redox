@@ -278,7 +278,7 @@ struct Link {
     spec: LinkSpec,
     map: Option<PeerMap>,
     phase: Phase,
-    delete_ack: bool,
+    deletion: DeletionCounts,
     default_routing: ReceiveRoute,
     associated: bool,
     sawf_latency: u8,
@@ -533,6 +533,53 @@ pub struct Unmap {
     pub link: LinkId,
     /// No normal deletion was published; require full boot recovery.
     pub recovery_required: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct DeletionCounts {
+    deleted: u32,
+    unmapped: u32,
+}
+
+impl DeletionCounts {
+    fn record(&mut self, link: LinkId, receipt: Receipt) -> Result<(), Error> {
+        let count = match receipt {
+            Receipt::Deleted(id) if id == link => &mut self.deleted,
+            Receipt::Unmapped(unmap) if unmap.link == link && !unmap.recovery_required => {
+                &mut self.unmapped
+            }
+            _ => return Err(Error::WrongOperation),
+        };
+        *count = count.checked_add(1).ok_or(Error::Exhausted)?;
+        Ok(())
+    }
+}
+
+/// Deletion notices delivered to one physical peer owner. Ingress can
+/// advance the registry ahead of deferred dispatch, including duplicates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeletionReceipts {
+    link: LinkId,
+    counts: DeletionCounts,
+}
+
+impl DeletionReceipts {
+    /// Begin tracking at reservation, before publishing the peer.
+    #[must_use = "retain through delivery of the original peer's deletion notices"]
+    pub fn new(link: LinkId) -> Self {
+        Self {
+            link,
+            counts: DeletionCounts::default(),
+        }
+    }
+
+    /// Record one delivered WMI delete or normal HTT unmap.
+    ///
+    /// # Errors
+    /// Rejects other events, stale incarnations and counter overflow.
+    pub fn record(&mut self, receipt: Receipt) -> Result<(), Error> {
+        self.counts.record(self.link, receipt)
+    }
 }
 
 /// Storage for one station identity and its lifecycle state.
@@ -1150,7 +1197,7 @@ impl<'a> Registry<'a> {
             spec,
             map: None,
             phase: Phase::Reserved,
-            delete_ack: false,
+            deletion: DeletionCounts::default(),
             default_routing: ReceiveRoute::Unconfigured,
             associated: false,
             sawf_latency: 0,
@@ -1539,8 +1586,20 @@ impl<'a> Registry<'a> {
             retirable: !migrating
                 && link.pending.is_none()
                 && (link.phase == Phase::Reserved
-                    || (link.phase == Phase::Unmapped && link.delete_ack)),
+                    || (link.phase == Phase::Unmapped && link.deletion.deleted != 0)),
         })
+    }
+
+    /// A deferred consumer must retain its owner until every accepted
+    /// deletion notice has been dispatched. Check again under the registry
+    /// lock when retiring the link, since more notices can arrive.
+    ///
+    /// # Errors
+    /// Unknown or replaced link.
+    pub fn snapshot_after(&self, delivered: DeletionReceipts) -> Result<Snapshot, Error> {
+        let mut state = self.snapshot(delivered.link)?;
+        state.retirable &= self.link(delivered.link)?.deletion == delivered.counts;
+        Ok(state)
     }
 
     /// Inspect the original mapped peer before enabling RX admission.
@@ -2517,13 +2576,17 @@ impl<'a> Registry<'a> {
             Phase::Deleting | Phase::Unmapped => Phase::Unmapped,
             _ => Phase::Faulted,
         };
-        if link.phase == Phase::Unmapped && link.delete_ack {
-            link.pending = None;
-        }
-        Ok(Unmap {
+        let unmap = Unmap {
             link: link.id,
             recovery_required: link.phase == Phase::Faulted,
-        })
+        };
+        if !unmap.recovery_required {
+            link.deletion.record(link.id, Receipt::Unmapped(unmap))?;
+            if link.deletion.deleted != 0 {
+                link.pending = None;
+            }
+        }
+        Ok(unmap)
     }
 
     /// Handle the WMI address-qualified delete confirmation independently
@@ -2550,7 +2613,7 @@ impl<'a> Registry<'a> {
         if !matches!(link.phase, Phase::Deleting | Phase::Unmapped) {
             return Err(Error::WrongPhase);
         }
-        link.delete_ack = true;
+        link.deletion.record(link.id, Receipt::Deleted(link.id))?;
         if link.phase == Phase::Unmapped {
             link.pending = None;
         }
@@ -2569,7 +2632,7 @@ impl<'a> Registry<'a> {
             (Phase::Creating, Operation::Create)
             | (Phase::Deleting, Operation::Delete)
             | (Phase::Mapped | Phase::Live, Operation::Associate) => (),
-            (Phase::Unmapped, Operation::Delete) if !link.delete_ack => (),
+            (Phase::Unmapped, Operation::Delete) if link.deletion.deleted == 0 => (),
             _ => return Err(Error::WrongPhase),
         }
         link.phase = Phase::Faulted;
@@ -2590,7 +2653,7 @@ impl<'a> Registry<'a> {
         if link.pending.is_some()
             || (link.sawf_latency != 0 || link.sawf_queues != 0)
             || (link.phase != Phase::Reserved
-                && !(link.phase == Phase::Unmapped && link.delete_ack))
+                && !(link.phase == Phase::Unmapped && link.deletion.deleted != 0))
         {
             return Err(Error::WrongPhase);
         }
