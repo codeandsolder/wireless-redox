@@ -244,7 +244,10 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
             return Err(status::Error::Busy);
         }
         let index = usize::from(key.wlan);
-        let pool = table.stations.as_mut_slice().get_mut(index)
+        let pool = table
+            .stations
+            .as_mut_slice()
+            .get_mut(index)
             .and_then(Option::as_mut)
             .ok_or(status::Error::WrongStation)?;
         pool.reassign_client(key)?;
