@@ -244,6 +244,11 @@ impl<'a> Request<'a> {
             connection,
             address,
             state,
+            vht_opmode: self
+                .record(7)
+                .and_then(|body| body.get(8).copied())
+                .or_else(|| previous.and_then(|original| original.vht_opmode))
+                .filter(|&value| value != 0),
             translation: self
                 .record(0x2b)
                 .and_then(|body| body.get(2))
@@ -1610,7 +1615,7 @@ impl InitialPeer {
             } else {
                 StationState::None
             },
-            None,
+            self.phy.vht_opmode(self.channel)?,
         )?;
         if aid.is_none() {
             sta.translation(Distribution::ToDs, true)?;
@@ -1668,6 +1673,8 @@ pub struct PeerProgram {
     pub address: [u8; 6],
     /// Last acknowledged `STA_REC_STATE`.
     pub state: StationState,
+    /// Acknowledged firmware VHT bandwidth and peer receive stream count.
+    pub vht_opmode: Option<u8>,
     /// Original acknowledged peer association identifier.
     pub aid: u16,
     /// Last acknowledged header-translation state, if explicitly programmed.
@@ -2569,6 +2576,8 @@ impl<'a> Plan<'a> {
                 program.connection != original.connection
                     || program.address != original.address
                     || program.state != next
+                    || (next == StationState::Authenticated
+                        && program.vht_opmode != original.vht_opmode)
                     || program.translation != original.translation
             })
             || sta.record(0).is_some_and(|body| body.get(14) != Some(&1))

@@ -2130,7 +2130,7 @@ where
                                 .tx_bss_ref(target.interface())?
                                 .ok_or(control::Error::Target)?;
                             let mut sta = control::Sta::new(target, bss.selectors, &mut bytes)?;
-                            sta.state(StationState::Authenticated, None)?;
+                            sta.state(StationState::Authenticated, program.vht_opmode)?;
                             requests
                                 .push(sta.finish()?, GFP_KERNEL)
                                 .map_err(|_| control::Error::Storage)
