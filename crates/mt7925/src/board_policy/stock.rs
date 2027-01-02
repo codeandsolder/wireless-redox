@@ -46,6 +46,28 @@ static CHANNEL_1: Calibration = Calibration {
     },
 };
 
+// Channel 36, two chains, HE20. The legacy OFDM row and all three
+// partial-bandwidth HE rows differ from the 2.4 GHz table. CCK is
+// reported by the stock diagnostic but is not encoded for this band.
+static CHANNEL_36: Calibration = Calibration {
+    primary: Channel {
+        band: Band::Ghz5,
+        number: 36,
+    },
+    reg_power_dbm: 22,
+    ceiling: 26,
+    rates: {
+        let mut rates = Rates::uniform(-127);
+        rates.ofdm = [25; 8];
+        rates.mcs[0] = [26; 10];
+        rates.he[0] = [9; 12];
+        rates.he[1] = [15; 12];
+        rates.he[2] = [21; 12];
+        rates.he[3] = [26; 12];
+        rates
+    },
+};
+
 /// Privately provisioned reference for one radio's permanent address.
 /// Only the complete stock record can select this profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,6 +83,7 @@ impl Reference {
         // HE26, HE52, HE106, HE242 order. Reject a different calibration.
         let calibration = match (frequency, powers) {
             ("2412", "22 26 26 26 13 19 25 26") => &CHANNEL_1,
+            ("5180", "37 25 26 26 9 15 21 26") => &CHANNEL_36,
             _ => return Err(Error::Installation),
         };
         let mut mac = [0; 6];

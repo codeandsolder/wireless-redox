@@ -597,6 +597,7 @@ fn stock_reference_binds_one_radio_and_one_calibration() -> Result<(), String> {
         STOCK.replace("indoor", "unknown"),
         STOCK.replace("indoor", "outdoor"),
         STOCK.replace("2412", "2437"),
+        STOCK.replace("2412", "5180"),
         STOCK.replace("HE20", "HE40"),
         STOCK.replace("3 3", "1 3"),
         STOCK.replace("02:01", "03:01"),
@@ -617,14 +618,18 @@ fn stock_reference_binds_one_radio_and_one_calibration() -> Result<(), String> {
 
 #[test]
 fn stock_sku_and_shared_grant_require_the_same_twenty_mhz_client() -> Result<(), String> {
-    check_client(STOCK, ch(Band::Ghz2, 1), 26, 22, [13, 19, 25, 26])
+    check_client(STOCK, ch(Band::Ghz2, 1), 22, 26, [13, 19, 25, 26])?;
+    let five = "wireless-redox-wyse-stock-v1\nPL indoor 100 10100\n5180 HE20 3 3 02:01:02:03:04:05\n37 25 26 26 9 15 21 26\n";
+    assert!(calibrated_board(&five.replace("5180", "2412"), caps()?).is_err());
+    assert!(calibrated_board(&five.replace("5180", "5200"), caps()?).is_err());
+    check_client(five, ch(Band::Ghz5, 36), 127, 25, [9, 15, 21, 26])
 }
 
 fn check_client(
     record: &str,
     primary: Channel,
-    ceiling: i8,
     cck: i8,
+    ofdm: i8,
     he: [i8; 4],
 ) -> Result<(), String> {
     let board = calibrated_board(record, caps()?)?;
@@ -648,13 +653,16 @@ fn check_client(
     assert!(clients.next().is_none());
     assert_eq!(
         (row.channel, row.width, row.access, row.limit),
-        (primary, Width::Mhz20, Access::Client, ceiling)
+        (primary, Width::Mhz20, Access::Client, 26)
     );
     let sku = row.rates.ok_or("no SKU")?.encode(primary.band);
     assert_eq!(&sku[0..4], &[cck; 4]);
-    assert_eq!(&sku[4..12], &[ceiling; 8]);
+    assert_eq!(&sku[4..12], &[ofdm; 8]);
+    assert_eq!(&sku[12..44], &[127; 32]);
+    assert_eq!(&sku[44..52], &[26; 8]);
     assert_eq!(&sku[52..60], &[-127; 8]);
-    for (row, cap) in sku[109..157].chunks_exact(12).zip(he) {
+    assert_eq!(&sku[61..71], &[26; 10]);
+    for (row, cap) in sku[109..157].as_chunks::<12>().0.iter().zip(he) {
         assert_eq!(row, &[cap; 12]);
     }
     assert!(sku[157..].iter().all(|&limit| limit == -127));

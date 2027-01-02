@@ -167,6 +167,13 @@ PL indoor <valid-from-ms> <valid-until-ms>
 22 26 26 26 13 19 25 26
 ```
 
+For channel 36 replace the last two lines together.
+
+```text
+5180 HE20 3 3 <permanent-address>
+37 25 26 26 9 15 21 26
+```
+
 The timestamps use the same Unix millisecond window as the range format.
 The third line identifies the primary frequency, channel mode, TX and RX
 chain masks and the installed radio's permanent MAC address. The address
@@ -179,20 +186,22 @@ Before provisioning, verify the self-managed PL domain, both active
 chains, permanent address and HE20 link, and compare every rate in each
 of these rows. A different table requires a separate profile. No
 antenna gain or radiated power measurement is inferred from this report.
+The 5 GHz report includes an inactive CCK row. Keep its value for the
+evidence comparison. CCK has no entries in the 5 GHz transmit table.
 
 The board requires the original PCI identity, both firmware image
 digests, a matching permanent address, two chains and HE capability.
-The host restricts the 2.4 GHz profile to 20 MHz and excludes EHT.
-Only channel 1 receives transmit rates. Both regulatory owners enforce
+The host restricts the selected band to 20 MHz and excludes EHT.
+Only the selected primary receives transmit rates. Both regulatory owners enforce
 the current country and board limits. Firmware rules can narrow the
 table further, including disabling CCK. The shared policy requires
 fresh network evidence for client traffic and never permits initiation.
 
 The frontend advertises split authentication and association, SAE,
 CCMP-128, BIP-CMAC-128 and a netlink control port. Scans stay passive.
-Use one association per PCI bind and retire the device after the trial.
-Reassociating with a reused peer slot and replacing installed data keys
-are outside this profile.
+The same binding supports fresh SAE and cached reconnects on that
+primary. Peer IDs rotate to keep late completions separate from the next
+association. Retire the binding before switching the installed profile.
 
 ## Reproduction and verification
 
