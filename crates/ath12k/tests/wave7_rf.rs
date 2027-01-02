@@ -249,6 +249,8 @@ fn companion_record_requires_original_factory_and_exact_scope() {
     }
     for (offset, value, reason) in [
         (4, 2, Error::Record),
+        (4, 4, Error::Scope),
+        (5, 3, Error::Scope),
         (5, 1, Error::Scope),
         (6, 40, Error::Scope),
         (7, 0, Error::Scope),
@@ -364,6 +366,58 @@ fn companion_admission_matches_original_ap_band_and_both_direction_masks() -> Re
         record.evidence(channel, Modulation::Vht),
         record.evidence(channel, Modulation::He)
     );
+    Ok(())
+}
+
+#[test]
+fn companion_he80_allows_only_the_measured_primary_and_operating_block() -> Result<(), String> {
+    let board = radio_fixture::check(Profile::parse_companion(
+        &companion::he80_record(),
+        companion::KEY,
+    ))?;
+    let caps = radio_fixture::inventory_with_masks(0, true, companion::MASKS)?;
+    let mut band =
+        radio_fixture::check(BandProfile::new(&caps, Band::Ghz5, true))?.ok_or("5 GHz")?;
+    let he = band.he.as_mut().ok_or("HE")?;
+    he.phy[0] |= 4;
+    assert!(board.matches_boot(Wave7Rf::External5, &band));
+    band.he.as_mut().ok_or("HE")?.phy[0] &= !4;
+    assert!(!board.matches_boot(Wave7Rf::External5, &band));
+    let rule = board.rule();
+    assert_eq!(
+        (rule.start_khz, rule.end_khz, rule.max_bw_khz),
+        (5_170_000, 5_250_000, 80_000)
+    );
+    let rows = board.channels().collect::<Vec<_>>();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.channel.number)
+            .collect::<Vec<_>>(),
+        [36, 40, 44, 48]
+    );
+    for row in rows {
+        assert_eq!(row.he_bw_khz, 80_000);
+        assert!(board.evidence(row.channel, Modulation::He).is_some());
+        assert!(board.evidence(row.channel, Modulation::Cck).is_none());
+        let def = radio_fixture::check(rf::ChannelDef::new(
+            row.channel,
+            rf::Width::Mhz80,
+            5_210_000,
+            None,
+            0,
+        ))?;
+        assert_eq!(board.allows_ap(def, rf::Phy::He), row.channel.number == 36);
+        assert!(!board.allows_ap(def, rf::Phy::Ofdm));
+        for width in [rf::Width::Mhz20, rf::Width::Mhz40] {
+            let narrow = radio_fixture::check(def.primary_contiguous(width))?;
+            assert!(!board.allows_ap(narrow, rf::Phy::He));
+        }
+    }
+    let outside = Channel {
+        band: Band::Ghz5,
+        number: 52,
+    };
+    assert!(board.evidence(outside, Modulation::He).is_none());
     Ok(())
 }
 

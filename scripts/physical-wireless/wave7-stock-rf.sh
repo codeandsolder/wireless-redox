@@ -32,7 +32,7 @@ stock_integrated() {
 # integer. cfg80211 applies max_antenna_gain to the channel and the stock
 # driver passes it to WMI. In pinned iw, N/A here means zero whole dBi.
 stock_companion_rule() {
-    awk -v phy="phy#$1" '
+    awk -v phy="phy#$1" -v width="${2:-20}" '
         /^global[[:space:]]*$/ { selected=0 }
         /^phy#/ {
             selected=($1==phy); if (selected) { sections++; if ($2!="(self-managed)" || NF!=2) bad=1 }
@@ -40,10 +40,11 @@ stock_companion_rule() {
         selected && $1=="country" { countries++; if ($0!="country PL: DFS-ETSI") bad=1 }
         selected && /^[[:space:]]*\([0-9]+ - [0-9]+ @ [0-9]+\), / {
             low=$1; sub(/^\(/,"",low)
-            if (low+0>5170 || $3+0<5190) next
+            if (low+0>5170 || $3+0<5170+width) next
             rules++
-            if ($5+0<20 || $6!="(N/A," || $7!~/^[1-9][0-9]*\),$/ || $8!="(N/A),") bad=1
+            if ($5+0<width || $6!="(N/A," || $7!~/^[1-9][0-9]*\),$/ || $8!="(N/A),") bad=1
             if ($0!~/, NO-OUTDOOR(,|$)/ || $0~/, (DFS|NO-IR|NO-INDOOR|NO-20MHZ|PSD)(,|$)/) bad=1
+            if (width==80 && $0~/, (NO-80MHZ|NO-HT40\+)(,|$)/) bad=1
             power=$7+0
         }
         END {if (bad || sections!=1 || countries!=1 || rules!=1 || power<1 || power>23) exit 1; print power}'
@@ -53,7 +54,7 @@ stock_companion_rule() {
 # direction. If both maxima are 0x3 and the 5180 MHz AP HE map enables two
 # streams per direction, the companion masks can only be 0x3 / 0x3.
 stock_companion_phy() {
-    awk -v power="$1" '
+    awk -v power="$1" -v width="${2:-20}" '
         $1=="Configured" && $2=="Antennas:" {
             antenna++; if (NF!=6 || $3 $4 $5 $6!="TX0x3RX0x3") bad=1
         }
@@ -72,15 +73,17 @@ stock_companion_phy() {
             next
         }
         { direction="" }
-        $1=="*" && $2+0==5180 && $3=="MHz" {
+        $1=="*" && $2+0>=5180 && $2+0<5180+width && ($2-5180)%20==0 && $3=="MHz" {
+            if (++seen[$2+0]!=1) bad=1
             channels++
-            if (band!="2:" || $4!="[36]" || $5!="(" power ".0" || $6!="dBm)" ||
+            if (width==80 && tolower($0)~/no 80[[:space:]]*mhz/) bad=1
+            if (band!="2:" || $4!="[" (($2-5000)/5) "]" || $5!="(" power ".0" || $6!="dBm)" ||
                 tolower($0)~/disabled|no ir|passive scan|radar detection|no 20[[:space:]]*mhz/) bad=1
         }
         END {
             for (direction in maps)
                 for (i=1; i<=8; i++) if (streams[direction,i]!=1) bad=1
-            if (bad || antenna!=1 || channels!=1 || maps["TX"]!=1 || maps["RX"]!=1) exit 1
+            if (bad || antenna!=1 || channels!=width/20 || maps["TX"]!=1 || maps["RX"]!=1) exit 1
         }'
 }
 
@@ -101,12 +104,14 @@ stock_companion_tpc() {
 }
 
 stock_companion_interface() {
-    awk '
+    awk -v width="${1:-20}" '
         $1=="wiphy" && $2~/^(0|[1-9][0-9]*)$/ { wiphy++; index_number=$2 }
         $1=="type" && $2=="AP" && NF==2 { ap++ }
         $1=="channel" {
             channels++
-            if ($0!~/^[[:space:]]*channel 36 \(5180 MHz\), width: 20 MHz, center1: 5180 MHz$/) bad=1
+            expected="channel 36 (5180 MHz), width: " width " MHz, center1: " (5170+width/2) " MHz"
+            sub(/^[[:space:]]*/, "")
+            if ($0!=expected) bad=1
         }
         tolower($0)~/^[[:space:]]*(link|mld)[[:space:]]/ { bad=1 }
         END { if (bad || wiphy!=1 || ap!=1 || channels!=1) exit 1; print "phy" index_number }'
@@ -116,9 +121,9 @@ stock_companion_interface() {
 # Parse only the waveform and the interface binding. No configuration
 # values outside that whitelist leave this function.
 stock_companion_config() {
-    awk -F= -v iface="$1" '
+    awk -F= -v iface="$1" -v width="${3:-20}" '
         ($1=="interface" || $1=="bss") && $2==iface && NF==2 { found++ }
-        /^(ieee80211ax|ieee80211be|hw_mode|channel|country_code|mld_ap)=/ { n[$1]++; value[$1]=$2 }
+        /^(ieee80211ax|ieee80211be|hw_mode|channel|country_code|mld_ap|he_oper_chwidth|he_oper_centr_freq_seg0_idx)=/ { n[$1]++; value[$1]=$2 }
         END {
             if (!found) exit
             if (found!=1 || n["ieee80211ax"]!=1 || value["ieee80211ax"]!="1" ||
@@ -126,7 +131,9 @@ stock_companion_config() {
                 n["country_code"]!=1 || value["country_code"]!="PL" ||
                 n["ieee80211be"]>1 || (n["ieee80211be"] && value["ieee80211be"]!="0") ||
                 n["mld_ap"]>1 || (n["mld_ap"] && value["mld_ap"]!="0")) exit 1
-            print "HE20"
+            if (width==80 && (n["he_oper_chwidth"]!=1 || value["he_oper_chwidth"]!="1" ||
+                n["he_oper_centr_freq_seg0_idx"]!=1 || value["he_oper_centr_freq_seg0_idx"]!="42")) exit 1
+            print "HE" width
         }' "$2"
 }
 
@@ -143,6 +150,7 @@ stock_companion_binding() {
 
 stock_companion() (
     iface=$1
+    bw=$2
     case "$iface" in ''|*[!a-zA-Z0-9_.-]*|[!a-zA-Z0-9]*) exit 1 ;; esac
     test "${#iface}" -le 15
     qcn=/sys/bus/platform/devices/soc@0:wifi
@@ -151,7 +159,7 @@ stock_companion() (
     tr '\000' '\n' <"$qcn/of_node/compatible" | grep -Fxq qcom,qcn6432-wifi
     test "$(hexdump -v -e '1/1 "%02x"' "$qcn/of_node/qcom,board_id")" = 00000053
     observed=$(iw dev "$iface" info)
-    phy=$(printf '%s\n' "$observed" | stock_companion_interface)
+    phy=$(printf '%s\n' "$observed" | stock_companion_interface "$bw")
     status=$(ubus -t 2 call "hostapd.$iface" get_status)
     test "$(jsonfilter -s "$status" -e '@.status')" = ENABLED
     test "$(jsonfilter -s "$status" -e '@.freq')" = 5180
@@ -161,8 +169,8 @@ stock_companion() (
     matched=
     for config in /var/run/hostapd-"$phy"*.conf; do
         test -f "$config" && test ! -L "$config" || continue
-        result=$(stock_companion_config "$iface" "$config")
-        if [ "$result" = HE20 ]; then
+        result=$(stock_companion_config "$iface" "$config" "$bw")
+        if [ "$result" = "HE$bw" ]; then
             test "$config" = "/var/run/hostapd-$instance.conf"
             test -z "$matched"
             matched=$config
@@ -170,9 +178,9 @@ stock_companion() (
     done
     test -n "$matched"
     reg=$(iw reg get)
-    channel_dbm=$(printf '%s\n' "$reg" | stock_companion_rule "${phy#phy}")
+    channel_dbm=$(printf '%s\n' "$reg" | stock_companion_rule "${phy#phy}" "$bw")
     info=$(iw phy "$phy" info)
-    printf '%s\n' "$info" | stock_companion_phy "$channel_dbm"
+    printf '%s\n' "$info" | stock_companion_phy "$channel_dbm" "$bw"
     # The non-MLO vif's default link files live in the netdev directory.
     vdev_dbm=$(cat "/sys/kernel/debug/ieee80211/$phy/netdev:$iface/txpower")
     case "$vdev_dbm" in ''|*[!0-9]*|0*) exit 1 ;; esac
@@ -180,13 +188,17 @@ stock_companion() (
     tpc=$(timeout 10 cat /sys/kernel/debug/ath12k/ahb-soc@0:wifi/mac0/tpc_stats)
     tpc=$(printf '%s\n' "$tpc" | stock_companion_tpc)
     test "$(iw dev "$iface" info)" = "$observed"
-    test "$(stock_companion_config "$iface" "$matched")" = HE20
+    test "$(stock_companion_config "$iface" "$matched" "$bw")" = "HE$bw"
     test "$(iw reg get)" = "$reg"
     test "$(iw phy "$phy" info)" = "$info"
     test "$(cat "/sys/kernel/debug/ieee80211/$phy/netdev:$iface/txpower")" = "$vdev_dbm"
-    printf 'wave7-qcn6432-stock-v3\nfactory=%s\n' "$factory"
-    printf 'QCN6432 0x53 PL ETSI 5180 20MHz HE20\nPOWER %s %s 0\n%s\nMASKS 3 3 NSS 2 2\n' \
-        "$channel_dbm" "$vdev_dbm" "$tpc"
+    case "$bw" in
+        20) echo wave7-qcn6432-stock-v3 ;;
+        80) echo wave7-qcn6432-stock-v4 ;;
+        *) exit 2 ;;
+    esac
+    printf 'factory=%s\nQCN6432 0x53 PL ETSI 5180 %sMHz HE%s\n' "$factory" "$bw" "$bw"
+    printf 'POWER %s %s 0\n%s\nMASKS 3 3 NSS 2 2\n' "$channel_dbm" "$vdev_dbm" "$tpc"
 )
 
 test "$(cat /tmp/sysinfo/board_name)" = acer,wave7
@@ -206,8 +218,11 @@ case "$#" in
         done
         ;;
     2)
-        test "$1" = --companion-5g
-        stock_companion "$2"
+        case "$1" in
+            --companion-5g) stock_companion "$2" 20 ;;
+            --companion-5g-he80) stock_companion "$2" 80 ;;
+            *) exit 2 ;;
+        esac
         cd /lib/firmware/ath12k
         for file in IPQ5332/hw1.0/* QCN6432/hw1.0/*; do
             test -f "$file" && test ! -L "$file" && test -s "$file"

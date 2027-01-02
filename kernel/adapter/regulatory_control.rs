@@ -442,14 +442,7 @@ impl NativePolicy {
         if now >= expires_ms || !self.current(controller) {
             return Err(dispatch::Error::STALE);
         }
-        let evidence = self
-            .waveforms
-            .iter()
-            .copied()
-            .find(|proof| proof.row().channel == channel.primary())
-            .ok_or(dispatch::Error::PERMISSION)?;
-        let request = evidence
-            .ap_request(channel, phy, expires_ms)
+        let request = NativeProjection::ap_request_from(&self.waveforms, channel, phy, expires_ms)
             .ok_or(dispatch::Error::PERMISSION)?;
         if !self.current(controller) {
             return Err(dispatch::Error::STALE);

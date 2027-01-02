@@ -143,20 +143,37 @@ jq -n --arg hash "${hash%% *}" '{
     schema:"wave7-qcn6432-stock-v3", stock_sha256:$hash, maximum_phy:"HE20",
     controller_dbm:14, installation_environment:"indoor"
 }' >"$work/review"
-rm "$root/$file"
-"$here/../wave7-package-tool.sh" "$work" wave7-rf-profile --firmware-root "$root" \
-    "$work/review" "$work/measurements" "$root/$file" >/dev/null
-hash=$(sha256sum "$root/$file")
-hash=${hash%% *}
-printf '%s\n' CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot_ap=y \
-    CONFIG_WAVE7_NATIVE_RF_5GHZ=y "CONFIG_WAVE7_COLD_BOOT_AP_RF_SHA256=\"$hash\"" >"$work/config"
-"$tree/scripts/wave7/stage-firmware.sh" ap-manifest "$work/config" >"$driver/$selector"
-cp -p "$driver/$selector" "$root/$selector"
-[[ $(verify) == "$hash" ]]
+install_companion_record() {
+    rm "$root/$file"
+    "$here/../wave7-package-tool.sh" "$work" wave7-rf-profile --firmware-root "$root" \
+        "$work/review" "$work/measurements" "$root/$file" >/dev/null
+    hash=$(sha256sum "$root/$file")
+    hash=${hash%% *}
+    printf '%s\n' CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_acer_wave7_native_coldboot_ap=y \
+        CONFIG_WAVE7_NATIVE_RF_5GHZ=y "CONFIG_WAVE7_COLD_BOOT_AP_RF_SHA256=\"$hash\"" >"$work/config"
+    "$tree/scripts/wave7/stage-firmware.sh" ap-manifest "$work/config" >"$driver/$selector"
+    cp -p "$driver/$selector" "$root/$selector"
+    [[ $(verify) == "$hash" ]]
+}
+install_companion_record
 cp "$work/config" "$work/config-5g"
 sed 's/_RF_5GHZ=y/_RF_6GHZ=y/' "$work/config-5g" >"$work/config"
 reject switch 'companion AP RF profile requires the 5 GHz switch position'
 cp "$work/config-5g" "$work/config"
+# The normal AP consumes the same receipt. An HE80 profile must never
+# be accepted as HE20 by the legacy boot operator.
+operator="$here/../physical-wireless/wave7-smoke-remote.sh"
+bash "$operator" coldboot-ap-waveform "$root" 5180 PL HE20
+sed -i 's/-stock-v3/-stock-v4/;s/20MHz HE20/80MHz HE80/' "$work/measurements"
+hash=$(sha256sum "$work/measurements")
+jq --arg hash "${hash%% *}" '.schema="wave7-qcn6432-stock-v4" | .stock_sha256=$hash | .maximum_phy="HE80"' \
+    "$work/review" >"$work/review-wide"
+mv "$work/review-wide" "$work/review"
+install_companion_record
+if bash "$operator" coldboot-ap-waveform "$root" 5180 PL HE20; then
+    echo 'legacy operator accepted an HE80 record as HE20' >&2
+    exit 1
+fi
 printf 'changed calibration\n' >>"$firmware/QCN6432/hw1.0/caldata_1.bin"
 reject calibration 'failed to replay AP RF profile'
 

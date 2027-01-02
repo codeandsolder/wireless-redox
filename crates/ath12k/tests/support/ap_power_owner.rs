@@ -195,9 +195,18 @@ fn native_he20_ap_applies_stock_ba_mode_after_up_before_data() -> Result<(), Str
 }
 
 #[test]
-fn companion_he20_ap_applies_stock_ba_mode_after_up_before_data() -> Result<(), String> {
+fn companion_ap_applies_stock_ba_mode_after_up_before_data() -> Result<(), String> {
+    for (mode, center) in [(HE20_5G, CHANNEL_36_MHZ), (18, 5210)] {
+        check_companion_ba(mode, center)?;
+    }
+    Ok(())
+}
+
+fn check_companion_ba(mode: u8, center: u32) -> Result<(), String> {
     let (mut transport, endpoint, target) = inactive_companion_ap()?;
-    let start = start_5ghz(target)?;
+    let mut start = start_5ghz(target)?;
+    start.channel.mode = mode;
+    start.channel.center_mhz = center;
     prepare_companion_power(&mut transport, endpoint, start)?;
     let mut ap = check(AccessPoint::new(
         NonZeroU64::MIN,

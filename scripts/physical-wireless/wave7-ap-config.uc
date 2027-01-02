@@ -17,7 +17,7 @@ channel = int(channel);
 let band;
 if (channel <= 13 && frequency == 2407 + channel * 5 && (mode == 'HT20' || mode == 'HE20'))
 	band = '2g';
-else if (frequency == 5180 && channel == 36 && country == 'PL' && mode == 'HE20')
+else if (frequency == 5180 && channel == 36 && country == 'PL' && (mode == 'HE20' || mode == 'HE80'))
 	band = '5g';
 require(band, 'unsupported single-link channel/mode combination');
 let input;
@@ -67,8 +67,8 @@ let sections = {
 if (has_group_rekey)
 	sections.diag_bss.wpa_group_rekey = '' + input.wpa_group_rekey;
 // OpenWrt enables BSS coloring and emits spatial reuse settings together.
-// The diagnostic AP supports HE20 without those firmware controls.
-if (mode == 'HE20')
+// Native HE modes omit those firmware controls.
+if (mode == 'HE20' || mode == 'HE80')
 	sections.diag_radio.he_bss_color_enabled = '0';
 for (let name, options in sections) {
 	require(ctx.set('wireless', name, options['.type']), 'cannot create UCI section');

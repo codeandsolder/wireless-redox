@@ -2,7 +2,7 @@
 //! Single-channel Wave7 board qualification, separate from WMI and regdb.
 //!
 //! The trusted package supplies the original factory key and either measured
-//! bounds (v1) or an exact stock power-controller reference (v2/v3). Parsing
+//! bounds (v1) or an exact stock power-controller reference (v2/v3/v4). Parsing
 //! checks scope and units. The packager must verify provenance and matching
 //! firmware. The record never replaces the live country transaction.
 
@@ -16,14 +16,13 @@ use wireless_ieee80211::channel::{Band, Channel};
 
 /// Exact length of either integrated little-endian envelope.
 pub const RECORD_BYTES: usize = 76;
-/// Version 3 companion envelope, including both physical antenna masks.
+/// Version 3 and 4 companion envelopes, including both physical antenna masks.
 pub const COMPANION_RECORD_BYTES: usize = 84;
 
 const COMPANION_CHANNEL: Channel = Channel {
     band: Band::Ghz5,
     number: 36,
 };
-const COMPANION_CENTER_KHZ: u32 = 5_180_000;
 
 /// Failures must leave the entire radio unqualified.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,7 +51,7 @@ enum Board {
 pub struct Profile {
     board: Board,
     country: Country,
-    channel: Channel,
+    operating: rf::ChannelDef,
     maximum: Modulation,
     power: rf::PowerEvidence,
     conducted_mbm: i32,
@@ -148,10 +147,17 @@ impl Profile {
         Ok(Self {
             board: Board::Integrated,
             country,
-            channel: Channel {
-                band: Band::Ghz2,
-                number: u16::from(bytes[6]),
-            },
+            operating: rf::ChannelDef::new(
+                Channel {
+                    band: Band::Ghz2,
+                    number: u16::from(bytes[6]),
+                },
+                rf::Width::Mhz20,
+                2_407_000 + u32::from(bytes[6]) * 5_000,
+                None,
+                0,
+            )
+            .map_err(|_| Error::Scope)?,
             maximum,
             power,
             conducted_mbm,
@@ -160,9 +166,10 @@ impl Profile {
         })
     }
 
-    /// Parse the matching external 5 GHz factory record. Version 3 fixes
-    /// the profile to indoor Poland, 5180 MHz and a 20 MHz HE BSS. Its
-    /// pinned source also qualifies the lower-rate transmit states of that BSS
+    /// Parse the matching external 5 GHz factory record. Both versions use
+    /// primary 5180 MHz in indoor Poland. Version 3 binds HE20 and version
+    /// 4 binds HE80 with center 5210 MHz. Each stock observation covers
+    /// the lower-rate transmit states of that BSS
     /// and the fixed installation's Polish operating history.
     ///
     /// # Errors
@@ -170,10 +177,15 @@ impl Profile {
     /// settings beyond the qualified stock reference.
     pub fn parse_companion(bytes: &[u8], factory: [u8; 16]) -> Result<Self, Error> {
         let bytes: &[u8; COMPANION_RECORD_BYTES] = bytes.try_into().map_err(|_| Error::Record)?;
-        if &bytes[..5] != b"W7RF\x03" {
+        if &bytes[..4] != b"W7RF" || !matches!(bytes[4], 3 | 4) {
             return Err(Error::Record);
         }
-        if &bytes[5..10] != b"\x02\x24\x01PL" {
+        let (width, center) = match (bytes[4], bytes[5]) {
+            (3, 2) => (rf::Width::Mhz20, 5_180_000),
+            (4, 3) => (rf::Width::Mhz80, 5_210_000),
+            _ => return Err(Error::Scope),
+        };
+        if &bytes[6..10] != b"\x24\x01PL" {
             return Err(Error::Scope);
         }
         // The original DT RF switch identity, separate from the ART key.
@@ -218,7 +230,8 @@ impl Profile {
         Ok(Self {
             board: Board::Companion { antennas },
             country: Country::new(*b"PL").map_err(|_| Error::Scope)?,
-            channel: COMPANION_CHANNEL,
+            operating: rf::ChannelDef::new(COMPANION_CHANNEL, width, center, None, 0)
+                .map_err(|_| Error::Scope)?,
             maximum: Modulation::He,
             power: rf::PowerEvidence::Calibrated {
                 reference_mbm: eirp_mbm,
@@ -252,7 +265,7 @@ impl Profile {
     /// survive into the original boot snapshot for the companion radio.
     #[must_use = "do not prepare a country program for a different RF path"]
     pub fn matches_boot(self, path: Wave7Rf, band: &BandProfile) -> bool {
-        if path != self.rf() || band.band() != self.channel.band {
+        if path != self.rf() || band.band() != self.operating.primary().band {
             return false;
         }
         match self.board {
@@ -261,8 +274,12 @@ impl Profile {
                 band.antennas == antennas
                     && band.ht.is_some()
                     && band.vht.is_some()
-                    && band.he.is_some()
-                    && band.channels().any(|channel| channel == self.channel)
+                    && band.he.is_some_and(|he| {
+                        self.operating.width() == rf::Width::Mhz20 || he.phy[0] & 4 != 0
+                    })
+                    && self
+                        .channels()
+                        .all(|row| band.channels().any(|channel| channel == row.channel))
             }
         }
     }
@@ -276,13 +293,17 @@ impl Profile {
         }
     }
 
+    /// Exact primary, width and center covered by the installation record.
+    #[must_use = "retain the calibrated channel definition"]
+    pub const fn operating(self) -> rf::ChannelDef {
+        self.operating
+    }
+
     /// Validate the companion AP operating waveform, separately from its
     /// legacy transmit-state coverage and the subsequent live RF grant.
     #[must_use = "reject a wider or non-HE companion BSS"]
     pub fn allows_ap(self, channel: rf::ChannelDef, phy: rf::Phy) -> bool {
-        channel.primary() == self.channel
-            && channel.width() == rf::Width::Mhz20
-            && (matches!(self.board, Board::Integrated) || phy == rf::Phy::He)
+        channel == self.operating && (matches!(self.board, Board::Integrated) || phy == rf::Phy::He)
     }
 
     /// Qualify unresolved journal history for the fixed Polish installation.
@@ -295,8 +316,9 @@ impl Profile {
         host: Option<rf::Source<'a>>,
         firmware: rf::Source<'a>,
     ) -> impl Iterator<Item = Channel> + 'a {
+        let board = self.rule();
         let domains = host
-            .filter(|&source| covers_companion(source) && covers_companion(firmware))
+            .filter(|&source| covers_companion(source, board) && covers_companion(firmware, board))
             .map(|host| [host, firmware]);
         self.rf().physical_channels().filter(move |channel| {
             matches!(self.board, Board::Companion { .. })
@@ -326,19 +348,32 @@ impl Profile {
         &self.source
     }
 
-    /// Physical ceiling before firmware PHY capability intersection.
+    /// Physical rows for every constituent channel. The extra rows enable
+    /// a full-bandwidth grant without granting another AP primary.
+    pub fn channels(self) -> impl Iterator<Item = rf::RadioChannel> {
+        let row = self.channel();
+        self.operating.subchannels().filter_map(move |sub| {
+            Some(rf::RadioChannel {
+                channel: Channel::from_frequency_khz(row.channel.band, sub.center_khz)?,
+                ..row
+            })
+        })
+    }
+
+    /// Primary channel ceiling before firmware PHY capability intersection.
     #[must_use = "intersect with the actual boot radio"]
     pub fn channel(self) -> rf::RadioChannel {
         let (restrictions, features) = match self.board {
             Board::Integrated => (rf::Restrictions::NONE, rf::RadioFeatures::CCK),
             Board::Companion { .. } => (rf::Restrictions::INDOOR, rf::RadioFeatures::NONE),
         };
+        let width = self.operating.width().segment_khz();
         rf::RadioChannel {
-            channel: self.channel,
-            max_bw_khz: 20_000,
-            ofdm_bw_khz: 20_000,
+            channel: self.operating.primary(),
+            max_bw_khz: width,
+            ofdm_bw_khz: width,
             he_bw_khz: if self.maximum == Modulation::He {
-                20_000
+                width
             } else {
                 0
             },
@@ -349,23 +384,18 @@ impl Profile {
         }
     }
 
-    /// Independent board restriction covering precisely the occupied 20 MHz.
+    /// Independent board restriction covering precisely the occupied band.
     #[must_use = "retain the board ceiling alongside firmware and regdb"]
     pub fn rule(self) -> rf::Rule {
-        let (center, restrictions) = match self.board {
-            Board::Integrated => (
-                2_407_000 + u32::from(self.channel.number) * 5_000,
-                rf::Restrictions::NONE,
-            ),
-            Board::Companion { .. } => (COMPANION_CENTER_KHZ, rf::Restrictions::INDOOR),
-        };
+        let (span, _) = self.operating.segments();
+        let primary = self.channel();
         rf::Rule {
-            start_khz: center - 10_000,
-            end_khz: center + 10_000,
-            max_bw_khz: 20_000,
+            start_khz: span.low,
+            end_khz: span.high,
+            max_bw_khz: primary.max_bw_khz,
             auto_bw: false,
             classes: rf::Classes::one(rf::PowerClass::Legacy),
-            restrictions,
+            restrictions: primary.restrictions,
             limits: rf::Limits {
                 conducted_mbm: Some(self.conducted_mbm),
                 eirp_mbm: Some(self.eirp_mbm),
@@ -379,18 +409,18 @@ impl Profile {
     /// Supply the common worst-case envelope only for covered waveforms.
     #[must_use = "an uncovered waveform must not enter the scan program"]
     pub fn evidence(self, channel: Channel, modulation: Modulation) -> Option<Evidence> {
-        (channel == self.channel
+        (self.channels().any(|row| row.channel == channel)
             && modulation <= self.maximum
             && (matches!(self.board, Board::Integrated) || modulation != Modulation::Cck))
             .then_some(Evidence::AllTx(self.power))
     }
 }
 
-fn covers_companion(source: rf::Source<'_>) -> bool {
+fn covers_companion(source: rf::Source<'_>, board: rf::Rule) -> bool {
     source.rules.iter().any(|rule| {
-        rule.start_khz <= COMPANION_CENTER_KHZ - 10_000
-            && rule.end_khz >= COMPANION_CENTER_KHZ + 10_000
-            && rule.max_bw_khz >= 20_000
+        rule.start_khz <= board.start_khz
+            && rule.end_khz >= board.end_khz
+            && rule.max_bw_khz >= board.max_bw_khz
             && rule.classes.contains(rf::PowerClass::Legacy)
     })
 }

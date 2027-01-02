@@ -139,12 +139,15 @@ const HE_OP: u8 = 16;
 const VHT_CAP: u8 = 32;
 const VHT_OP: u8 = 64;
 
-/// VHT projection for the companion's native HE20 AP role.
+/// Preserve the original name for callers using only the HE20 profile.
+pub use companion_vht as companion_vht20;
+
+/// VHT projection for the companion's native HE AP role.
 ///
 /// The native AP does not program the stock TXBF VDEV parameter. Suppress
 /// VHT beamforming and preserve the original remaining radio capabilities.
 #[must_use = "publish the actual supported native AP capabilities"]
-pub fn companion_vht20(profile: &BandProfile) -> Option<Vht> {
+pub fn companion_vht(profile: &BandProfile) -> Option<Vht> {
     let mut vht = profile.vht?;
     if profile.band() != Band::Ghz5 || profile.he.is_none() {
         return None;
@@ -246,7 +249,7 @@ fn he_operation(bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Select HT20 or HE20 from matching capability and operation pairs spanning
+/// Select HT20, HE20 or HE80 from capability and operation pairs spanning
 /// the original TIM gap. This does not grant permission to transmit.
 ///
 /// # Errors
@@ -256,14 +259,17 @@ pub fn waveform(channel: rf::ChannelDef, frame: BeaconTemplate<'_>) -> Result<Wa
     use ElementId::{Extension, Standard};
 
     let primary = channel.primary();
-    if channel.width() != rf::Width::Mhz20 || !matches!(primary.band, Band::Ghz2 | Band::Ghz5) {
-        return Err(Error::Unsupported);
-    }
+    let wide = channel.width() == rf::Width::Mhz80;
     let companion = primary.band == Band::Ghz5
         && primary.number == 36
-        && channel.center_khz() == 5_180_000
+        && channel.center_khz() == if wide { 5_210_000 } else { 5_180_000 }
         && channel.second_khz().is_none()
         && channel.punctured() == 0;
+    if !(wide && companion
+        || channel.width() == rf::Width::Mhz20 && matches!(primary.band, Band::Ghz2 | Band::Ghz5))
+    {
+        return Err(Error::Unsupported);
+    }
     let mut seen = 0;
     let mut vht = None;
     for element in Elements::new(&frame.head()[36..]).chain(Elements::new(frame.tail())) {
@@ -271,17 +277,20 @@ pub fn waveform(channel: rf::ChannelDef, frame: BeaconTemplate<'_>) -> Result<Wa
         let bytes = element.payload;
         let (kind, valid) = match element.id {
             Standard(3) => (DS, matches!(bytes, [n] if u16::from(*n) == primary.number)),
-            Standard(45) => (HT_CAP, bytes.len() == 26),
+            Standard(45) => (HT_CAP, bytes.len() == 26 && (!wide || bytes[0] & 2 != 0)),
             Standard(61) => (
                 HT_OP,
                 bytes.len() == 22
                     && u16::from(bytes[0]) == primary.number
-                    && bytes[1].trailing_zeros() >= 3
+                    && bytes[1] & 7 == if wide { 5 } else { 0 }
                     // This profile has no second centre segment in HT
                     // Operation (CCFS2 for extended VHT NSS bandwidth).
                     && (!companion || u16::from_le_bytes([bytes[2], bytes[3]]) & 0x1fe0 == 0),
             ),
-            Extension(35) => (HE_CAP, he_capabilities(bytes)),
+            Extension(35) => (
+                HE_CAP,
+                he_capabilities(bytes) && (!wide || bytes[6] & 4 != 0),
+            ),
             Extension(36) => {
                 he_operation(bytes)?;
                 (HE_OP, true)
@@ -297,9 +306,14 @@ pub fn waveform(channel: rf::ChannelDef, frame: BeaconTemplate<'_>) -> Result<Wa
                 )
             }
             Standard(192) if companion => {
-                // Width zero uses the validated HT operation. Pinned
-                // hostapd emits zero segments and MCS 0-7 for NSS 1.
-                (VHT_OP, matches!(bytes, [0, 0 | 36, 0, 0xfc, 0xff]))
+                // hostapd describes HE80 via VHT Operation. Channel 36 is
+                // the low primary in segment 42, without a second segment.
+                let valid = if wide {
+                    bytes == [1, 42, 0, 0xfc, 0xff]
+                } else {
+                    matches!(bytes, [0, 0 | 36, 0, 0xfc, 0xff])
+                };
+                (VHT_OP, valid)
             }
             Standard(191 | 192) | Extension(59 | 106..=108) => return Err(Error::Unsupported),
             _ => continue,
@@ -308,6 +322,9 @@ pub fn waveform(channel: rf::ChannelDef, frame: BeaconTemplate<'_>) -> Result<Wa
             return Err(Error::Template);
         }
         seen |= kind;
+    }
+    if wide && seen & !DS != HT_CAP | HT_OP | HE_CAP | HE_OP | VHT_CAP | VHT_OP {
+        return Err(Error::Template);
     }
     let phy = match seen & !DS {
         pair if pair == HT_CAP | HT_OP => Ok(rf::Phy::Ofdm),

@@ -22,7 +22,7 @@ use wireless_ath12k::ap_control::{Error as ApError, native};
 use wireless_cfg80211::{
     dispatch::{self, Error as Denied, LinkTarget},
     inventory::{Registry, WiphyId, capability::Role},
-    regulatory::{ChannelDef, Phy, Width},
+    regulatory::{ChannelDef, Phy},
     runtime::{
         ap::{Command, Request},
         connection::Decode,
@@ -67,13 +67,13 @@ pub(super) struct RxSink(pub(super) Arc<Service>);
 
 impl super::rx::Sink for RxSink {
     fn deliver(&self, raw: super::rx::Raw, pending: &mut super::rx::Pending<'_>) {
-        if let Ok(Some((publication, permit))) = self
-            .0
-            .receive_raw(raw, pending, |runtime, device, registry, raw| {
-                Ok(device
-                    .receive_raw(runtime, registry, raw)?
-                    .filter(|publication| publication.needs_notification()))
-            })
+        if let Ok(Some((publication, permit))) =
+            self.0
+                .receive_raw(raw, pending, |runtime, device, registry, raw| {
+                    Ok(device
+                        .receive_raw(runtime, registry, raw)?
+                        .filter(|publication| publication.needs_notification()))
+                })
         {
             // The permit covers the complete out-of-Core transport tail.
             // A BA pause cannot finish its drain while this publication is
@@ -239,12 +239,11 @@ impl Service {
                                     break;
                                 }
                                 let packet = raw.take().ok_or(Denied::PROTOCOL)?;
-                                if let Some(result) = step(&mut runtime, device, registry, packet)? {
-                                    let permit = super::rx::Guard::retain(
-                                        &device.member.rx_guard(),
-                                        epoch,
-                                    )
-                                    .map_err(platform)?;
+                                if let Some(result) = step(&mut runtime, device, registry, packet)?
+                                {
+                                    let permit =
+                                        super::rx::Guard::retain(&device.member.rx_guard(), epoch)
+                                            .map_err(platform)?;
                                     return Ok(Some((result, permit)));
                                 }
                                 raw = pending.take_next();
@@ -290,10 +289,7 @@ impl Device {
         target: dispatch::Target,
         channel: ChannelDef,
     ) -> DResult<()> {
-        if self.id != Some(target.id().wiphy())
-            || target.interface.spec.role != Role::Ap
-            || channel.width() != Width::Mhz20
-        {
+        if self.id != Some(target.id().wiphy()) || target.interface.spec.role != Role::Ap {
             return Err(Denied::UNSUPPORTED);
         }
         let activation = target.activation.ok_or(Denied::DOWN)?;
@@ -309,6 +305,9 @@ impl Device {
             .as_deref()
             .ok_or(Denied::PERMISSION)?
             .profile();
+        if !board.allows_ap(channel, board.ap_phy()) {
+            return Err(Denied::PERMISSION);
+        }
         NativePolicy::current_policy(
             self.rf_authority()?.ok_or(Denied::PERMISSION)?,
             &self.controller,
@@ -401,7 +400,7 @@ impl Work {
                 return Err(Denied::PERMISSION);
             }
             waveform
-                .validate_vht(device.profile.bands().find_map(native::companion_vht20))
+                .validate_vht(device.profile.bands().find_map(native::companion_vht))
                 .map_err(|error| rejected(Failure::State(error)))?;
             let now = now_ms();
             let authority = device.rf_authority()?.ok_or(Denied::PERMISSION)?;

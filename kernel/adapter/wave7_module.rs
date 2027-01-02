@@ -400,7 +400,7 @@ fn prepare_band(profile: &BandProfile, roles: u16) -> Result<report::BandData> {
         )?;
     }
     let vht = if roles & Role::Ap.bit() != 0 {
-        wireless_ath12k::ap_control::native::companion_vht20(profile)
+        wireless_ath12k::ap_control::native::companion_vht(profile)
     } else {
         profile.vht
     };

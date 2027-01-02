@@ -24,3 +24,9 @@ pub fn record() -> [u8; COMPANION_RECORD_BYTES] {
     }
     bytes
 }
+
+pub fn he80_record() -> [u8; COMPANION_RECORD_BYTES] {
+    let mut bytes = record();
+    bytes[4..6].copy_from_slice(&[4, 3]);
+    bytes
+}

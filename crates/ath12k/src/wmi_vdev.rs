@@ -443,14 +443,17 @@ pub struct StartProfile {
 }
 
 impl StartProfile {
-    pub(crate) const fn is_companion_he20(self) -> bool {
+    pub(crate) const fn is_companion_he(self) -> bool {
         const CHANNEL_36_MHZ: u32 = 5180;
         const MODE_11AX_HE20: u8 = 16;
+        const MODE_11AX_HE80: u8 = 18;
         const ALLOW_HE: u32 = 1 << 17;
 
         self.channel.primary_mhz == CHANNEL_36_MHZ
-            && self.channel.center_mhz == CHANNEL_36_MHZ
-            && self.channel.mode == MODE_11AX_HE20
+            && matches!(
+                (self.channel.mode, self.channel.center_mhz),
+                (MODE_11AX_HE20, CHANNEL_36_MHZ) | (MODE_11AX_HE80, 5210)
+            )
             && self.channel.flags & !ALLOW_HE == 0
             && self.cac_duration_ms == 0
             && self.punct_bitmap == u32::MAX
@@ -461,7 +464,7 @@ impl StartProfile {
     pub(crate) fn native_he_block_ack_band(self) -> Option<Band> {
         if self.channel.is_integrated_he20() {
             Some(Band::Ghz2)
-        } else if self.is_companion_he20() {
+        } else if self.is_companion_he() {
             Some(Band::Ghz5)
         } else {
             None
