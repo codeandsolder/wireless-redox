@@ -254,6 +254,21 @@ where
         self.scheduler.pause_drained(pause).map_err(Into::into)
     }
 
+    /// Check that only unreserved Ethernet packets remain on the paused
+    /// multicast queues. These acquire protection at publication.
+    /// # Errors
+    /// Stale or foreign scheduler pause.
+    pub fn group_pause_quiescent(
+        &self,
+        group: &Group,
+        pause: super::tx::PeerPause,
+    ) -> Result<bool, Error> {
+        if pause.owner() != group.owner {
+            return Err(Error::Stale);
+        }
+        self.scheduler.pause_quiescent(pause).map_err(Into::into)
+    }
+
     /// Resume the same multicast queues after the terminal GTK result.
     /// # Errors
     /// Stale or foreign scheduler pause.

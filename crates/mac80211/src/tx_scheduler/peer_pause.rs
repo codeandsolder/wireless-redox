@@ -72,6 +72,19 @@ where
     /// # Errors
     /// Stale pause or permanently closing owner.
     pub fn pause_drained(&self, pause: PeerPause) -> Result<bool, Error> {
+        self.check_pause(pause, true)
+    }
+
+    /// Check that only unreserved FIFO entries remain with the owner stopped.
+    /// A caller retaining these entries must revalidate their admission on
+    /// resume. This is insufficient for releasing or retiring the owner.
+    /// # Errors
+    /// Stale pause or permanently closing owner.
+    pub fn pause_quiescent(&self, pause: PeerPause) -> Result<bool, Error> {
+        self.check_pause(pause, false)
+    }
+
+    fn check_pause(&self, pause: PeerPause, require_empty: bool) -> Result<bool, Error> {
         let owner = &self.owners[self.pause_index(pause)?];
         Ok(owner.sequences.iter().all(|sequence| sequence.drained())
             && owner.ba.iter().flatten().all(|ba| {
@@ -79,7 +92,9 @@ where
             })
             && self.queues.iter().all(|queue| {
                 queue.key.is_none_or(|key| key.owner != pause.owner)
-                    || (!queue.selected && queue.queued == 0 && queue.outstanding == 0)
+                    || (!queue.selected
+                        && (!require_empty || queue.queued == 0)
+                        && queue.outstanding == 0)
             }))
     }
 

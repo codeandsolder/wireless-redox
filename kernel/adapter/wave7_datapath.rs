@@ -458,6 +458,9 @@ impl<C: Borrow<Grant>, T> GroupLink<'_, C, T> {
             return Err(dispatch::Error::PERMISSION.into());
         }
         if !self.programmed.admits(keys, publication.protection()) {
+            if self.programmed.waiting_for_default(keys, publication.protection()) {
+                return Err(dispatch::Error::BUSY.into());
+            }
             return Err(dispatch::Error::UNSUPPORTED.into());
         }
         if publication.route().traffic() != Traffic::NonQos

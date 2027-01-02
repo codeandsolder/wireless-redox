@@ -75,6 +75,7 @@ fn pause_rejects_all_new_peer_ownership_and_waits_for_selected_and_zero_airtime_
     let pause = check(tx.pause_owner(owner))?;
     assert_eq!(tx.pause_owner(owner), Err(Error::Busy));
     assert!(!check(tx.pause_drained(pause))?);
+    assert!(!check(tx.pause_quiescent(pause))?);
     assert_eq!(
         tx.enqueue(control, 13, 1).err().ok_or("accepted")?.packet,
         13
@@ -99,6 +100,7 @@ fn pause_rejects_all_new_peer_ownership_and_waits_for_selected_and_zero_airtime_
     // The original driver selection is a separate owner even after all
     // packets have returned.
     assert!(!check(tx.pause_drained(pause))?);
+    assert!(!check(tx.pause_quiescent(pause))?);
     check(tx.return_queue(data, 1))?;
     assert!(check(tx.pause_drained(pause))?);
 
@@ -139,7 +141,9 @@ fn cancelled_pause_preserves_fifo_and_independent_power_save() -> Test {
     check(tx.stop_queue(data, StopReason::PowerSave, true, 0))?;
     let pause = check(tx.pause_owner(owner))?;
     assert!(!check(tx.pause_drained(pause))?);
+    assert!(check(tx.pause_quiescent(pause))?);
     check(tx.resume_owner(pause, 1))?;
+    assert_eq!(tx.pause_quiescent(pause), Err(Error::Stale));
     assert!(check(tx.queue_state(data))?.stopped);
     assert!(!tx.start_round(Ac::BestEffort));
     check(tx.stop_queue(data, StopReason::PowerSave, false, 2))?;

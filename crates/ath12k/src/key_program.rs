@@ -71,6 +71,21 @@ impl GroupTxKey {
         }
     }
 
+    /// Firmware switched to a newer live GTK while the AP still selects
+    /// the previous slot. Retry the original packet after default selection.
+    /// No stale epoch or unknown firmware state is a reason to wait.
+    #[must_use = "retry only a confirmed transition between live GTK slots"]
+    pub fn waiting_for_default<K>(self, keys: &Keys<K>, protection: Protection) -> bool {
+        let (Self::Installed(programmed), Protection::Hardware(selected)) = (self, protection)
+        else {
+            return false;
+        };
+        programmed.identity().index != selected.identity().index
+            && programmed.identity().generation > selected.identity().generation
+            && keys.check_epoch(selected).is_ok()
+            && self.admits(keys, Protection::Hardware(programmed))
+    }
+
     /// Check the exact programmed multicast selection at Ethernet publication.
     #[must_use = "reject an unqualified multicast protection selection"]
     pub fn admits<K>(self, keys: &Keys<K>, protection: Protection) -> bool {

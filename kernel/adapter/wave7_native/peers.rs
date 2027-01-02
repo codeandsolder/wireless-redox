@@ -40,7 +40,7 @@ use wireless_mac80211::ap::power_save::{PowerSaveOwner, StationPolicy};
 pub(super) struct Pending {
     pub(super) target: Target,
     pub(super) mutating: bool,
-    pub(super) installing_gtk: bool,
+    pub(super) changing_gtk: bool,
 }
 
 pub(crate) enum Reply {
@@ -103,19 +103,19 @@ impl Work {
                 ..
             })
         );
-        let installing_gtk = matches!(
+        let changing_gtk = matches!(
             reservation.command().operation,
             Operation::Key(Key {
                 scope: dispatch::keys::Scope::Group { .. },
                 index: 0..=3,
-                action: Action::Install(_),
+                action: Action::Install(_) | Action::Default(_),
                 ..
             })
         );
         device.peer_pending = Some(Pending {
             target,
             mutating,
-            installing_gtk,
+            changing_gtk,
         });
         Ok(Self {
             service,
