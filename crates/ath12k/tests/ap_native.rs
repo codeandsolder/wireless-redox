@@ -101,12 +101,16 @@ fn companion_he80_needs_consistent_ht_vht_and_he_elements() -> Result<(), String
     tail[3] = 5; // Secondary above, 20/40 enabled.
     tail[24 + 3 + 6] = 4; // HE supports 40 and 80 in the 5 GHz band.
     let channel = fixture::check(ChannelDef::new(
-        Channel { band: Band::Ghz5, number: 36 },
-        Width::Mhz80, 5_210_000, None, 0,
+        Channel {
+            band: Band::Ghz5,
+            number: 36,
+        },
+        Width::Mhz80,
+        5_210_000,
+        None,
+        0,
     ))?;
-    let parse = |head: &[u8], tail: &[u8]| {
-        waveform(channel, BeaconTemplate::new(head, tail)?)
-    };
+    let parse = |head: &[u8], tail: &[u8]| waveform(channel, BeaconTemplate::new(head, tail)?);
     assert!(parse(&head, &tail).is_err());
     let offset = tail.len();
     tail.extend(WPAD_VHT);
@@ -116,8 +120,14 @@ fn companion_he80_needs_consistent_ht_vht_and_he_elements() -> Result<(), String
     assert!(wide.vht().is_some());
     assert!(check_at(Band::Ghz5, 36, 5_180_000, &head, &tail).is_err());
     for (field, value) in [
-        (2, 40), (3, 0), (3, 7), (33, 0), (offset + 16, 0),
-        (offset + 17, 36), (offset + 17, 58), (offset + 18, 50),
+        (2, 40),
+        (3, 0),
+        (3, 7),
+        (33, 0),
+        (offset + 16, 0),
+        (offset + 17, 36),
+        (offset + 17, 58),
+        (offset + 18, 50),
     ] {
         let mut wrong = tail.clone();
         wrong[field] = value;

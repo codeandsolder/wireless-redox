@@ -208,7 +208,9 @@ pub fn encode_companion(
     }
     let (header, waveform) = match (request.schema.as_str(), request.maximum_phy.as_str()) {
         (COMPANION_SCHEMA, "HE20") => (b"W7RF\x03\x02", "QCN6432 0x53 PL ETSI 5180 20MHz HE20"),
-        (COMPANION_WIDE_SCHEMA, "HE80") => (b"W7RF\x04\x03", "QCN6432 0x53 PL ETSI 5180 80MHz HE80"),
+        (COMPANION_WIDE_SCHEMA, "HE80") => {
+            (b"W7RF\x04\x03", "QCN6432 0x53 PL ETSI 5180 80MHz HE80")
+        }
         _ => return Err("companion review and waveform do not match".into()),
     };
     let reference = reference(evidence, &request.stock_sha256)?;

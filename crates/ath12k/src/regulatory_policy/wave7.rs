@@ -148,12 +148,16 @@ impl Profile {
             board: Board::Integrated,
             country,
             operating: rf::ChannelDef::new(
-                Channel { band: Band::Ghz2, number: u16::from(bytes[6]) },
+                Channel {
+                    band: Band::Ghz2,
+                    number: u16::from(bytes[6]),
+                },
                 rf::Width::Mhz20,
                 2_407_000 + u32::from(bytes[6]) * 5_000,
                 None,
                 0,
-            ).map_err(|_| Error::Scope)?,
+            )
+            .map_err(|_| Error::Scope)?,
             maximum,
             power,
             conducted_mbm,
@@ -273,7 +277,9 @@ impl Profile {
                     && band.he.is_some_and(|he| {
                         self.operating.width() == rf::Width::Mhz20 || he.phy[0] & 4 != 0
                     })
-                    && self.channels().all(|row| band.channels().any(|channel| channel == row.channel))
+                    && self
+                        .channels()
+                        .all(|row| band.channels().any(|channel| channel == row.channel))
             }
         }
     }
@@ -297,8 +303,7 @@ impl Profile {
     /// legacy transmit-state coverage and the subsequent live RF grant.
     #[must_use = "reject a wider or non-HE companion BSS"]
     pub fn allows_ap(self, channel: rf::ChannelDef, phy: rf::Phy) -> bool {
-        channel == self.operating
-            && (matches!(self.board, Board::Integrated) || phy == rf::Phy::He)
+        channel == self.operating && (matches!(self.board, Board::Integrated) || phy == rf::Phy::He)
     }
 
     /// Qualify unresolved journal history for the fixed Polish installation.

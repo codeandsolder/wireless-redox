@@ -70,7 +70,9 @@ impl Projection {
         phy: rf::Phy,
         expires_ms: u64,
     ) -> Option<rf::Request> {
-        let primary = rows.iter().find(|row| row.row.channel == channel.primary())?;
+        let primary = rows
+            .iter()
+            .find(|row| row.row.channel == channel.primary())?;
         if channel.width() != rf::Width::Mhz80 {
             return primary.ap_request(channel, phy, expires_ms);
         }

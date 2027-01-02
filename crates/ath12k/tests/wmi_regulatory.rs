@@ -917,7 +917,8 @@ mod native_scan {
     #[test]
     fn companion_he80_requires_every_projected_row_and_a_live_full_width_grant() -> Test {
         let board = radio_fixture::check(Profile::parse_companion(
-            &companion::he80_record(), companion::KEY,
+            &companion::he80_record(),
+            companion::KEY,
         ))?;
         let radio = board.channels().collect::<Vec<_>>();
         let caps = radio_fixture::inventory_with_masks(0, true, companion::MASKS)?;
@@ -943,12 +944,14 @@ mod native_scan {
         for row in &radio {
             let candidates = Candidate::for_channel(&profile, host, selection, row.channel, |m| {
                 board.evidence(row.channel, m)
-            }).collect::<Vec<_>>();
+            })
+            .collect::<Vec<_>>();
             let projected = Candidate::project(&candidates, event).ok_or("component")?;
             rows.push(projected);
         }
         let channel = board.operating();
-        let request = |rows: &[Projection]| Projection::ap_request_from(rows, channel, rf::Phy::He, 1400);
+        let request =
+            |rows: &[Projection]| Projection::ap_request_from(rows, channel, rf::Phy::He, 1400);
         let full = request(&rows).ok_or("missing HE80 request")?;
         assert_eq!(full.channel.center_khz(), 5_210_000);
         assert_eq!(full.channel.width(), rf::Width::Mhz80);

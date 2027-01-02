@@ -450,8 +450,10 @@ impl StartProfile {
         const ALLOW_HE: u32 = 1 << 17;
 
         self.channel.primary_mhz == CHANNEL_36_MHZ
-            && matches!((self.channel.mode, self.channel.center_mhz),
-                (MODE_11AX_HE20, CHANNEL_36_MHZ) | (MODE_11AX_HE80, 5210))
+            && matches!(
+                (self.channel.mode, self.channel.center_mhz),
+                (MODE_11AX_HE20, CHANNEL_36_MHZ) | (MODE_11AX_HE80, 5210)
+            )
             && self.channel.flags & !ALLOW_HE == 0
             && self.cac_duration_ms == 0
             && self.punct_bitmap == u32::MAX

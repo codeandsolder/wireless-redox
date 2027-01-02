@@ -364,7 +364,10 @@ impl Worker {
     #[inline(never)]
     fn install(&self, policy: NativePolicy) -> DResult<()> {
         let installed = policy.domain().channels();
-        if !installed.iter().map(|row| row.channel).eq(self.profile.channels().map(|row| row.channel))
+        if !installed
+            .iter()
+            .map(|row| row.channel)
+            .eq(self.profile.channels().map(|row| row.channel))
             || installed.iter().any(|row| row.radar || row.passive)
         {
             return Err(Denied::PERMISSION);

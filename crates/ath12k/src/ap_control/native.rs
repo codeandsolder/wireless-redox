@@ -265,8 +265,9 @@ pub fn waveform(channel: rf::ChannelDef, frame: BeaconTemplate<'_>) -> Result<Wa
         && channel.center_khz() == if wide { 5_210_000 } else { 5_180_000 }
         && channel.second_khz().is_none()
         && channel.punctured() == 0;
-    if !(wide && companion || channel.width() == rf::Width::Mhz20
-        && matches!(primary.band, Band::Ghz2 | Band::Ghz5)) {
+    if !(wide && companion
+        || channel.width() == rf::Width::Mhz20 && matches!(primary.band, Band::Ghz2 | Band::Ghz5))
+    {
         return Err(Error::Unsupported);
     }
     let mut seen = 0;
@@ -286,7 +287,10 @@ pub fn waveform(channel: rf::ChannelDef, frame: BeaconTemplate<'_>) -> Result<Wa
                     // Operation (CCFS2 for extended VHT NSS bandwidth).
                     && (!companion || u16::from_le_bytes([bytes[2], bytes[3]]) & 0x1fe0 == 0),
             ),
-            Extension(35) => (HE_CAP, he_capabilities(bytes) && (!wide || bytes[6] & 4 != 0)),
+            Extension(35) => (
+                HE_CAP,
+                he_capabilities(bytes) && (!wide || bytes[6] & 4 != 0),
+            ),
             Extension(36) => {
                 he_operation(bytes)?;
                 (HE_OP, true)

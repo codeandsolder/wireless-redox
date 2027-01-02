@@ -67,13 +67,13 @@ pub(super) struct RxSink(pub(super) Arc<Service>);
 
 impl super::rx::Sink for RxSink {
     fn deliver(&self, raw: super::rx::Raw, pending: &mut super::rx::Pending<'_>) {
-        if let Ok(Some((publication, permit))) = self
-            .0
-            .receive_raw(raw, pending, |runtime, device, registry, raw| {
-                Ok(device
-                    .receive_raw(runtime, registry, raw)?
-                    .filter(|publication| publication.needs_notification()))
-            })
+        if let Ok(Some((publication, permit))) =
+            self.0
+                .receive_raw(raw, pending, |runtime, device, registry, raw| {
+                    Ok(device
+                        .receive_raw(runtime, registry, raw)?
+                        .filter(|publication| publication.needs_notification()))
+                })
         {
             // The permit covers the complete out-of-Core transport tail.
             // A BA pause cannot finish its drain while this publication is
@@ -239,12 +239,11 @@ impl Service {
                                     break;
                                 }
                                 let packet = raw.take().ok_or(Denied::PROTOCOL)?;
-                                if let Some(result) = step(&mut runtime, device, registry, packet)? {
-                                    let permit = super::rx::Guard::retain(
-                                        &device.member.rx_guard(),
-                                        epoch,
-                                    )
-                                    .map_err(platform)?;
+                                if let Some(result) = step(&mut runtime, device, registry, packet)?
+                                {
+                                    let permit =
+                                        super::rx::Guard::retain(&device.member.rx_guard(), epoch)
+                                            .map_err(platform)?;
                                     return Ok(Some((result, permit)));
                                 }
                                 raw = pending.take_next();
@@ -290,9 +289,7 @@ impl Device {
         target: dispatch::Target,
         channel: ChannelDef,
     ) -> DResult<()> {
-        if self.id != Some(target.id().wiphy())
-            || target.interface.spec.role != Role::Ap
-        {
+        if self.id != Some(target.id().wiphy()) || target.interface.spec.role != Role::Ap {
             return Err(Denied::UNSUPPORTED);
         }
         let activation = target.activation.ok_or(Denied::DOWN)?;
