@@ -565,7 +565,7 @@ impl pump::Owner<Protocol, Published> for Device {
         // Keep the original skb at the head of the host FIFO. The credit
         // below retries admission with the live activation and key.
         if self.peer_pending.is_some_and(|pending| {
-            pending.installing_gtk
+            pending.changing_gtk
                 && pending.target.activation == Some(activation.route())
                 && packet.header().is_some_and(|header| header.destination[0] & 1 != 0)
         }) {
@@ -863,7 +863,7 @@ impl Control<Published, RequestBuffer> for Device {
                     .filter(|pending| pending.target == target)
                     .ok_or(dispatch::Error::STALE)?;
                 self.peer_pending = None;
-                if pending.installing_gtk {
+                if pending.changing_gtk {
                     self.credit();
                 }
                 let reply = response?;

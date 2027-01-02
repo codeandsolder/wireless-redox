@@ -120,6 +120,16 @@ impl Owner {
             .map_err(mac_error)
     }
 
+    pub(crate) fn paused_quiescent(
+        &self,
+        radio: &wireless_core::Radio<HostSkb>,
+        pause: PeerPause,
+    ) -> DResult<bool> {
+        radio
+            .group_pause_quiescent(&self.group, pause)
+            .map_err(mac_error)
+    }
+
     pub(crate) fn resume(
         &self,
         radio: &mut wireless_core::Radio<HostSkb>,

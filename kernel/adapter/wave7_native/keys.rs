@@ -230,15 +230,21 @@ enum Fence {
     Quiescent,
 }
 
-fn drain(work: &Lease<'_>, identity: Option<Single>, pause: PeerPause) -> DResult<Next<()>> {
+fn drain(
+    work: &Lease<'_>,
+    identity: Option<Single>,
+    pause: PeerPause,
+    retain_group: bool,
+) -> DResult<Next<()>> {
     let fence = work.step(|_, device, _| {
         let data = device.data.as_deref_mut().ok_or(Denied::NO_DEVICE)?;
         let target = identity.map_or(data::DrainOwner::Group, |peer| {
             data::DrainOwner::Paused(peer, pause)
         });
-        if let Some(packet) = data
-            .drain_key_owner(work.target.id(), target)
-            .map_err(wave7_datapath::Failure::dispatch)?
+        if !retain_group
+            && let Some(packet) = data
+                .drain_key_owner(work.target.id(), target)
+                .map_err(wave7_datapath::Failure::dispatch)?
         {
             return Ok(Fence::Software(packet));
         }
@@ -258,7 +264,12 @@ fn drain(work: &Lease<'_>, identity: Option<Single>, pause: PeerPause) -> DResul
             }
         } else {
             let group = parts.bss.group.as_ref().ok_or(Denied::STALE)?;
-            if !group.paused_drained(parts.radio, pause)? {
+            let ready = if retain_group {
+                group.paused_quiescent(parts.radio, pause)?
+            } else {
+                group.paused_drained(parts.radio, pause)?
+            };
+            if !ready {
                 return Ok(Fence::Wait);
             }
         }
@@ -280,7 +291,8 @@ fn advance(
     identity: Option<Single>,
     pause: PeerPause,
 ) -> DResult<Next<Completion>> {
-    match drain(work, identity, pause)? {
+    let retain_group = identity.is_none() && matches!(request.action, Action::Install(_));
+    match drain(work, identity, pause, retain_group)? {
         Next::Again => return Ok(Next::Again),
         Next::Wait => return Ok(Next::Wait),
         Next::Done(()) => {}
@@ -321,8 +333,10 @@ fn advance(
             result
         } else {
             let (ap, local) = parts.bss.ap_local().map_err(commands::rejected)?;
-            // SAFETY: the original group scheduler is paused and drained,
-            // ingress is blocked, and no management flight can start.
+            // SAFETY: the original group scheduler is paused, every physical
+            // owner has joined and no management flight can start. Across
+            // installation only, unreserved Ethernet packets may remain.
+            // They hold no epoch or PN and recheck protection on resume.
             let result =
                 unsafe { ap.advance_group_key(runtime, local) }.map_err(commands::rejected)?;
             if let Progress::Finished(completion) = result {

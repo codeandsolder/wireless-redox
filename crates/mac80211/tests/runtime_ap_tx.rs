@@ -992,6 +992,71 @@ fn drain_unpublished_group_while_published_remains(
 }
 
 #[test]
+fn paused_group_keeps_only_unreserved_packets_across_gtk_installation() -> Test {
+    use wireless_mac80211::runtime::tx::{GroupSource, group};
+    let (mut ap, id) = firmware_ap()?;
+    let native = check(ap.link_mut(id))?;
+    let source = GroupSource {
+        link: id,
+        peer: nz(99)?,
+        key_link: nz(100)?,
+    };
+    let mut radio = radio()?;
+    let mut group = check(radio.register_group(native, source, PORT.ethertype, true))?;
+    check(radio.populate_group(&mut group))?;
+    let mut keys = Keys::new(
+        Scope::Group {
+            peer: source.peer,
+            link: source.key_link,
+        },
+        false,
+    );
+    let (original, pointer) = group_requires_original_gtk(&mut radio, &group, native, &mut keys)?;
+    let live = group::Link {
+        group: &group,
+        ap: native,
+        keys: &keys,
+        selected: keys.epoch(1),
+    };
+    check(radio.enqueue_group(&live, original, header, 1))?;
+    let pause = check(radio.pause_group(&group))?;
+    assert!(!check(radio.group_pause_drained(&group, pause))?);
+    assert!(check(radio.group_pause_quiescent(&group, pause))?);
+    let mut material = Some([8u8; 16]);
+    let Install::Program(op) =
+        check(keys.stage(2, Algorithm::Ccmp128, None, &mut material, &mut None))?
+    else {
+        return Err("group rotation".into());
+    };
+    check(keys.finish_install(op, Outcome::Accepted))?;
+    check(radio.resume_group(&group, pause, 2))?;
+    let rotated = group::Link {
+        group: &group,
+        ap: native,
+        keys: &keys,
+        selected: keys.epoch(2),
+    };
+    let queue = selected(&mut radio)?;
+    let (packet, reservation) = check(radio.reserve_group(&rotated, queue, |_| 0))?.into_parts();
+    assert_eq!(packet.as_ptr(), pointer);
+    let publication = check(radio.prepare_group(&rotated, reservation))?;
+    assert_eq!(
+        publication.protection(),
+        Protection::Hardware(keys.epoch(2).ok_or("rotated key")?)
+    );
+    check(radio.arm_group(&rotated, &publication))?;
+    check(radio.return_queue(queue, 3))?;
+    let pause = check(radio.pause_group(&group))?;
+    assert!(!check(radio.group_pause_quiescent(&group, pause))?);
+    check(radio.complete(publication.erase(), Completion::Unmeasured, 4))?;
+    assert!(check(radio.group_pause_drained(&group, pause))?);
+    check(radio.resume_group(&group, pause, 5))?;
+    check(radio.close_group(&mut group))?;
+    check(radio.retire_group(&mut group))?;
+    Ok(())
+}
+
+#[test]
 fn firmware_group_uses_self_link_and_original_gtk_through_terminal() -> Test {
     use wireless_mac80211::runtime::tx::{GroupSource, group};
     let (mut ap, id) = firmware_ap()?;

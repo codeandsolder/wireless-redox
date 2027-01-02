@@ -546,12 +546,21 @@ fn ap_multicast_follows_the_programmed_default_across_the_first_gtk_swap() -> Te
             programmed.complete(&keys, operation, outcome);
 
             if let Some(old) = previous_default {
-                assert!(keys.epoch(1).is_some());
+                let refreshed = keys.epoch(1).ok_or("missing previous GTK")?;
+                let prior = Protection::Hardware(refreshed);
                 assert!(!programmed.admits(&keys, old));
+                assert!(!programmed.waiting_for_default(&keys, old));
+                assert!(!programmed.admits(&keys, prior));
+                assert!(programmed.waiting_for_default(&keys, prior));
+                assert!(!GroupTxKey::Unknown.waiting_for_default(&keys, prior));
+                assert!(!programmed.waiting_for_default(&keys, Protection::Software(refreshed)));
+                let latest = Protection::Hardware(keys.epoch(index).ok_or("missing latest GTK")?);
+                assert!(!GroupTxKey::Installed(refreshed).waiting_for_default(&keys, latest));
             }
             let epoch = check(group_epoch(policy, &keys, Some(index)))?.ok_or("missing GTK")?;
             let selected = Protection::Hardware(epoch);
             assert!(programmed.admits(&keys, selected));
+            assert!(!programmed.waiting_for_default(&keys, selected));
             assert!(!programmed.admits(&keys, Protection::Clear));
             assert!(!programmed.admits(&keys, Protection::Software(epoch)));
             assert!(!GroupTxKey::Unknown.admits(&keys, selected));
