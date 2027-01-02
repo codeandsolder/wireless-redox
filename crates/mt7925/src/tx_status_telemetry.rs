@@ -9,17 +9,16 @@
 //! A record is not an ownership receipt until the existing PID pool matches
 //! it and returns the original CPU packet.
 
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::NonZeroU64;
 use wireless_cfg80211::regulatory::{Context, ContextId};
 use wireless_ieee80211::{channel::Band, qos::Tid, sequence::Sequence};
 use wireless_mac80211::{
-    rate_quality::{self, Counts, Format, Fraction, Index, Phy, Traffic},
+    rate_quality::{self, Counts, Fraction, Phy, Traffic},
     telemetry::{Clock, Scope, Stamp, Unit},
 };
 
 use crate::{
-    legacy::{self, Modulation},
-    mac_rx::{Error, Mode, Width},
+    mac_rx::Error,
     mac_txs::{Prefix, Status},
     status::{Outcome, Receipt, ReportTiming, Ticket},
     tx_admission::{Authority, PacketEgress},
@@ -423,7 +422,7 @@ impl<'a> Matched<'a> {
     /// Invalid rate or unsupported legacy band/rate code, inconsistent HT
     /// index and NSS, or an unrepresentable observed bandwidth.
     pub fn quality_rate(self, band: Band) -> Result<rate_quality::Rate, Error> {
-        quality_rate(self.report.status, band)
+        crate::rate::normalized(self.report.status.rate()?, band)
     }
 }
 
@@ -581,135 +580,5 @@ impl PacketObservation {
             counts: matched.packet_counts(self.ack, u64::from(self.payload_bytes)),
             uncertainty_ns: None,
         })
-    }
-}
-
-fn legacy_rate(mode: Mode, index: u8, band: Band) -> Result<(Phy, Option<Format>, Index), Error> {
-    // The 6 GHz band table is an nl80211 representation, not a legacy
-    // transmission capability. Never map unknown codes to a fallback rate.
-    if !matches!(band, Band::Ghz2 | Band::Ghz5) {
-        return Err(Error::Rate);
-    }
-    let short = mode == Mode::Cck && index & 4 != 0;
-    let rate = legacy::rates(band)
-        .iter()
-        .find(|rate| match (mode, rate.modulation) {
-            (Mode::Cck, Modulation::Cck) => {
-                u16::from(index) == if short { rate.short() } else { rate.hardware() }
-            }
-            (Mode::Ofdm, Modulation::Ofdm) => u16::from(index) | 0x100 == rate.hardware(),
-            _ => false,
-        })
-        .ok_or(Error::Rate)?;
-    let (phy, format) = if mode == Mode::Cck {
-        (
-            Phy::Dsss,
-            if short {
-                Some(Format::LegacyShort)
-            } else {
-                Some(Format::LegacyLong)
-            },
-        )
-    } else {
-        (Phy::Ofdm, None)
-    };
-    Ok((
-        phy,
-        format,
-        Index::Legacy(NonZeroU32::new(u32::from(rate.bitrate)).ok_or(Error::Rate)?),
-    ))
-}
-
-fn quality_rate(status: &Status, band: Band) -> Result<rate_quality::Rate, Error> {
-    use rate_quality::Mode as Scheduling;
-    let rate = status.rate()?;
-    if !matches!(band, Band::Ghz2 | Band::Ghz5 | Band::Ghz6)
-        || (band == Band::Ghz6 && matches!(rate.mode, Mode::Ht | Mode::HtGreenfield | Mode::Vht))
-    {
-        return Err(Error::Rate);
-    }
-    let (phy, format, index, mode) = match rate.mode {
-        Mode::Cck | Mode::Ofdm => {
-            if rate.streams != 1 {
-                return Err(Error::Rate);
-            }
-            let (phy, format, index) = legacy_rate(rate.mode, rate.index, band)?;
-            (phy, format, index, Some(Scheduling::Su))
-        }
-        Mode::Ht | Mode::HtGreenfield => {
-            if rate.streams != rate.index / 8 + 1 {
-                return Err(Error::Rate);
-            }
-            (
-                Phy::Ht,
-                if rate.mode == Mode::Ht {
-                    Some(Format::HtMixed)
-                } else {
-                    Some(Format::HtGreenfield)
-                },
-                Index::Mcs(rate.index % 8),
-                Some(Scheduling::Su),
-            )
-        }
-        Mode::Vht => (Phy::Vht, Some(Format::Vht), Index::Mcs(rate.index), None),
-        Mode::HeSu => (
-            Phy::He,
-            Some(Format::HeSu),
-            Index::Mcs(rate.index),
-            Some(Scheduling::Su),
-        ),
-        Mode::HeExtended => (
-            Phy::He,
-            Some(Format::HeExtended),
-            Index::Mcs(rate.index),
-            Some(Scheduling::Su),
-        ),
-        Mode::HeMu => (Phy::He, Some(Format::HeMu), Index::Mcs(rate.index), None),
-        Mode::HeTrigger => (
-            Phy::He,
-            Some(Format::HeTrigger),
-            Index::Mcs(rate.index),
-            Some(Scheduling::Trigger),
-        ),
-        Mode::EhtSu => (
-            Phy::Eht,
-            Some(Format::EhtMu),
-            Index::Mcs(rate.index),
-            Some(Scheduling::Su),
-        ),
-        Mode::EhtMu => (Phy::Eht, Some(Format::EhtMu), Index::Mcs(rate.index), None),
-        Mode::EhtTrigger => (
-            Phy::Eht,
-            Some(Format::EhtTrigger),
-            Index::Mcs(rate.index),
-            Some(Scheduling::Trigger),
-        ),
-    };
-    let width = match rate.width {
-        Width::Mhz20 => 20,
-        Width::Mhz40 => 40,
-        Width::Mhz80 => 80,
-        Width::Mhz160 => 160,
-        Width::Mhz320 => 320,
-        Width::HeRu106 => return Err(Error::Rate),
-    };
-    let qualified = rate_quality::Rate {
-        format,
-        phy,
-        index,
-        nss: NonZeroU32::new(u32::from(rate.streams)),
-        gi_ns: None,
-        width_mhz: NonZeroU32::new(width),
-        allocation: None,
-        mode,
-        ldpc: None,
-        stbc: Some(rate.stbc),
-        dcm: (phy == Phy::He).then_some(rate.dcm),
-        beamformed: None,
-    };
-    if qualified.valid() {
-        Ok(qualified)
-    } else {
-        Err(Error::Rate)
     }
 }

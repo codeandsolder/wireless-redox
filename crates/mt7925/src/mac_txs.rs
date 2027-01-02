@@ -13,7 +13,7 @@ use wireless_ieee80211::scatter::Cursor;
 pub const RECORD_BYTES: usize = 48;
 const HEADER_BYTES: usize = 16;
 
-/// Rate reported by a matched transmit-status record.
+/// Decoded Connac3 rate fields shared by TX status and the RX vector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rate {
     /// PHY mode.

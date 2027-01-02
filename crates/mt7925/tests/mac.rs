@@ -332,6 +332,34 @@ fn rx_normalization_and_error_flags() -> Result<(), RxError> {
 }
 
 #[test]
+fn receive_vectors_keep_gi_allocation_and_chain_validity() -> Result<(), RxError> {
+    use wireless_ieee80211::phy::{Allocation, Bandwidth};
+    use wireless_mac80211::rate_quality::{Format as Ppdu, Index};
+
+    // Two-stream HE20, GI 0.8 us, MCS 11. The second reported chain is
+    // unavailable and the last two are outside this board's antenna mask.
+    let vector = Phy::decode([0x008b, 0, 0x4000, 0xdcd8_ff49])?;
+    let rate = vector.quality_rate(Band::Ghz5)?;
+    assert_eq!(rate.format, Some(Ppdu::HeSu));
+    assert_eq!(rate.index, Index::Mcs(11));
+    assert_eq!(rate.nss.map(core::num::NonZeroU32::get), Some(2));
+    assert_eq!(rate.gi_ns.map(core::num::NonZeroU32::get), Some(800));
+    assert_eq!(rate.allocation, Some(Allocation::Full(Bandwidth::M20)));
+    let mut chains = [None; 8];
+    chains[0] = Some(-74);
+    assert_eq!(vector.received_power(3), Some((-7350, chains)));
+    assert_eq!(vector.received_power(2), None);
+
+    let reserved = Phy::decode([0x008b, 0, 0x4018, 0])?.quality_rate(Band::Ghz5)?;
+    assert_eq!(reserved.gi_ns, None);
+    let multi_user = Phy::decode([0x0007, 0, 0x5808, 0])?.quality_rate(Band::Ghz5)?;
+    assert_eq!(multi_user.format, Some(Ppdu::HeMu));
+    assert_eq!(multi_user.allocation, None);
+    assert_eq!(multi_user.gi_ns.map(core::num::NonZeroU32::get), Some(1600));
+    Ok(())
+}
+
+#[test]
 fn rx_rate_domains() {
     for mode in 0..16_u32 {
         for rate in 0..128_u32 {

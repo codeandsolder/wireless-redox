@@ -641,14 +641,7 @@ pub(crate) fn received_power(
     metadata: &wireless_mt7925::mac_rx::Metadata,
     antennas: u8,
 ) -> Option<(i32, [Option<i8>; 8])> {
-    let phy = metadata.phy?;
-    let samples = |index: usize| {
-        let value = *phy.rcpi.get(index)?;
-        (antennas & (1 << index) != 0 && value <= 220).then_some(i16::from(value) - 220)
-    };
-    let best = (0..phy.rcpi.len()).filter_map(samples).max()?;
-    let chains = core::array::from_fn(|i| i8::try_from(samples(i)?.div_euclid(2)).ok());
-    Some((i32::from(best) * 50, chains))
+    metadata.phy?.received_power(antennas)
 }
 
 /// A copied management observation, not an ordinary RX data owner.
