@@ -175,6 +175,17 @@ pub enum Filter<'a> {
     Rnr(&'a [Hint]),
 }
 
+/// Dwell policy for an immediate scan.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Dwell {
+    /// Leave timing to firmware, including for slices of a longer scan.
+    #[default]
+    Firmware,
+    /// Listen for a full 100 TU beacon interval plus a scheduling margin.
+    /// Only valid for a single passive channel.
+    PassiveBeacon,
+}
+
 /// Borrowed, host-owned scan plan.
 ///
 /// Active and passive channels may be
@@ -186,6 +197,8 @@ pub struct Request<'a> {
     pub channels: &'a [Permit],
     /// Empty list means passive; an empty SSID inside the list means wildcard.
     pub ssids: &'a [&'a [u8]],
+    /// Timing selected from the original host request, before batching.
+    pub dwell: Dwell,
     /// BSSID filtering or RNR targets.
     pub filter: Filter<'a>,
     /// Optional host-generated random unicast address.
@@ -234,6 +247,9 @@ impl Request<'_> {
             return Err(Error::Geometry);
         }
         let active = !self.ssids.is_empty();
+        if self.dwell == Dwell::PassiveBeacon && (active || self.channels.len() != 1) {
+            return Err(Error::Geometry);
+        }
         let filters = match self.filter {
             Filter::Bssid(address) => {
                 if address != [0xff; 6] && !unicast(address) {
@@ -289,6 +305,12 @@ impl Request<'_> {
         req[0] = u8::from(active);
         req[1] = if active { 2 } else { 0 };
         req[2] = 1 << 5;
+        if self.dwell == Dwell::PassiveBeacon {
+            // Both the minimum and channel dwell are little-endian milliseconds.
+            let dwell = 120_u16.to_le_bytes();
+            req[4..6].copy_from_slice(&dwell);
+            req[6..8].copy_from_slice(&dwell);
+        }
         if self.random_mac.is_some() {
             req[2] |= 1;
         }
@@ -585,6 +607,7 @@ impl<'a> Iterator for Plan<'a> {
         Some(Request {
             channels,
             ssids: if active { self.ssids } else { &[] },
+            dwell: Dwell::Firmware,
             filter: Filter::Bssid(self.bssid),
             random_mac: if active { self.random_mac } else { None },
             ies: if active { self.ies } else { Ies::default() },

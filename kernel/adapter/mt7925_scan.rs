@@ -40,6 +40,7 @@ use super::{
 pub(crate) struct Input {
     target: Target,
     grants: KVVec<rf::Grant>,
+    dwell: scan::Dwell,
     channel: Channel,
     deadline_ms: u64,
     ssids: KVVec<Ssid>,
@@ -178,6 +179,13 @@ impl Input {
         Ok(Self {
             target: view.target,
             grants: owned,
+            // Each firmware command covers a single channel, even when the
+            // caller requested a sweep. Preserve normal timing for sweeps.
+            dwell: if plan.passive() && plan.frequencies().len() == 1 {
+                scan::Dwell::PassiveBeacon
+            } else {
+                scan::Dwell::Firmware
+            },
             channel,
             deadline_ms,
             ssids,
@@ -421,7 +429,8 @@ impl Session {
             },
         )
         .map_err(|_| Failure::Kernel(EACCES))?;
-        let batch = plan.next().ok_or(Failure::Kernel(EINVAL))?;
+        let mut batch = plan.next().ok_or(Failure::Kernel(EINVAL))?;
+        batch.dwell = self.input.dwell;
         let mut installed = None;
         let result = live.context.start_scan(
             live.engine,
