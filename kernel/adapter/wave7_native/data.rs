@@ -874,21 +874,17 @@ impl Data {
                     peer::Receipt::Associated(ticket) => ticket.link(),
                     _ => return Err(Failure::Kernel(EINVAL)),
                 };
-                if !Iterator::chain(
-                    self.accounting
-                        .bsses
-                        .iter()
-                        .flatten()
-                        .filter_map(|bss| bss.local()),
-                    self.accounting
-                        .peers
-                        .iter()
-                        .flatten()
-                        .map(|peer| peer.control.physical()),
-                )
-                .any(|owner| owner.identity().link() == link)
-                {
-                    return Err(Failure::Kernel(ENODEV));
+                let owner = self
+                    .accounting
+                    .physical_owners_from(0)
+                    .flatten()
+                    .find(|owner| owner.identity().link() == link)
+                    .ok_or(Failure::Kernel(ENODEV))?;
+                if matches!(
+                    receipt,
+                    peer::Receipt::Deleted(_) | peer::Receipt::Unmapped(_)
+                ) {
+                    owner.delivered_deletion(receipt).map_err(Failure::Kernel)?;
                 }
                 Ok(())
             }

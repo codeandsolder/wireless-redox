@@ -397,6 +397,9 @@ impl Device {
             .as_deref_mut()
             .ok_or(super::ap_control::Failure::Kernel(ENODEV))?
             .receipt(event)?;
+        if let Some(service) = &self.service {
+            service.peer_advanced();
+        }
         self.credit();
         Ok(())
     }
@@ -409,8 +412,18 @@ impl Device {
             .as_deref_mut()
             .ok_or(super::ap_control::Failure::Kernel(ENODEV))?
             .reo_complete(completion)?;
+        if let Some(service) = &self.service {
+            service.peer_advanced();
+        }
         if wake && let Some(route) = self.member.management() {
             management::Route::flush_ready(&route);
+        } else if self
+            .management
+            .as_deref()
+            .is_some_and(management::State::has_ba)
+            && let Some(route) = self.member.management()
+        {
+            management::Route::ba_ready(&route);
         }
         self.credit();
         Ok(())

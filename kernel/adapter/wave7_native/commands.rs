@@ -15,8 +15,8 @@ use crate::{
 };
 use kernel::{
     prelude::*,
-    sync::Arc,
-    time::{Delta, delay},
+    sync::{Arc, CondVar, CondVarTimeoutResult, lock::Lock},
+    time::{Delta, delay, msecs_to_jiffies},
 };
 use wireless_ath12k::ap_control::{Error as ApError, native};
 use wireless_cfg80211::{
@@ -50,12 +50,17 @@ pub(super) fn rejected(reason: Failure) -> Denied {
 
 /// The frontend drops its reference on close. A retained request cannot
 /// cross a reprobe, even if Linux recycles the ifindex or wiphy number.
+#[pin_data]
 pub(super) struct Service {
     core: Core<Published, Device, Global>,
     id: WiphyId,
     publisher: genl::Publisher,
     hif: Owner<Protocol>,
     group: Group,
+    #[pin]
+    peer_progress: Lock<u64, crate::irq_lock::IrqSave>,
+    #[pin]
+    peer_changed: CondVar,
 }
 
 pub(super) struct RxSink(pub(super) Arc<Service>);
@@ -87,17 +92,47 @@ impl Service {
         hif: Owner<Protocol>,
         group: Group,
     ) -> DResult<Arc<Self>> {
-        Arc::new(
-            Self {
-                core,
-                id,
-                publisher,
-                hif,
-                group,
-            },
+        Arc::pin_init(
+            pin_init!(Self {
+                core, id, publisher, hif, group,
+                peer_progress <- Lock::new(0, kernel::c_str!("wave7-peer-progress"), kernel::static_lock_class!()),
+                peer_changed <- kernel::new_condvar!(),
+            }),
             GFP_KERNEL,
         )
         .map_err(|_| Denied::NO_MEMORY)
+    }
+
+    pub(super) fn peer_progress(&self) -> u64 {
+        *self.peer_progress.lock()
+    }
+
+    /// The terminal owner has already consumed and validated the receipt.
+    /// Signal progress only. The waiting command rechecks its own ticket.
+    pub(super) fn peer_advanced(&self) {
+        {
+            let mut progress = self.peer_progress.lock();
+            *progress = progress.wrapping_add(1);
+        }
+        self.peer_changed.notify_all();
+    }
+
+    /// Called in process context after releasing Core and the HIF locks.
+    /// Compare under the wait lock so a completion between the step and
+    /// enqueueing the waiter cannot be lost. Some resource waits have no
+    /// associated receipt, so retain the previous retry interval for them.
+    pub(super) fn wait_for_peer(&self, before: u64) {
+        let mut progress = self.peer_progress.lock();
+        if *progress != before {
+            return;
+        }
+        if let CondVarTimeoutResult::Signal { .. } = self
+            .peer_changed
+            .wait_interruptible_timeout(&mut progress, msecs_to_jiffies(1))
+        {
+            drop(progress);
+            delay::fsleep(Delta::from_millis(1));
+        }
     }
 
     /// The caller must not hold any of these locks or wait for firmware,

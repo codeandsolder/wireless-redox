@@ -14,11 +14,7 @@ use crate::{
     monitor_control::now_ms,
     wave7_control::station::{Authorization, Progress},
 };
-use kernel::{
-    prelude::*,
-    sync::Arc,
-    time::{Delta, delay},
-};
+use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::peer::Single;
 use wireless_cfg80211::{
     dispatch::{
@@ -248,6 +244,7 @@ impl Lease<'_> {
     pub(super) fn drive<T>(&self, mut step: impl FnMut() -> DResult<Next<T>>) -> DResult<T> {
         let end = now_ms().saturating_add(10_000);
         loop {
+            let before = self.service.peer_progress();
             let result = if now_ms() < end {
                 step()
             } else {
@@ -256,7 +253,7 @@ impl Lease<'_> {
             match result {
                 Ok(Next::Done(value)) => return Ok(value),
                 Ok(Next::Again) => {}
-                Ok(Next::Wait) => delay::fsleep(Delta::from_millis(1)),
+                Ok(Next::Wait) => self.service.wait_for_peer(before),
                 Err(error) => {
                     self.member.fail();
                     return Err(error);
@@ -606,8 +603,12 @@ impl Lease<'_> {
                 Physical::Retire => {
                     // SAFETY: advance returned the original physical retirement
                     // proof, following all producer joins and deletion receipts.
-                    unsafe { remote.control.release(ap, runtime, parts.ps) }
-                        .map_err(commands::rejected)?;
+                    match unsafe { remote.control.release(ap, runtime, parts.ps) } {
+                        Ok(()) => (),
+                        // Another notice can queue between advance and release.
+                        Err(Failure::Kernel(EBUSY)) => return Ok(DeleteStep::Wait),
+                        Err(error) => return Err(commands::rejected(error)),
+                    }
                     data.forget_peer(identity).map_err(commands::rejected)?;
                     Ok(DeleteStep::Done)
                 }
