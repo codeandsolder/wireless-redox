@@ -15,6 +15,12 @@ reject() {
         exit 1
     fi
 }
+stock_companion_binding ath12k_ahb ath12k phy0 phy0
+stock_companion_binding ath12k_wifi7_ahb ath12k phy0 phy0.1
+reject stock_companion_binding ath12k_wifi7_ahb ath12k phy0 phy0.0
+reject stock_companion_binding ath12k_wifi7_ahb ath12k phy0 phy1.1
+reject stock_companion_binding ath12k_wifi7_ahb foreign phy0 phy0.1
+reject stock_companion_binding foreign ath12k phy0 phy0.1
 cat >"$work/reg" <<'REG'
 global
 country PL: DFS-ETSI
