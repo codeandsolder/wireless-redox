@@ -953,8 +953,8 @@ struct ControlRx {
 }
 
 impl Management for ControlRx {
-    fn receive_management(&self, packet: mt7925_rx::ManagementPacket) -> Result {
-        if packet.capture().source().link().station.epoch != self.callbacks.0.epoch {
+    fn receive_control(&self, packet: mt7925_rx::ControlPacket) -> Result {
+        if packet.epoch() != self.callbacks.0.epoch {
             return Err(EIO);
         }
         if self.service.enqueue(packet).is_err() {

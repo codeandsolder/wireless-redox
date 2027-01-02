@@ -20,7 +20,7 @@ use wireless_mt7925::session::Epoch;
 use crate::{
     genl::Publisher,
     mt7925_driver::{Frontend, Port},
-    mt7925_rx::ManagementPacket,
+    mt7925_rx::{ControlPacket, ManagementPacket},
     production_core::Core,
     production_station::Datapath,
 };
@@ -153,10 +153,28 @@ where
     R: PolicyProvider + 'static,
     Executor: Effects,
 {
-    fn receive(&self, packet: ManagementPacket) {
+    fn receive(&self, packet: ControlPacket) {
         if !self.effects.admitting() {
             return;
         }
+        let packet = match packet {
+            ControlPacket::Management(packet) => packet,
+            ControlPacket::Early(packet) => {
+                let port = match &*self.phase.lock() {
+                    Phase::Bound(bound) => bound.port.clone(),
+                    Phase::Unbound | Phase::Closed => return,
+                };
+                // Leave both the service mutex and Port before normal RX
+                // delivery. The association gate checks lifetime again.
+                let result = port
+                    .with_live(|live| live.association.clone())
+                    .and_then(|mut owner| packet.resume(&mut owner));
+                if let Err(error) = result {
+                    self.effects.rejected(Rejection::Packet(error), Ok(false));
+                }
+                return;
+            }
+        };
         let result = {
             let mut phase = self.phase.lock();
             match &mut *phase {
@@ -296,10 +314,7 @@ where
 
     /// Called by the original native RX callback. Does not enter Port,
     /// association, Core, or the worker's service mutex.
-    pub(crate) fn enqueue(
-        &self,
-        packet: ManagementPacket,
-    ) -> core::result::Result<(), ManagementPacket> {
+    pub(crate) fn enqueue(&self, packet: ControlPacket) -> core::result::Result<(), ControlPacket> {
         DeferredRx::enqueue(&self.inbox, packet)
     }
 

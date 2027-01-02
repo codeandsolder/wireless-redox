@@ -223,6 +223,137 @@ impl PreparedManagementPacket {
     }
 }
 
+/// Both variants share the management FIFO so a fast AP's first EAPOL
+/// packet cannot overtake the response that opens its control port.
+pub(crate) enum ControlPacket {
+    Management(ManagementPacket),
+    Early(EarlyPacket),
+}
+
+impl ControlPacket {
+    pub(crate) fn epoch(&self) -> Epoch {
+        match self {
+            Self::Management(packet) => packet.capture().source().link().station.epoch,
+            Self::Early(packet) => packet.0.pending.epoch(),
+        }
+    }
+}
+
+pub(crate) struct EarlyPacket(KBox<EarlyData>);
+
+struct EarlyData {
+    original: Original,
+    pending: rx_admission::PendingControl,
+    limits: Limits,
+}
+
+impl EarlyPacket {
+    #[inline(never)]
+    fn capture<K>(
+        frame: rx_normalize::Frame<'_, '_, CpuPacket>,
+        epoch: Epoch,
+        link: Link,
+        policy: DataPolicy,
+        tables: &KeyTables<'_, K>,
+        limits: Limits,
+    ) -> core::result::Result<Self, ReceiveError> {
+        // A handshake fits in one RX buffer. Keep the exception bounded to
+        // a single original owner, with no RX ring storage borrowed.
+        if frame.owner_count() != 1 {
+            return Err(rx_admission::Error::Boundary.into());
+        }
+        let mut slices = [&[][..]; 2];
+        let input = Input {
+            metadata: frame.metadata(),
+            format: frame.plan().format(),
+            first_info: frame.first_info(),
+            bytes: frame.span(&mut slices)?,
+        };
+        let pending = rx_admission::PendingControl::new(epoch, link, input, policy, tables)?;
+        let storage = KBox::new_uninit(GFP_KERNEL)?;
+        let original = frame.detach(Ranges::allocate(1)?)?;
+        Ok(Self(storage.write(EarlyData {
+            original,
+            pending,
+            limits,
+        })))
+    }
+
+    // Keep the link lookup and assembly scratch out of the stack frame
+    // that moves the original owner into QueuedData.
+    #[inline(never)]
+    fn resume_binding(
+        original: &Original,
+        pending: rx_admission::PendingControl,
+        owner: &mut impl Owner,
+    ) -> core::result::Result<Binding, ReceiveError> {
+        let mut slices = [&[][..]; 2];
+        let input = Input {
+            metadata: original.metadata(),
+            format: original.plan().format(),
+            first_info: original.first_info(),
+            bytes: original.span(&mut slices)?,
+        };
+        owner
+            .with_link(pending.epoch(), input.metadata, |link, policy, tables| {
+                pending.resume(link, input, policy, tables)
+            })
+            .ok_or(rx_admission::Error::Link)?
+            .map_err(ReceiveError::Admission)
+    }
+
+    #[inline(never)]
+    fn check_single(limits: Limits, binding: Binding) -> core::result::Result<(), ReceiveError> {
+        if Assembly::new(limits)
+            .push(binding)
+            .map_err(ReceiveError::Assembly)?
+            != Progress::Ready
+        {
+            return Err(rx_admission::Error::Boundary.into());
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn recapture(self, owner: &mut impl Owner) -> core::result::Result<Complete, ReceiveError> {
+        let EarlyData {
+            original,
+            pending,
+            limits,
+        } = KBox::into_inner(self.0);
+        let binding = Self::resume_binding(&original, pending, owner)?;
+        Self::check_single(limits, binding)?;
+        let queued = Queued(KBox::new(
+            QueuedData {
+                original,
+                binding,
+                fragment: None,
+            },
+            GFP_KERNEL,
+        )?);
+        Ok(Complete {
+            packets: Packets::Single(queued),
+            binding,
+        })
+    }
+
+    pub(crate) fn resume(self, owner: &mut impl Owner) -> Result {
+        let epoch = self.0.pending.epoch();
+        match self.recapture(owner) {
+            Ok(packet) => owner.mpdu(packet),
+            Err(error) => {
+                owner.rejected(epoch, error);
+                Ok(())
+            }
+        }
+    }
+}
+
+enum Captured {
+    Data(Queued),
+    Early(EarlyPacket),
+}
+
 /// The original unmapped packet plus capture-time security and ordering
 /// evidence. It owns its metadata independently of the RX ring.
 pub(crate) struct Queued(KBox<QueuedData>);
@@ -662,6 +793,7 @@ pub(crate) trait Owner {
     ) -> Option<R>;
 
     fn mpdu(&mut self, packet: Complete) -> Result;
+    fn early_control(&mut self, packet: EarlyPacket) -> Result;
     fn fragment(&mut self, packet: Queued) -> Result;
     fn non_data(&mut self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result;
     fn status(&mut self, epoch: Epoch, status: Status) -> Result;
@@ -674,6 +806,7 @@ pub(crate) struct Receiver<O> {
     owner: O,
     scan_routes: kernel::sync::Arc<super::mt7925_scan::Routes>,
     collector: KBox<Collector>,
+    limits: Limits,
     reverse: Option<Link>,
 }
 
@@ -687,6 +820,7 @@ impl<O: Owner> Receiver<O> {
             owner,
             scan_routes,
             collector: KBox::new(Collector::new(limits), GFP_KERNEL)?,
+            limits,
             reverse: None,
         })
     }
@@ -705,7 +839,7 @@ impl<O: Owner> Receiver<O> {
     ) -> core::result::Result<Option<Complete>, ReceiveError> {
         let metadata = *frame.metadata();
         let reverse = self.reverse.take();
-        let queued = self
+        let captured = self
             .owner
             .with_link(epoch, &metadata, |link, policy, tables| {
                 if matches!(metadata.payload, Payload::ReverseTranslation { .. })
@@ -713,9 +847,21 @@ impl<O: Owner> Receiver<O> {
                 {
                     return Err(rx_admission::Error::Link.into());
                 }
-                Queued::capture(frame, epoch, link, policy, tables)
+                if policy.configuration().admission == wireless_mac80211::mlme::Admission::Closed {
+                    return EarlyPacket::capture(frame, epoch, link, policy, tables, self.limits)
+                        .map(Captured::Early);
+                }
+                Queued::capture(frame, epoch, link, policy, tables).map(Captured::Data)
             })
             .ok_or(rx_admission::Error::Link)??;
+        let queued = match captured {
+            Captured::Data(packet) => packet,
+            Captured::Early(packet) => {
+                self.collector.clear();
+                self.owner.early_control(packet)?;
+                return Ok(None);
+            }
+        };
         if queued.0.fragment.is_some() {
             self.collector.clear();
             self.owner.fragment(queued)?;

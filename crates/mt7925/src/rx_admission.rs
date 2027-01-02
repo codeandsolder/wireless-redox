@@ -562,15 +562,24 @@ pub fn capture<K>(
     policy: DataPolicy,
     tables: &KeyTables<'_, K>,
 ) -> Result<Binding, Error> {
-    let data_revision = policy.revision;
-    let policy = policy.configuration();
     let via_interface = link.interface_wlan == input.metadata.wlan
-        && policy.role == Role::Station
+        && policy.configuration().role == Role::Station
         && group_downlink(input.metadata);
     if link.station.epoch != epoch || link.station.wlan != input.metadata.wlan && !via_interface {
         return Err(Error::Link);
     }
-    policy.port()?;
+    policy.configuration().port()?;
+    inspect(link, input, policy, tables)
+}
+
+fn inspect<K>(
+    link: Link,
+    input: Input<'_>,
+    policy: DataPolicy,
+    tables: &KeyTables<'_, K>,
+) -> Result<Binding, Error> {
+    let data_revision = policy.revision;
+    let policy = policy.configuration();
     if input.metadata.fcs_error()
         || input.metadata.security.icv_error
         || input.metadata.security.tkip_mic_error
@@ -629,6 +638,116 @@ pub fn capture<K>(
         return Err(Error::Boundary);
     }
     Ok(binding)
+}
+
+/// An AP may start the four-way handshake while its association response
+/// is still programming the station. Keep the original RX identity private
+/// until that particular link first opens its control port.
+#[derive(Debug)]
+pub struct PendingControl(Binding);
+
+fn check_control(binding: Binding, input: Input<'_>) -> Result<(), Error> {
+    if binding.key.is_some()
+        || input.metadata.security.decrypted
+        || input.metadata.security.pn.is_some()
+        || !input.metadata.unicast()
+        || !binding.control.is_from_ds()
+        || binding.control.is_to_ds()
+        || binding.aggregate()
+        || binding.fragmented()
+    {
+        return Err(Error::Protection);
+    }
+    let frame = if let Some(addresses) = binding.native_addresses {
+        Ethernet::from_msdu(
+            addresses.destination,
+            addresses.source,
+            input.bytes.suffix(binding.control.fixed_header_len())?,
+        )
+    } else {
+        Ethernet::from_wire(input.bytes)
+    }
+    .map_err(rx_data::Error::from)?;
+    if frame.header.protocol != 0x888e
+        || frame.header.source != binding.link.addresses.peer
+        || frame.header.destination != binding.link.addresses.local
+    {
+        return Err(Error::Header);
+    }
+    Ok(())
+}
+
+impl PendingControl {
+    /// Classify a single cleartext EAPOL packet for the association FIFO.
+    /// This does not grant data admission or advance replay.
+    ///
+    /// # Errors
+    /// Anything except AP-to-station EAPOL on the initial closed link.
+    pub fn new<K>(
+        epoch: Epoch,
+        link: Link,
+        input: Input<'_>,
+        policy: DataPolicy,
+        tables: &KeyTables<'_, K>,
+    ) -> Result<Self, Error> {
+        let config = policy.configuration();
+        if link.station.epoch != epoch || link.station.wlan != input.metadata.wlan {
+            return Err(Error::Link);
+        }
+        if policy.revision != link.revision
+            || config.role != Role::Station
+            || config.four_address
+            || config.direct_link_peer
+            || config.admission != DataAdmission::Closed
+            || config.cleartext != Cleartext::Rejected
+            || config.protocol != 0x888e
+        {
+            return Err(Error::Mac(rx_data::Error::ClosedPort));
+        }
+        let binding = inspect(link, input, policy, tables)?;
+        check_control(binding, input)?;
+        Ok(Self(binding))
+    }
+
+    /// Device lifetime that owns the pending packet.
+    #[must_use = "the captured lifetime is needed to resume this packet's admission"]
+    pub const fn epoch(&self) -> Epoch {
+        self.0.link.station.epoch
+    }
+
+    /// Recapture the original packet for normal ordered admission. The
+    /// first policy update on the single-link station must open EAPOL.
+    ///
+    /// # Errors
+    /// Stale link, skipped transition, changed packet or invalid admission.
+    pub fn resume<K>(
+        self,
+        link: Link,
+        input: Input<'_>,
+        policy: DataPolicy,
+        tables: &KeyTables<'_, K>,
+    ) -> Result<Binding, Error> {
+        let config = policy.configuration();
+        if self.0.link != link
+            || self.0.data_revision.checked_add(1) != Some(policy.revision)
+            || config.admission != DataAdmission::ControlPort
+            || config.cleartext != Cleartext::ControlPortOnly
+            || config.protocol != 0x888e
+        {
+            return Err(Error::Changed);
+        }
+        let binding = capture(self.epoch(), link, input, policy, tables)?;
+        if binding
+            != (Binding {
+                data_revision: policy.revision,
+                ..self.0
+            })
+        {
+            return Err(Error::Changed);
+        }
+        check_control(binding, input)?;
+        Ok(binding)
+    }
 }
 
 /// Assembly limits and results shared with the other native hardware driver.

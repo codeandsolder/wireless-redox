@@ -30,7 +30,7 @@ use wireless_cfg80211::runtime::work::{DrainGate, Schedule};
 
 use super::{
     irq_lock::{flush, reschedule},
-    mt7925_rx::ManagementPacket,
+    mt7925_rx::ControlPacket,
 };
 
 /// Consume one original frame on the control worker, outside the inbox
@@ -38,13 +38,13 @@ use super::{
 /// terminal RX events; execute any resulting MLME work only after leaving
 /// the association and shared frontend gates.
 pub(crate) trait Receive: Send + Sync + 'static {
-    fn receive(&self, packet: ManagementPacket);
+    fn receive(&self, packet: ControlPacket);
     fn inactive(&self, event: ba::Inactive);
     fn wake(&self);
 }
 
 enum Input {
-    Frame(ManagementPacket),
+    Frame(ControlPacket),
     Inactive(ba::Inactive),
     Wake,
 }
@@ -161,8 +161,8 @@ impl<S: Receive> DeferredRx<S> {
     /// account for the receive drop outside the inbox lock.
     pub(crate) fn enqueue(
         this: &Arc<Self>,
-        packet: ManagementPacket,
-    ) -> core::result::Result<(), ManagementPacket> {
+        packet: ControlPacket,
+    ) -> core::result::Result<(), ControlPacket> {
         let mut inbox = this.inbox.lock();
         if !inbox.available(true) {
             return Err(packet);
