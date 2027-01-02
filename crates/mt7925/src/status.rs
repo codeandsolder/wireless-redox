@@ -486,6 +486,27 @@ impl<S: Storage> Pool<S> {
         Ok(())
     }
 
+    /// Reassign a drained client's wire slot while preserving every missing
+    /// report, including the sample reservation. An old report can only free
+    /// its own quarantined PID. It cannot complete the new peer's packet.
+    ///
+    /// # Errors
+    /// A different slot or epoch, an old incarnation, open admission or a
+    /// pending packet still owned by the previous client.
+    pub fn reassign_client(&mut self, next: Station) -> Result<(), Error> {
+        if next.wlan != self.station.wlan
+            || next.epoch != self.station.epoch
+            || next.incarnation <= self.station.incarnation
+        {
+            return Err(Error::WrongStation);
+        }
+        self.finish_after_fence()?;
+        self.station = next;
+        self.txfree = Counters::default();
+        self.closing = false;
+        Ok(())
+    }
+
     /// Admit a packet without a host status PID. This still prevents the
     /// station from being removed while the original token remains live.
     ///

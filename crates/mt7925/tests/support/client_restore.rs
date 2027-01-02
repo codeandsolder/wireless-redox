@@ -263,6 +263,56 @@ fn repeated_restoration_without_a_device_fence_never_reuses_a_wire_identity() ->
 }
 
 #[test]
+fn drained_single_client_rotates_across_four_association_cycles() -> Result<(), Error> {
+    use wireless_mt7925::station::PEER_END;
+    for separate_bmc in [false, true] {
+        let mut registry = Registry::new(EPOCH);
+        let original = install(&mut registry, separate_bmc)?;
+        let count = usize::from(PEER_END - 1 - u16::from(separate_bmc));
+        let mut first: Vec<Station> = Vec::new();
+        for step in 0..4 * count {
+            let (peer, _) = retire(&mut registry, &original, step % 2 == 0, false)?;
+            let receipt = registry.removed_peer(original.interface, NonZeroU64::MIN)?;
+            if step < count {
+                assert!(!registry.inherits_client_pool(peer));
+                assert!(!first.iter().any(|id| id.wlan == peer.wlan));
+                first.push(peer);
+            } else {
+                let old = first[step % count];
+                assert_eq!(peer.wlan, old.wlan);
+                assert_ne!(peer, old);
+                assert!(registry.record(old).is_err());
+                assert!(registry.inherits_client_pool(peer));
+                assert!(registry.retire_drained_client(receipt, old).is_err());
+            }
+            assert_ne!(peer.wlan, original.broadcast.wlan);
+            registry.retire_drained_client(receipt, peer)?;
+            assert!(registry.active(EPOCH, peer.wlan).is_none());
+            let ticket = registry.begin_restore_client(original.interface)?;
+            let mut wire = [0; 36];
+            let request = control::restore_client(&registry, ticket, &mut wire)?;
+            assert_eq!(request.bytes(), original.wire);
+            Plan::new(&registry, ticket, &[request])?.complete(&mut registry, Outcome::Accepted)?;
+            registry.activate_restored_client(ticket)?;
+        }
+        let other = registry.reserve_interface()?;
+        assert!(registry.reserve_broadcast(other).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_link_membership_cannot_enter_the_single_client_rotation() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let original = install(&mut registry, true)?;
+    let (peer, _) = retire(&mut registry, &original, true, true)?;
+    let receipt = registry.removed_peer(original.interface, NonZeroU64::MIN)?;
+    assert!(registry.retire_drained_client(receipt, peer).is_err());
+    assert!(!registry.inherits_client_pool(peer));
+    Ok(())
+}
+
+#[test]
 fn unpublished_restoration_retries_and_uncertain_restoration_stays_closed() -> Result<(), Error> {
     for mode in [ResultMode::Ambiguous, ResultMode::Rejected] {
         let mut registry = Registry::new(EPOCH);

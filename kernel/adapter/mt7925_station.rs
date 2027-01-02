@@ -685,6 +685,9 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         registry.check_activation(station)?;
         let phase = registry.record(station)?.phase;
         let result = match phase {
+            Phase::Prepared if registry.inherits_client_pool(station) => {
+                self.status.reassign_client(station).map_err(Failure::Status)
+            }
             Phase::Prepared => self.status.register(station).map_err(Failure::Kernel),
             Phase::Reconfigured => self.status.reopen_station(station).map_err(Failure::Status),
             _ => return Err(station::Error::Phase.into()),
@@ -736,16 +739,16 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         Ok(())
     }
 
-    /// Keep the closed TXS pool reserved until the device fence. A late
-    /// report cannot be delivered to a replacement peer with the same PID.
-    pub(crate) fn retire_peer_wcid(
+    /// Preserve the original pool, including all unresolved wire IDs, for
+    /// a subsequent single-client association on this exact interface.
+    pub(crate) fn retire_drained_client(
         &self,
         receipt: station::RemovedPeer,
         station: Station,
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
         self.status.quiesced(station)?;
-        self.registry.lock().retire_peer_wcid(receipt, station)?;
+        self.registry.lock().retire_drained_client(receipt, station)?;
         Ok(())
     }
 

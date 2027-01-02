@@ -563,8 +563,8 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
     }
 
     /// Consume both finite host RX prefixes and the command mailbox.
-    /// A client whose peer WCID stays reserved can make progress without
-    /// claiming that no future physical event will name that WCID.
+    /// A client retaining the peer's PID pool can make progress without
+    /// treating the prefix drain as a fence for late TX status.
     pub(super) fn drain_retired_prefixes(
         &self,
         context: &Context,

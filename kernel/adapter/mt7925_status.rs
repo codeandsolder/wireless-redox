@@ -236,6 +236,22 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
         Ok(())
     }
 
+    /// Called only for a slot reserved from the same interface's client
+    /// rotation. Keep the wire PID inventory in place under the RX lock.
+    pub(crate) fn reassign_client(&self, key: Station) -> core::result::Result<(), status::Error> {
+        let mut table = self.table.lock();
+        if table.closed || !table.retained.is_empty() {
+            return Err(status::Error::Busy);
+        }
+        let index = usize::from(key.wlan);
+        let pool = table.stations.as_mut_slice().get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(status::Error::WrongStation)?;
+        pool.reassign_client(key)?;
+        table.generations[index] = key.incarnation.get();
+        Ok(())
+    }
+
     /// Reopen an existing, quiesced status pool after a firmware update.
     pub(crate) fn reopen_station(&self, key: Station) -> core::result::Result<(), status::Error> {
         let mut table = self.table.lock();
