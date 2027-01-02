@@ -121,11 +121,28 @@ fn legacy_rates_and_basic_membership_are_band_relative() -> Result<(), Error> {
     assert_eq!(phy.peer().basic_rates, 0x11);
     assert_eq!(phy.rates(), 0x93);
     let encoded = records(phy)?;
+    assert!(record(&encoded, 15).is_err());
     assert_eq!(&record(&encoded, 0x15)?[..2], &[0x11, 0]);
     assert_eq!(&record(&encoded, 1)?[..2], &(0x93u16 << 6).to_le_bytes());
     assert!(InitialPhy::from_bss(five, &[1, 2, 0x8c, 0xff]).is_err()); // mandatory HT
     assert!(InitialPhy::from_bss(five, &[1, 2, 0x8c, 0x82]).is_err()); // basic CCK
     assert!(InitialPhy::from_bss(five, &[1, 1, 12, 1, 1, 24]).is_err());
+    Ok(())
+}
+
+#[test]
+fn ht_amsdu_size_follows_the_receiver_on_two_ghz() -> Result<(), Error> {
+    let local = local(Band::Ghz2, Width::Mhz20, 2, Modes::ALL)?;
+    for (cap, size) in [(0_u16, 0), (0x0800, 1)] {
+        let mut ies = vec![1, 3, 0x8c, 0x98, 0xb0];
+        let mut ht = [0; 26];
+        ht[..2].copy_from_slice(&cap.to_le_bytes());
+        ht[3] = 0xff;
+        ie(&mut ies, 45, &ht)?;
+        let phy = InitialPhy::from_bss(local, &ies)?;
+        assert!(phy.transmit_ba().is_some_and(|tx| tx.amsdu));
+        assert_eq!(record(&records(phy)?, 15)?, &[8, size, 1, 0]);
+    }
     Ok(())
 }
 
@@ -154,12 +171,13 @@ fn negotiated_ht_vht_directions_and_firmware_records() -> Result<(), Error> {
     let tx = phy.transmit_ba().ok_or(Error::Geometry)?;
     assert_eq!(tx.owner, wireless_mac80211::tx_ba::Owner::Host);
     assert_eq!(tx.advertised_window(), 64);
-    assert!(!tx.amsdu);
+    assert!(tx.amsdu);
     assert!(ba.receive_amsdu && ba.admit && !ba.delayed_policy);
     assert_eq!(phy.peer().ampdu_exponent, 6);
     assert_eq!(phy.peer().ampdu_density, 4);
     assert_eq!(phy.modes(), [0x31, 0]);
     let encoded = records(phy)?;
+    assert_eq!(record(&encoded, 15)?, &[8, 2, 1, 0]);
     assert_eq!(
         &record(&encoded, 1)?[2..12],
         &[255, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -186,6 +204,7 @@ fn six_ghz_he_eht_intersection_and_truncated_optional_maps() -> Result<(), Error
     extension(&mut ies, 35, &he)?;
     extension(&mut ies, 59, &0x003bu16.to_le_bytes())?;
     let mut eht = [0; 20];
+    eht[0] = 0x80; // The EHT MPDU bits have no meaning on 6 GHz.
     eht[2] = 2; // peer 320 MHz, local 160
     eht[11..14].copy_from_slice(&[0x43, 0x32, 0x21]);
     eht[14..17].copy_from_slice(&[0x34, 0x23, 0x12]);
@@ -220,6 +239,7 @@ fn six_ghz_he_eht_intersection_and_truncated_optional_maps() -> Result<(), Error
     let encoded = records(phy)?;
     assert_eq!(&record(&encoded, 0x19)?[18..22], &[0xfa, 0xff, 0xf5, 0xff]);
     assert_eq!(&record(&encoded, 0x17)?[..2], &[0x3b, 0]);
+    assert_eq!(record(&encoded, 15)?, &[8, 0, 1, 0]);
     assert_eq!(record(&encoded, 10)?, &[0; 12]);
     let eht = record(&encoded, 0x22)?;
     assert_eq!(eht[4] & 2, 0);
