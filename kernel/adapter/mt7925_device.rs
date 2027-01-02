@@ -1392,10 +1392,9 @@ where
         Ok((receipt, inventory))
     }
 
-    /// Finish an acknowledged single-link station withdrawal without
-    /// ever freeing the old wire ID. Only the original idle interface and
-    /// its existing broadcast owner will be reopened. All station data,
-    /// management TX and tracked status use the withdrawn peer WCID.
+    /// Finish an acknowledged single-link station withdrawal. After peer
+    /// and BSS cleanup and a join of both RX streams and the MCU mailbox,
+    /// retain the WCID's TX status pool for this interface's next rotation.
     #[inline(never)]
     pub(crate) fn retire_single_client(
         &mut self,
@@ -1432,7 +1431,8 @@ where
         }
         let result = (|| {
             self.association.detach(link.binding.station)?;
-            self.stations.retire_peer_wcid(receipt, link.binding.station)?;
+            self.stations
+                .retire_drained_client(receipt, link.binding.station)?;
             self.association.retire_peer(origin, peer)?;
             self.program_disconnected_client(origin).map(Some)
         })();

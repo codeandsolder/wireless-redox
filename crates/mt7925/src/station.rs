@@ -344,6 +344,10 @@ pub struct Registry {
     // Peer WCIDs whose old wire reports may still arrive. The status
     // service keeps their closed pools until this entire epoch retires.
     retired_wcids: u16,
+    // Closed status pools stay with their WCIDs. Only a later association
+    // on the same single-link interface may inherit a drained client's pool.
+    drained_clients: [Option<NonZeroU64>; PEER_END as usize],
+    next_client: u16,
     records: [Option<Record>; STATION_COUNT],
     tx_bss: [Option<crate::control::TxBss>; BSS_COUNT as usize],
     initial_client: [Option<crate::control::InitialClient>; BSS_COUNT as usize],
@@ -357,6 +361,8 @@ impl Registry {
             epoch,
             serial: 0,
             retired_wcids: 0,
+            drained_clients: [None; PEER_END as usize],
+            next_client: GLOBAL + 1,
             records: [None; STATION_COUNT],
             tx_bss: [None; BSS_COUNT as usize],
             initial_client: [None; BSS_COUNT as usize],
@@ -536,12 +542,48 @@ impl Registry {
         ) {
             return Err(Error::Duplicate);
         }
-        self.reserve_dynamic(Kind::Peer {
+        let kind = Kind::Peer {
             interface,
             peer,
             link,
             lifetime,
-        })
+        };
+        match self.reserve_dynamic(kind) {
+            Err(Error::Full) => self.reserve_drained_client(interface, kind),
+            result => result,
+        }
+    }
+
+    fn reserve_drained_client(&mut self, interface: Station, kind: Kind) -> Result<Station, Error> {
+        use crate::control::{BssState, Connection};
+        if !self.record_ref(interface)?.bss_profile_ref().is_some_and(|profile| {
+            profile.connection == Connection::InfrastructureStation
+                && profile.state == BssState::Disconnected
+        }) || self.records_ref().any(|r| matches!(r.kind, Kind::Peer { .. }))
+        {
+            return Err(Error::Full);
+        }
+        // Prefer unused wire slots, then cycle across every drained slot.
+        // Quarantined PIDs remain excluded even after a complete rotation.
+        let wlan = (self.next_client..PEER_END)
+            .chain(GLOBAL + 1..self.next_client)
+            .find(|&index| {
+                self.drained_clients[usize::from(index)] == Some(interface.incarnation)
+                    && self.records[usize::from(index)].is_none()
+            })
+            .ok_or(Error::Full)?;
+        let station = self.reserve(wlan, kind)?;
+        self.next_client = if wlan + 1 == PEER_END { GLOBAL + 1 } else { wlan + 1 };
+        Ok(station)
+    }
+
+    /// Does activation have to inherit the existing closed TX status pool?
+    #[must_use = "preserve outstanding wire reports on a recycled client WCID"]
+    pub fn inherits_client_pool(&self, station: Station) -> bool {
+        let Ok(Record { kind: Kind::Peer { interface, .. }, .. }) = self.record_ref(station) else {
+            return false;
+        };
+        self.drained_clients[usize::from(station.wlan)] == Some(interface.incarnation)
     }
 
     /// Look up the exact original station even if admission is closed.
@@ -783,8 +825,8 @@ impl Registry {
     }
 
     /// Reserve restoration of the original disconnected client BASIC.
-    /// Each peer WCID must have been fenced and released or permanently
-    /// reserved for this device epoch. The caller must join the retained
+    /// Each peer must have been fenced and released or retired with its
+    /// original status pool still closed. The caller must join the retained
     /// BSS/link producers while the interface and its BMC remain closed.
     ///
     /// # Errors
@@ -1649,7 +1691,37 @@ impl Registry {
         self.check_removed_peer_member(receipt, station)?;
         self.check_release(station)?;
         self.retired_wcids |= 1 << station.wlan;
+        self.drained_clients[usize::from(station.wlan)] = None;
         self.records[usize::from(station.wlan)] = None;
+        Ok(())
+    }
+
+    /// Retire an inactive single-link client's WCID into its interface's
+    /// rotation. The caller must observe firmware, WTBL and PLE removal,
+    /// join the host RX prefixes and mailbox, and preserve the closed
+    /// status pool until the next activation or device teardown.
+    ///
+    /// # Errors
+    /// Wrong BSS mode, owner or peer, incomplete removal, or stale identity.
+    pub fn retire_drained_client(
+        &mut self,
+        receipt: RemovedPeer,
+        station: Station,
+    ) -> Result<(), Error> {
+        use crate::control::{BssMode, BssState, Connection};
+        let owner = self.record_ref(receipt.origin)?;
+        let profile = owner.bss_profile_ref().ok_or(Error::Phase)?;
+        let bss = self.tx_bss_ref(receipt.origin)?.ok_or(Error::Phase)?;
+        if owner.phase != Phase::Reconfigured
+            || profile.state != BssState::Inactive
+            || profile.connection != Connection::InfrastructureStation
+            || bss.basic_station() != station
+            || !bss.membership.is_some_and(|membership| membership.mode == BssMode::Single)
+        {
+            return Err(Error::Phase);
+        }
+        self.retire_peer_wcid(receipt, station)?;
+        self.drained_clients[usize::from(station.wlan)] = Some(receipt.origin.incarnation);
         Ok(())
     }
 

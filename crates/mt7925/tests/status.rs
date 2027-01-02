@@ -444,6 +444,38 @@ fn quiesced_reopen_retains_pid_quarantine() -> Result<(), Error> {
 }
 
 #[test]
+fn recycled_client_accepts_late_reports_without_completing_the_successor() -> Result<(), Error> {
+    let first = station(2, 1, 3)?;
+    let next = station(2, 1, 4)?;
+    let mut pool = pool::<2>(first)?;
+    let old = pool.reserve(ReportFormat::Packet)?;
+    pool.publish(old)?;
+    pool.close();
+    assert_eq!(pool.reassign_client(next), Err(Error::Busy));
+    pool.retire(old, 19, 0).map_err(|failure| failure.reason)?;
+    assert_eq!(pool.reassign_client(next), Err(Error::Busy));
+    let lost = pool.expire_one(status::TIMEOUT_MS).ok_or(Error::State)?;
+    assert_eq!(*lost.owner(), 19);
+    for wrong in [first, station(2, 1, 2)?, station(2, 2, 4)?, station(1, 1, 4)?] {
+        assert_eq!(pool.reassign_client(wrong), Err(Error::WrongStation));
+    }
+    pool.reassign_client(next)?;
+    let current = pool.reserve(ReportFormat::Packet)?;
+    assert_ne!(current.pid(), old.pid());
+    pool.publish(current)?;
+    assert_eq!(pool.reserve(ReportFormat::Packet), Err(Error::Full));
+    assert_eq!(
+        pool.report(first.epoch, wire(old, false), status::TIMEOUT_MS + 1),
+        Observation::Late
+    );
+    assert_eq!(pool.available(), 1);
+    assert_eq!(pool.pressure().live, 1);
+    assert_eq!(pool.station(), next);
+    assert!(pool.publish(old).is_err());
+    Ok(())
+}
+
+#[test]
 fn ordinary_samples_preserve_mandatory_capacity_and_quarantine_only_one_pid() -> Result<(), Error> {
     let key = station(2, 1, 1)?;
     let mut pool = pool::<3>(key)?;
