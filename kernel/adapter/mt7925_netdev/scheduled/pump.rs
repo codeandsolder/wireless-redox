@@ -558,7 +558,12 @@ where
     /// spans mapping, and the original private reservation is retained on
     /// failure until its scheduler cancellation succeeds.
     #[inline(never)]
-    fn step(&self, live: &Live<'_, P>, ac: Ac, slot: &mut Slot) -> Pass {
+    fn step(
+        &self,
+        live: &Live<'_, P>,
+        categories: &mut impl Iterator<Item = Ac>,
+        slot: &mut Slot,
+    ) -> Pass {
         let pick = self.core.live(self.id, |frontend, registry| {
             let Ok(owner) = (self.project)(frontend) else {
                 return Pick::Fault;
@@ -566,7 +571,19 @@ where
             if owner.epoch() != self.port.epoch() {
                 return Pick::Fault;
             }
-            owner.select(registry, ac, Clock::now(), slot)
+            // Check each category at most once under the same Core guard.
+            // A successful pick advances the cursor, so a busy queue does
+            // not push later categories behind the rest of the batch.
+            let now = Clock::now();
+            let mut empty = Pick::Blocked;
+            for ac in categories.take(Ac::ALL.len()) {
+                match owner.select(registry, ac, now, slot) {
+                    Pick::Blocked => {}
+                    Pick::Retry => empty = Pick::Retry,
+                    selected => return selected,
+                }
+            }
+            empty
         });
         match pick {
             Ok(Pick::Ready) => {}
@@ -687,31 +704,20 @@ where
         let limit = capacity.min(self.budget.get());
         let mut staged = 0;
         let mut attempts = 0;
+        let mut categories = Ac::ALL.into_iter().cycle();
         let mut retry = false;
         while attempts < self.budget.get() && staged < limit {
-            let mut progress = false;
-            for ac in Ac::ALL {
-                if attempts == self.budget.get() || staged == limit {
+            match self.step(live, &mut categories, slot) {
+                Pass::Fault => return Pass::Fault,
+                Pass::Staged => staged += 1,
+                Pass::Progress => {}
+                Pass::Retry => {
+                    retry = true;
                     break;
                 }
-                match self.step(live, ac, slot) {
-                    Pass::Fault => return Pass::Fault,
-                    Pass::Staged => {
-                        staged += 1;
-                        attempts += 1;
-                        progress = true;
-                    }
-                    Pass::Progress => {
-                        attempts += 1;
-                        progress = true;
-                    }
-                    Pass::Retry => retry = true,
-                    Pass::Idle => {}
-                }
+                Pass::Idle => break,
             }
-            if !progress {
-                break;
-            }
+            attempts += 1;
         }
         if staged != 0 {
             return self.publish(live, staged, receipts);
