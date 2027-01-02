@@ -556,10 +556,16 @@ impl Registry {
 
     fn reserve_drained_client(&mut self, interface: Station, kind: Kind) -> Result<Station, Error> {
         use crate::control::{BssState, Connection};
-        if !self.record_ref(interface)?.bss_profile_ref().is_some_and(|profile| {
-            profile.connection == Connection::InfrastructureStation
-                && profile.state == BssState::Disconnected
-        }) || self.records_ref().any(|r| matches!(r.kind, Kind::Peer { .. }))
+        if !self
+            .record_ref(interface)?
+            .bss_profile_ref()
+            .is_some_and(|profile| {
+                profile.connection == Connection::InfrastructureStation
+                    && profile.state == BssState::Disconnected
+            })
+            || self
+                .records_ref()
+                .any(|r| matches!(r.kind, Kind::Peer { .. }))
         {
             return Err(Error::Full);
         }
@@ -573,14 +579,22 @@ impl Registry {
             })
             .ok_or(Error::Full)?;
         let station = self.reserve(wlan, kind)?;
-        self.next_client = if wlan + 1 == PEER_END { GLOBAL + 1 } else { wlan + 1 };
+        self.next_client = if wlan + 1 == PEER_END {
+            GLOBAL + 1
+        } else {
+            wlan + 1
+        };
         Ok(station)
     }
 
     /// Does activation have to inherit the existing closed TX status pool?
     #[must_use = "preserve outstanding wire reports on a recycled client WCID"]
     pub fn inherits_client_pool(&self, station: Station) -> bool {
-        let Ok(Record { kind: Kind::Peer { interface, .. }, .. }) = self.record_ref(station) else {
+        let Ok(Record {
+            kind: Kind::Peer { interface, .. },
+            ..
+        }) = self.record_ref(station)
+        else {
             return false;
         };
         self.drained_clients[usize::from(station.wlan)] == Some(interface.incarnation)
@@ -1716,7 +1730,9 @@ impl Registry {
             || profile.state != BssState::Inactive
             || profile.connection != Connection::InfrastructureStation
             || bss.basic_station() != station
-            || !bss.membership.is_some_and(|membership| membership.mode == BssMode::Single)
+            || !bss
+                .membership
+                .is_some_and(|membership| membership.mode == BssMode::Single)
         {
             return Err(Error::Phase);
         }

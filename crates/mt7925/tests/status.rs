@@ -456,7 +456,12 @@ fn recycled_client_accepts_late_reports_without_completing_the_successor() -> Re
     assert_eq!(pool.reassign_client(next), Err(Error::Busy));
     let lost = pool.expire_one(status::TIMEOUT_MS).ok_or(Error::State)?;
     assert_eq!(*lost.owner(), 19);
-    for wrong in [first, station(2, 1, 2)?, station(2, 2, 4)?, station(1, 1, 4)?] {
+    for wrong in [
+        first,
+        station(2, 1, 2)?,
+        station(2, 2, 4)?,
+        station(1, 1, 4)?,
+    ] {
         assert_eq!(pool.reassign_client(wrong), Err(Error::WrongStation));
     }
     pool.reassign_client(next)?;

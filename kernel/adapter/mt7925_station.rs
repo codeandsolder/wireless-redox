@@ -685,9 +685,10 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         registry.check_activation(station)?;
         let phase = registry.record(station)?.phase;
         let result = match phase {
-            Phase::Prepared if registry.inherits_client_pool(station) => {
-                self.status.reassign_client(station).map_err(Failure::Status)
-            }
+            Phase::Prepared if registry.inherits_client_pool(station) => self
+                .status
+                .reassign_client(station)
+                .map_err(Failure::Status),
             Phase::Prepared => self.status.register(station).map_err(Failure::Kernel),
             Phase::Reconfigured => self.status.reopen_station(station).map_err(Failure::Status),
             _ => return Err(station::Error::Phase.into()),
@@ -748,7 +749,9 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
         self.status.quiesced(station)?;
-        self.registry.lock().retire_drained_client(receipt, station)?;
+        self.registry
+            .lock()
+            .retire_drained_client(receipt, station)?;
         Ok(())
     }
 
