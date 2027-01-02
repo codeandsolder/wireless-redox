@@ -862,9 +862,9 @@ mod native_scan {
         request: rf::Request,
         wmm: Option<rf::Wmm>,
     ) -> Test {
+        let dfs_slots = || vec![rf::DfsSlot::empty(); policy.channels.len()];
         let history = radio_fixture::check(
-            rf::History::fresh(NonZeroU64::MIN, 0, [rf::DfsSlot::empty(); 1])
-                .map_err(|(error, _)| error),
+            rf::History::fresh(NonZeroU64::MIN, 0, dfs_slots()).map_err(|(error, _)| error),
         )?;
         let mut authority = radio_fixture::check(
             rf::Authority::start(
@@ -883,34 +883,37 @@ mod native_scan {
         assert_eq!(grant.admission.wmm, wmm);
         radio_fixture::check(authority.owner().release_after_drain(grant.ticket, None, 2))?;
 
-        // A prior unresolved NOP still wins even under current non-DFS rules.
-        let history = radio_fixture::check(
-            rf::History::recover_unknown(
-                NonZeroU64::MIN,
-                rf::InstallationId::new([1; 16]).ok_or("installation")?,
-                0,
-                1_800_000,
-                [rf::DfsSlot::empty(); 1],
-                &[request.channel.primary()],
-            )
-            .map_err(|(error, _)| error),
-        )?;
-        let mut authority = radio_fixture::check(
-            rf::Authority::start(
-                rf::Resources {
-                    history,
-                    policy,
-                    grants: [rf::GrantSlot::empty(); 1],
-                    networks: [],
-                },
-                0,
-            )
-            .map_err(|(error, _)| error),
-        )?;
-        assert!(matches!(
-            authority.owner().request(request, 1),
-            Err(rf::Error::Dfs)
-        ));
+        // A possible prior NOP on any single component, including a secondary,
+        // blocks the entire grant even under current non-DFS rules.
+        for row in policy.channels {
+            let history = radio_fixture::check(
+                rf::History::recover_unknown(
+                    NonZeroU64::MIN,
+                    rf::InstallationId::new([1; 16]).ok_or("installation")?,
+                    0,
+                    1_800_000,
+                    dfs_slots(),
+                    &[row.channel],
+                )
+                .map_err(|(error, _)| error),
+            )?;
+            let mut authority = radio_fixture::check(
+                rf::Authority::start(
+                    rf::Resources {
+                        history,
+                        policy,
+                        grants: [rf::GrantSlot::empty(); 1],
+                        networks: [],
+                    },
+                    0,
+                )
+                .map_err(|(error, _)| error),
+            )?;
+            assert!(matches!(
+                authority.owner().request(request, 1),
+                Err(rf::Error::Dfs)
+            ));
+        }
         Ok(())
     }
 
