@@ -597,6 +597,16 @@ impl Account {
                 return Err(Error::from_errno(dispatch::Error::UNSUPPORTED.linux()));
             }
         };
+        // Firmware may coalesce data only on a TID whose live agreement
+        // allows A-MSDU. TX status requests still clear the TXD bit.
+        let flags = match publication.mac().aggregation() {
+            wireless_mac80211::tx_ba::TxDisposition::Aggregate(_, agreement)
+                if agreement.amsdu && !policy.flags.has(Flags::NO_ACK) =>
+            {
+                policy.flags.with(Flags::AMSDU)
+            }
+            _ => policy.flags,
+        };
         let report = if publication.mac().status_requested() {
             ReportPolicy::Required
         } else if !publication.route().control() && !policy.flags.has(Flags::NO_ACK) {
@@ -613,7 +623,7 @@ impl Account {
             pid: 1,
             report_format: wireless_mt7925::mac_txs::ReportFormat::Packet,
             protection,
-            flags: policy.flags,
+            flags,
             timing: Timing::Normal,
         };
         Ok((request, key, report))

@@ -2,7 +2,7 @@
 //! Convert the selected AP's capability IEs and the boot-derived local
 //! station profile into Connac3 peer records. The AP's directional MCS
 //! maps are intersected with the opposite local direction.
-use super::{Eht, Error, He, PeerPhy, Sta, Vht};
+use super::{Eht, Error, He, MpduSize, PeerPhy, Sta, Vht};
 use crate::profile::{BandProfile, Width};
 mod offer;
 use offer::LocalPhy;
@@ -536,7 +536,7 @@ impl InitialPhy {
 
     /// Originator limits for the negotiated PHY. MT7925 packs MPDUs in
     /// firmware after the host negotiates and programs a BA agreement.
-    /// Keep A-MSDU off until a peer-specific size is programmed as well.
+    /// Only offer A-MSDU when the station record includes a size limit.
     #[must_use = "only negotiate aggregation with a capable QoS peer"]
     pub fn transmit_ba(&self) -> Option<wireless_mac80211::tx_ba::Capabilities> {
         use wireless_mac80211::tx_ba::{Capabilities, Owner};
@@ -546,9 +546,27 @@ impl InitialPhy {
             mode: mode?,
             max_subframes,
             strict: true,
-            amsdu: false,
+            amsdu: self.amsdu_size().is_some(),
             encoding: wireless_ieee80211::block_ack::Encoding::Normal,
         })
+    }
+
+    // The limit moves between capability elements by band. The firmware
+    // uses the VHT size classes even for HT's 3839/7935-byte A-MSDU limits.
+    fn amsdu_size(&self) -> Option<MpduSize> {
+        let class = match (self.peer.band, &self.eht, &self.vht) {
+            (Band::Ghz2, Some(eht), _) => eht.mac[0] >> 6,
+            (Band::Ghz6, ..) => ((self.six? >> 6) & 3) as u8,
+            (Band::Ghz5, _, Some(vht)) => (vht.capability & 3) as u8,
+            (Band::Ghz2 | Band::Ghz5, ..) => u8::from(self.ht?.0 & 0x0800 != 0),
+            _ => return None,
+        };
+        match class {
+            0 => Some(MpduSize::Bytes3895),
+            1 => Some(MpduSize::Bytes7991),
+            2 => Some(MpduSize::Bytes11454),
+            _ => None,
+        }
     }
 
     const fn aggregation(
@@ -582,6 +600,9 @@ impl InitialPhy {
         }
         if let Some(vht) = self.vht.or_else(|| self.six.map(|_| Vht::default())) {
             sta.vht(vht)?;
+        }
+        if let Some(size) = self.amsdu_size() {
+            sta.amsdu(Some(size))?;
         }
         if let Some(he) = self.he {
             sta.he(he)?;
