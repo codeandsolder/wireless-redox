@@ -1305,7 +1305,7 @@ unsafe impl Host for Wyse {
             statuses: const { NonZeroUsize::new(128).unwrap() },
             rf_grants: const { NonZeroUsize::new(32).unwrap() },
             rf_networks: const { NonZeroUsize::new(1).unwrap() },
-            pump_budget: const { NonZeroUsize::new(32).unwrap() },
+            pump_budget: const { NonZeroUsize::new(64).unwrap() },
         };
         let installation = self.installation.take().ok_or(ENODEV)?;
         let station = installation.reference;
