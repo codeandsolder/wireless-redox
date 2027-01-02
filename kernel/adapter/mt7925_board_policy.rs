@@ -96,8 +96,9 @@ pub(crate) fn load(pdev: &pci::Device<Core>) -> Result<Installation<Ranges>> {
         pr_err!("MT7925 installation record outside validity or invalid\n");
         EINVAL
     })?;
-    if installation.reference.is_some() {
-        pr_info!("MT7925 stock power reference parsed for 2412 MHz HE20\n");
+    if let Some(reference) = installation.reference {
+        let mhz = reference.primary().frequency_khz().ok_or(EINVAL)? / 1_000;
+        pr_info!("MT7925 stock power reference parsed for {} MHz HE20\n", mhz);
     } else {
         pr_info!(
             "MT7925 installation record accepted: {} spectral ranges\n",

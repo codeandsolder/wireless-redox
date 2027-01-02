@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Stock firmware power control at 2412 MHz for a single installed MT7925.
+//! Stock firmware power control on one HE20 primary for a single installed MT7925.
 //!
 //! The connected HE20 station's `TXPOWER_ALL_RATE_POWER_INFO` response
 //! supplies the additional SKU caps in signed half-dBm.
@@ -16,43 +16,53 @@ use crate::{
 
 use super::Error;
 
-pub(super) const START: u32 = 2_402_000;
-pub(super) const END: u32 = 2_422_000;
-pub(crate) const PRIMARY: Channel = Channel {
-    band: Band::Ghz2,
-    number: 1,
-};
-pub(crate) const CEILING: i8 = 26;
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Calibration {
+    primary: Channel,
+    pub(crate) reg_power_dbm: i32,
+    pub(crate) ceiling: i8,
+    pub(crate) rates: Rates,
+}
 
-// Do not extend the reference to unobserved RU sizes or wider channels.
+// Do not extend a reference to unobserved RU sizes or wider channels.
 // The firmware's own CLC, SAR and rate backoffs still apply.
-pub(crate) static RATES: Rates = {
-    let mut rates = Rates::uniform(-127);
-    rates.cck = [22; 4];
-    rates.ofdm = [26; 8];
-    rates.mcs[0] = [26; 10];
-    rates.he[0] = [13; 12];
-    rates.he[1] = [19; 12];
-    rates.he[2] = [25; 12];
-    rates.he[3] = [26; 12];
-    rates
+static CHANNEL_1: Calibration = Calibration {
+    primary: Channel {
+        band: Band::Ghz2,
+        number: 1,
+    },
+    reg_power_dbm: 20,
+    ceiling: 26,
+    rates: {
+        let mut rates = Rates::uniform(-127);
+        rates.cck = [22; 4];
+        rates.ofdm = [26; 8];
+        rates.mcs[0] = [26; 10];
+        rates.he[0] = [13; 12];
+        rates.he[1] = [19; 12];
+        rates.he[2] = [25; 12];
+        rates.he[3] = [26; 12];
+        rates
+    },
 };
 
 /// Privately provisioned reference for one radio's permanent address.
 /// Only the complete stock record can select this profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Reference([u8; 6]);
+pub struct Reference {
+    address: [u8; 6],
+    pub(crate) calibration: &'static Calibration,
+}
 
 impl Reference {
     pub(super) fn parse(line: &str, powers: &str) -> Result<Self, Error> {
-        let address = line
-            .strip_prefix("2412 HE20 3 3 ")
-            .ok_or(Error::Installation)?;
+        let (frequency, address) = line.split_once(" HE20 3 3 ").ok_or(Error::Installation)?;
         // Minimum across each supported row, in CCK, OFDM, HT20, VHT20,
         // HE26, HE52, HE106, HE242 order. Reject a different calibration.
-        if powers != "22 26 26 26 13 19 25 26" {
-            return Err(Error::Installation);
-        }
+        let calibration = match (frequency, powers) {
+            ("2412", "22 26 26 26 13 19 25 26") => &CHANNEL_1,
+            _ => return Err(Error::Installation),
+        };
         let mut mac = [0; 6];
         let mut fields = address.split(':');
         for byte in &mut mac {
@@ -65,28 +75,42 @@ impl Reference {
         if fields.next().is_some() || mac[0] & 1 != 0 || mac == [0; 6] {
             return Err(Error::Installation);
         }
-        Ok(Self(mac))
+        Ok(Self {
+            address: mac,
+            calibration,
+        })
+    }
+
+    /// The sole primary on which this installation can act as a client.
+    #[must_use = "use the channel of the matched power table"]
+    pub const fn primary(self) -> Channel {
+        self.calibration.primary
+    }
+
+    pub(super) fn span(self) -> Option<(u32, u32, i8)> {
+        let center = self.primary().frequency_khz()?;
+        Some((center - 10_000, center + 10_000, self.calibration.ceiling))
     }
 
     pub(super) fn matches(self, caps: Capabilities) -> bool {
-        caps.mac == Some(self.0) && caps.phy.antenna_mask() == 3 && caps.phy.supports_he()
+        caps.mac == Some(self.address) && caps.phy.antenna_mask() == 3 && caps.phy.supports_he()
     }
-}
 
-pub(crate) fn matches_band(band: BandProfile) -> bool {
-    band.band() == Band::Ghz2
-        && band.width() == Width::Mhz20
-        && band.modes().contains(Mode::He)
-        && !band.modes().contains(Mode::Eht)
-}
+    pub(crate) fn matches_band(self, band: BandProfile) -> bool {
+        band.band() == self.primary().band
+            && band.width() == Width::Mhz20
+            && band.modes().contains(Mode::He)
+            && !band.modes().contains(Mode::Eht)
+    }
 
-pub(super) fn power(definition: rf::ChannelDef) -> Option<rf::PowerEvidence> {
-    (definition.primary() == PRIMARY
-        && matches!(definition.width(), rf::Width::Mhz20 | rf::Width::Legacy20))
-    .then_some(rf::PowerEvidence::Calibrated {
-        // The intersection of the PL kernel and self-managed firmware
-        // rules. The 6 dBi field is the firmware's regulatory setting.
-        reference_mbm: 2000,
-        antenna_setting_mbi: 600,
-    })
+    pub(super) fn power(self, definition: rf::ChannelDef) -> Option<rf::PowerEvidence> {
+        (definition.primary() == self.primary()
+            && matches!(definition.width(), rf::Width::Mhz20 | rf::Width::Legacy20))
+        .then_some(rf::PowerEvidence::Calibrated {
+            // The intersection of the PL kernel and self-managed firmware
+            // rules. The 6 dBi field is the firmware's regulatory setting.
+            reference_mbm: self.calibration.reg_power_dbm * 100,
+            antenna_setting_mbi: 600,
+        })
+    }
 }

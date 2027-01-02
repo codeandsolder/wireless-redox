@@ -528,9 +528,11 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
                 .map(|range| range.power.ceiling())
                 .max()
                 .unwrap_or(-126);
-            let ceiling = if self.stock_client() && band == Band::Ghz2 {
+            let ceiling = if let Some(reference) = self.installation.reference
+                && reference.primary().band == band
+            {
                 limit.width = Width::Mhz20;
-                stock::CEILING
+                reference.calibration.ceiling
             } else {
                 ceiling
             };
@@ -574,7 +576,7 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
     #[must_use = "missing installation evidence means receive-only"]
     pub fn limit(&self, channel: Channel) -> Option<Program<'static>> {
         if let Some(reference) = self.installation.reference {
-            return (channel == stock::PRIMARY).then_some(Program::Stock(reference));
+            return (channel == reference.primary()).then_some(Program::Stock(reference));
         }
         let freq = channel.frequency_khz()?;
         self.span_power(freq.checked_sub(10_000)?, freq.checked_add(10_000)?)
@@ -586,8 +588,8 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
     /// including every subchannel. No unmeasured PSD spreading credit.
     #[must_use = "use actual installation evidence for every TX grant"]
     pub fn power(&self, definition: rf::ChannelDef) -> Option<rf::PowerEvidence> {
-        if self.stock_client() {
-            return stock::power(definition);
+        if let Some(reference) = self.installation.reference {
+            return reference.power(definition);
         }
         let mut power: Option<Power> = None;
         for sub in definition.subchannels() {
@@ -608,6 +610,11 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
     /// each overlapping restriction still applies to every subchannel.
     pub fn board_rules(&self) -> impl Iterator<Item = rf::Rule> + '_ {
         SPECTRUM.into_iter().flat_map(move |(band, start, end)| {
+            let stock = self
+                .installation
+                .reference
+                .filter(|reference| reference.primary().band == band)
+                .and_then(stock::Reference::span);
             let mut cursor = start;
             let mut ranges = self
                 .installation
@@ -634,19 +641,16 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
                     .iter()
                     .chain(&FIRMWARE_PL)
                     .flat_map(|rule| [rule.start_khz, rule.end_khz])
+                    .chain(stock.into_iter().flat_map(|(lo, hi, _)| [lo, hi]))
                     .filter(|&edge| cursor < edge && edge < next)
                     .min()
                     .unwrap_or(next);
-                let stock = self.stock_client() && band == Band::Ghz2;
-                let edge = if stock && cursor < stock::END {
-                    edge.min(stock::END)
-                } else {
-                    edge
-                };
                 let mut result = board_rule(band, cursor, edge, power);
-                if stock && cursor == stock::START && edge == stock::END {
+                if let Some((lo, hi, ceiling)) = stock
+                    && (cursor, edge) == (lo, hi)
+                {
                     result.restrictions = NO_IR;
-                    result.limits.conducted_mbm = Some(i32::from(stock::CEILING) * 50);
+                    result.limits.conducted_mbm = Some(i32::from(ceiling) * 50);
                 }
                 cursor = edge;
                 Some(result)
@@ -676,10 +680,10 @@ impl<R: AsRef<[PowerRange]>> Board<R> {
         {
             return Err(Error::Output);
         }
-        if self.stock_client()
+        if let Some(reference) = self.installation.reference
             && (profile.antenna_mask() != 3
                 || profile.streams() != 2
-                || !profile.bands().any(stock::matches_band))
+                || !profile.bands().any(|band| reference.matches_band(band)))
         {
             return Err(Error::Installation);
         }
