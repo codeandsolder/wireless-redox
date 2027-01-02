@@ -31,7 +31,7 @@ use crate::{
 type Plan = scan::Plan<RequestBuffer, Arena<u32>>;
 type Lane = scan::Runtime<RequestBuffer, Arena<u32>, Arena<scan::Slot>>;
 /// The existing kernel-owned frame allocation; no second frame copy.
-pub(crate) struct FrameOwner(KVVec<u8>);
+pub(crate) struct FrameOwner(pub(super) KVVec<u8>);
 impl AsRef<[u8]> for FrameOwner {
     fn as_ref(&self) -> &[u8] {
         self.0.as_slice()

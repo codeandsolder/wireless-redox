@@ -100,6 +100,54 @@ fn shared_beacon_selection_and_dump_scale_linearly() -> TestResult {
 }
 
 #[test]
+fn live_beacon_keeps_the_held_network_selectable_after_the_scan_expires() -> TestResult {
+    let [wiphy, _] = wiphys()?;
+    let mut cache = cache(wiphy, 2)?;
+    let scan = frame(PEER, Some(b"ess"), true, 1)?;
+    let id = checked(cache.inform(scan, meta(1, FREQ)))?.id;
+    let hold = checked(cache.hold(id, 1))?;
+    let seen = bss::MAX_AGE_MS + 10;
+    let beacon = frame(PEER, Some(b"ess"), false, 2)?;
+    let update = checked(cache.inform_held(id, beacon.clone(), meta(seen, FREQ)))?;
+    assert_eq!(update.id, id);
+    checked(cache.release(hold))?;
+    let held_again = checked(cache.hold(id, seen + 1))?;
+    let view = cache
+        .view(id, seen + 1)
+        .ok_or("lost BSS after disconnect")?;
+    assert_eq!(view.latest().metadata.seen_ms, seen);
+    assert_eq!(view.preferred.metadata.seen_ms, 1);
+    checked(cache.release(held_again))?;
+    assert!(cache.inform_held(id, beacon, meta(seen + 2, FREQ)).is_err());
+    assert!(cache.hold(id, seen + bss::MAX_AGE_MS + 1).is_err());
+    Ok(())
+}
+
+#[test]
+fn associated_advertisements_cannot_refresh_another_network() -> TestResult {
+    let [wiphy, _] = wiphys()?;
+    let mut cache = cache(wiphy, 2)?;
+    let id = checked(cache.inform(frame(PEER, Some(b"ess"), false, 5)?, meta(5, FREQ)))?.id;
+    let hold = checked(cache.hold(id, 5))?;
+    for (peer, ssid, frequency, seen) in [
+        (OTHER, b"ess", FREQ, 6),
+        (PEER, b"two", FREQ, 6),
+        (PEER, b"ess", FREQ + 5_000, 6),
+        (PEER, b"ess", FREQ, 4),
+    ] {
+        let bytes = frame(peer, Some(ssid), false, seen)?;
+        assert!(cache.inform_held(id, bytes, meta(seen, frequency)).is_err());
+    }
+    assert_eq!(
+        cache.view(id, 6).ok_or("lost original")?.metadata.seen_ms,
+        5
+    );
+    assert!(cache.next(Some(id), 6).is_none());
+    checked(cache.release(hold))?;
+    Ok(())
+}
+
+#[test]
 fn dump_continues_across_eviction_reuse_visibility_and_foreign_cursor() -> TestResult {
     let [wiphy, foreign] = wiphys()?;
     let mut store = cache(wiphy, 3)?;

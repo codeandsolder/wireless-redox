@@ -137,6 +137,7 @@ struct ManagementData {
     original: Original,
     capture: ManagementCapture,
     seen_ms: u64,
+    boottime_ns: u64,
 }
 
 impl ManagementPacket {
@@ -146,6 +147,10 @@ impl ManagementPacket {
         capture: ManagementCapture,
     ) -> Result<Self> {
         let seen_ms = super::mt7925::monotonic_ms();
+        let boottime_ns = {
+            use kernel::time::{BootTime, ClockSource};
+            BootTime::ktime_get() as u64
+        };
         let slots = Ranges::allocate(frame.owner_count())?;
         let storage = KBox::new_uninit(GFP_KERNEL)?;
         let original = frame
@@ -155,6 +160,7 @@ impl ManagementPacket {
             original,
             capture,
             seen_ms,
+            boottime_ns,
         })))
     }
 
@@ -202,6 +208,10 @@ pub(crate) struct PreparedManagementPacket {
 }
 
 impl PreparedManagementPacket {
+    pub(crate) fn reception(&self) -> (&Metadata, u64) {
+        (self.packet.0.original.metadata(), self.packet.0.boottime_ns)
+    }
+
     pub(crate) fn seen_ms(&self) -> u64 {
         self.packet.0.seen_ms
     }

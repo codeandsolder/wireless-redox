@@ -4,7 +4,7 @@
 //! executes the returned effects outside Core, and joins the exact drain.
 //! No second BSS database or MLME station is allocated here.
 
-use super::{DResult, Device};
+use super::{DResult, Device, scan::FrameOwner};
 use crate::{
     genl::RequestBuffer,
     mt7925_device::{PeerPreparation, PrepareFailure},
@@ -82,6 +82,51 @@ where
     G: Send + 'static,
     S: terminal::Sink,
 {
+    /// Only admitted beacons from the still-associated primary link can
+    /// replace its retained observation. Return all frame storage to the
+    /// caller for disposal after the shared Core lock is released.
+    #[inline(never)]
+    pub(crate) fn refresh_beacon(
+        &mut self,
+        registry: &Registry<'_, I>,
+        routed: &Routed,
+        bytes: KVVec<u8>,
+    ) -> core::result::Result<bss::Update<FrameOwner>, (dispatch::Error, FrameOwner)> {
+        let frame = FrameOwner(bytes);
+        let route = routed.route();
+        let target = (|| {
+            let station = self.data.station_mut(route.interface).ok()?;
+            let binding = station.connection.as_ref()?.binding();
+            let rx = route.binding.rx();
+            let request = station.native.request(rx.connection)?;
+            (station.native.connected()
+                && station.native.current() == Some(rx.connection)
+                && rx.connection == binding.id()
+                && rx.id == request.target.primary()
+                && registry.running(route.interface).ok()? == binding.activation())
+            .then_some(binding.bss())
+        })();
+        let (rx, seen_ms, boot_ns) = routed.reception();
+        let (Some(id), Some(scan), Some(frequency_khz)) =
+            (target, self.scan.as_mut(), rx.channel.frequency_khz())
+        else {
+            return Err((dispatch::Error::STALE, frame));
+        };
+        let power = crate::mt7925_scan::received_power(rx, self.profile.hardware().antenna_mask());
+        let (cache, _) = scan.connection_resources();
+        cache.inform_held(
+            id,
+            frame,
+            bss::Metadata {
+                frequency_khz,
+                seen_ms,
+                boottime_ns: Some(boot_ns),
+                signal_mbm: power.map(|(signal, _)| signal),
+                chain_dbm: power.map_or([None; 8], |(_, chains)| chains),
+            },
+        )
+    }
+
     /// Resolve the original BSS's observed timing and the exact shared
     /// topology before handing a private physical preparation to Port.
     #[inline(never)]

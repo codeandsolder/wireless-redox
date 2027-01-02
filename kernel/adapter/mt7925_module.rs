@@ -643,12 +643,32 @@ impl Destination {
         Ok(())
     }
 
-    /// Handle only recipient-side BA actions here. Other action classes
-    /// retain their independent protocol owners; do not reinterpret
-    /// arbitrary management traffic as a BA request.
+    /// Keep a private copy of the admitted beacon while the BSS is held.
+    #[inline(never)]
+    fn receive_beacon(&self, routed: &Routed) -> DResult<bool> {
+        let bytes = routed.frame().map_err(|_| dispatch::Error::STALE)?;
+        let mut copy = KVVec::with_capacity(bytes.len(), GFP_KERNEL)
+            .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        copy.extend_from_slice(bytes, GFP_KERNEL)
+            .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        // The RX buffers go back to the device. Only the linear beacon
+        // belongs to the BSS cache, and no allocation occurs under Core.
+        let result = self
+            .core
+            .live_owned(self.id, copy, |frontend, registry, bytes| {
+                frontend.0.refresh_beacon(registry, routed, bytes)
+            });
+        Ok(matches!(result, Ok(Ok(_))))
+    }
+
     #[inline(never)]
     fn receive_action(&self, routed: Routed, pending: &mut PendingControl) -> DResult<bool> {
         use wireless_ieee80211::block_ack::Action;
+        if routed.beacon() {
+            return self.receive_beacon(&routed);
+        }
+        // Only recipient-side BA actions belong here. Other action
+        // classes retain their independent protocol owners.
         let block_ack = routed
             .with_frame(|header, body| {
                 header.first().is_some_and(|fc| fc & 0xfc == 0xd0)
@@ -760,10 +780,7 @@ impl Effects for Callbacks {
                                 | dispatch::Error::NO_MEMORY
                         )
                     {
-                        pr_err!(
-                            "MT7925 native BA transition failed: {:?}\n",
-                            error
-                        );
+                        pr_err!("MT7925 native BA transition failed: {:?}\n", error);
                         self.notify(true);
                     }
                 }
