@@ -115,6 +115,7 @@ const fn scan_request<'a>(channels: &'a [Permit], ssids: &'a [&'a [u8]]) -> scan
     scan::Request {
         channels,
         ssids,
+        dwell: scan::Dwell::Firmware,
         filter: Filter::Bssid([0xff; 6]),
         random_mac: None,
         ies: Ies {
@@ -184,6 +185,40 @@ fn scan_wire_inventory_and_filters() -> Result<(), String> {
         check(scan::cancel(2, 7))?,
         [7, 2, 0, 0, 2, 0, 8, 0, 0, 0, 0, 0]
     );
+    Ok(())
+}
+
+#[test]
+fn passive_beacon_dwell_preserves_probe_and_sweep_timing() -> Result<(), String> {
+    let f = Fixture::new()?;
+    let channels = [
+        f.permit(Band::Ghz5, 36, 36, Bandwidth::Mhz20, Usage::Initiate)?,
+        f.permit(Band::Ghz5, 40, 40, Bandwidth::Mhz20, Usage::Listen)?,
+    ];
+    let mut output = [0xa5; 1024];
+    let listen = scan_request(&channels[1..], &[]);
+    let active = scan_request(&channels[..1], &[b""]);
+    let sweep = scan_request(&channels, &[]);
+    for request in [listen, active, sweep] {
+        check(request.encode(&f.radio, 0, 0, 1, &mut output))?;
+        assert_eq!(&output[12..16], &[0; 4]);
+    }
+    let beacon = scan::Request {
+        dwell: scan::Dwell::PassiveBeacon,
+        ..listen
+    };
+    check(beacon.encode(&f.radio, 0, 0, 1, &mut output))?;
+    assert_eq!(&output[8..10], &[0, 0]); // passive, no probes
+    assert_eq!(&output[12..16], &[120, 0, 120, 0]);
+    for mut request in [active, sweep] {
+        request.dwell = scan::Dwell::PassiveBeacon;
+        output.fill(0xa5);
+        assert_eq!(
+            request.encode(&f.radio, 0, 0, 1, &mut output),
+            Err(scan::Error::Geometry)
+        );
+        assert!(output.iter().all(|byte| *byte == 0xa5));
+    }
     Ok(())
 }
 
