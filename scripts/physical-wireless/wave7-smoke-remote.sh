@@ -689,7 +689,7 @@ coldboot_ap_record_kind() {
     header=$(hexdump -v -n 16 -e '1/1 "%02x"' "$file") || return 1
     case "$size:$header" in
         76:573752460[12]*) printf 'integrated\n' ;;
-        84:5737524603022401504c530057370101) printf 'companion\n' ;;
+        84:5737524603022401504c530057370101|84:5737524604032401504c530057370101) printf 'companion\n' ;;
         *) return 1 ;;
     esac
 }
@@ -1534,7 +1534,9 @@ coldboot_ap_waveform() (
     coldboot_rf_manifest . >/dev/null || return 1
     scope=$(coldboot_ap_record_kind "$file") || return 1
     if [ "$scope" = companion ]; then
-        [ "$freq/$country/$mode" = 5180/PL/HE20 ]
+        # The legacy one-shot operator only verifies a 20 MHz channel report.
+        max=$(hexdump -s 5 -n 1 -e '1/1 "%u"' "$file") || return 1
+        [ "$freq/$country/$mode/$max" = 5180/PL/HE20/2 ]
         return
     fi
     case "$country" in [A-Z][A-Z]) ;; *) return 1 ;; esac
