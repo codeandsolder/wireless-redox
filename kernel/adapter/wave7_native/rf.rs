@@ -170,10 +170,14 @@ impl Control {
     fn begin(&mut self, radio: &Published) -> Result<crate::regulatory_control::Input> {
         let domain = self.domain.as_ref().ok_or(ENODEV)?.domain();
         let profile = self.profile;
+        let mut channels = KVVec::new();
+        for row in profile.channels() {
+            channels.push(row, GFP_KERNEL)?;
+        }
         let input = radio.scan_input(
             ScanPolicy {
                 country: Some(profile.country()),
-                channels: &[profile.channel()],
+                channels: &channels,
                 board: rf::Source::constraints(&[profile.rule()]),
                 kernel: rf::HostDomain::Managed(domain.source()),
                 dfs_region: domain.dfs_region(),
@@ -199,15 +203,7 @@ impl Control {
         {
             return Err(Denied::STALE);
         }
-        let channel = self.profile.channel().channel;
-        let def = rf::ChannelDef::new(
-            channel,
-            rf::Width::Mhz20,
-            channel.frequency_khz().ok_or(Denied::INVALID)?,
-            None,
-            0,
-        )
-        .map_err(|_| Denied::INVALID)?;
+        let def = self.profile.operating();
         policy.ap_request(runtime.controller, def, self.profile.ap_phy(), now_ms())?;
         Ok(())
     }
@@ -367,10 +363,9 @@ impl Worker {
 
     #[inline(never)]
     fn install(&self, policy: NativePolicy) -> DResult<()> {
-        if policy.domain().channels().len() != 1
-            || policy.domain().channels()[0].channel != self.profile.channel().channel
-            || policy.domain().channels()[0].radar
-            || policy.domain().channels()[0].passive
+        let installed = policy.domain().channels();
+        if !installed.iter().map(|row| row.channel).eq(self.profile.channels().map(|row| row.channel))
+            || installed.iter().any(|row| row.radar || row.passive)
         {
             return Err(Denied::PERMISSION);
         }

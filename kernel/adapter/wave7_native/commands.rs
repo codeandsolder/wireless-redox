@@ -22,7 +22,7 @@ use wireless_ath12k::ap_control::{Error as ApError, native};
 use wireless_cfg80211::{
     dispatch::{self, Error as Denied, LinkTarget},
     inventory::{Registry, WiphyId, capability::Role},
-    regulatory::{ChannelDef, Phy, Width},
+    regulatory::{ChannelDef, Phy},
     runtime::{
         ap::{Command, Request},
         connection::Decode,
@@ -292,7 +292,6 @@ impl Device {
     ) -> DResult<()> {
         if self.id != Some(target.id().wiphy())
             || target.interface.spec.role != Role::Ap
-            || channel.width() != Width::Mhz20
         {
             return Err(Denied::UNSUPPORTED);
         }
@@ -309,6 +308,9 @@ impl Device {
             .as_deref()
             .ok_or(Denied::PERMISSION)?
             .profile();
+        if !board.allows_ap(channel, board.ap_phy()) {
+            return Err(Denied::PERMISSION);
+        }
         NativePolicy::current_policy(
             self.rf_authority()?.ok_or(Denied::PERMISSION)?,
             &self.controller,
@@ -401,7 +403,7 @@ impl Work {
                 return Err(Denied::PERMISSION);
             }
             waveform
-                .validate_vht(device.profile.bands().find_map(native::companion_vht20))
+                .validate_vht(device.profile.bands().find_map(native::companion_vht))
                 .map_err(|error| rejected(Failure::State(error)))?;
             let now = now_ms();
             let authority = device.rf_authority()?.ok_or(Denied::PERMISSION)?;

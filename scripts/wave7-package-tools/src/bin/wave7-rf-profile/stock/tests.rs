@@ -123,6 +123,48 @@ fn companion_fixture(root: &Path) -> Result<String> {
 }
 
 #[test]
+fn companion_he80_needs_its_own_stock_observation_and_review() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let narrow = companion_fixture(root)?;
+    let wide = narrow
+        .replacen(super::COMPANION_SCHEMA, super::COMPANION_WIDE_SCHEMA, 1)
+        .replacen("20MHz HE20", "80MHz HE80", 1);
+    let evidence = root.join("reference");
+    let review = root.join("review");
+    let output = root.join("record");
+    let write = |stock: &str, schema: &str, phy: &str| -> Result<()> {
+        fs::write(&evidence, stock)?;
+        let request = json!({
+            "schema": schema, "maximum_phy": phy, "controller_dbm": 23,
+            "stock_sha256": format!("{:x}", Sha256::digest(stock)),
+            "installation_environment": "indoor",
+        });
+        fs::write(&review, serde_json::to_vec(&request)?)?;
+        Ok(())
+    };
+    for (stock, schema, phy) in [
+        (narrow.as_str(), super::COMPANION_WIDE_SCHEMA, "HE80"),
+        (wide.as_str(), super::COMPANION_SCHEMA, "HE20"),
+        (wide.as_str(), super::COMPANION_WIDE_SCHEMA, "HE20"),
+        (narrow.as_str(), super::COMPANION_SCHEMA, "HE80"),
+    ] {
+        write(stock, schema, phy)?;
+        assert!(package(&review, &evidence, &output, Some(root)).is_err());
+    }
+    let wrong = wide.replacen("80MHz HE80", "20MHz HE20", 1);
+    write(&wrong, super::COMPANION_WIDE_SCHEMA, "HE80")?;
+    assert!(package(&review, &evidence, &output, Some(root)).is_err());
+    write(&wide, super::COMPANION_WIDE_SCHEMA, "HE80")?;
+    package(&review, &evidence, &output, Some(root))?;
+    let record = fs::read(&output)?;
+    assert_eq!(record.len(), 84);
+    assert_eq!(&record[..16], b"W7RF\x04\x03\x24\x01PL\x53\0W7\x01\x01");
+    assert_eq!(&record[44..76], &Sha256::digest(fs::read(review)?)[..]);
+    Ok(())
+}
+
+#[test]
 fn companion_record_binds_the_original_five_ghz_evidence_and_indoor_review() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

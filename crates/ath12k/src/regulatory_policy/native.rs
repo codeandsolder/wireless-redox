@@ -60,6 +60,54 @@ impl Projection {
         self.ap_power
     }
 
+    /// Combine the HE80 constituent rows of one acknowledged scan program.
+    /// A single primary-channel observation cannot qualify the wider BSS.
+    /// The caller still needs a live admission for the full channel.
+    #[must_use = "reserve the request with the original live RF owner"]
+    pub fn ap_request_from(
+        rows: &[Self],
+        channel: rf::ChannelDef,
+        phy: rf::Phy,
+        expires_ms: u64,
+    ) -> Option<rf::Request> {
+        let primary = rows.iter().find(|row| row.row.channel == channel.primary())?;
+        if channel.width() != rf::Width::Mhz80 {
+            return primary.ap_request(channel, phy, expires_ms);
+        }
+        if channel.primary().band != Band::Ghz5
+            || phy != rf::Phy::He
+            || channel.punctured() != 0
+            || channel.second_khz().is_some()
+            || expires_ms == 0
+        {
+            return None;
+        }
+        let mut power = primary.ap_power?;
+        for component in channel.subchannels() {
+            let mut matching = rows.iter().filter(|row| {
+                row.row.channel.band == Band::Ghz5
+                    && row.row.channel.frequency_khz() == Some(component.center_khz)
+            });
+            let row = matching.next()?;
+            if matching.next().is_some()
+                || row.policy != primary.policy
+                || row.row.modulation < Modulation::He
+                || row.row.passive
+                || row.row.radar
+            {
+                return None;
+            }
+            power = common_power(power, row.ap_power?)?;
+        }
+        Some(rf::Request {
+            channel,
+            operation: rf::Operation::Initiate(primary.policy.power_class(Band::Ghz5)?),
+            phy,
+            power: Some(power),
+            expires_ms,
+        })
+    }
+
     /// Derive a 20 MHz initiating request from this exact projection.
     /// The caller still needs the original common RF authority; no
     /// publication or DFS permission follows from a scan projection.

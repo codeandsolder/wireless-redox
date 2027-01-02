@@ -216,6 +216,11 @@ fn companion_he20_peer_uses_advertised_vht_and_never_negotiates_a_wider_bss() ->
         ..station(&rates)
     };
     let wide = Flags::BW40 | Flags::BW80 | Flags::BW160;
+    let params = check(negotiate(TARGET, context(&radio, 18, streams), input))?;
+    let wide_peer = params.parameters();
+    assert_eq!(wide_peer.phy_mode, 18);
+    assert_ne!(wide_peer.flags.basic & Flags::BW80, 0);
+    assert_eq!(wide_peer.flags.basic & Flags::BW160, 0);
     let params = check(negotiate(TARGET, context(&radio, 16, streams), input))?;
     let a = params.parameters();
     assert_eq!(a.phy_mode, 16);

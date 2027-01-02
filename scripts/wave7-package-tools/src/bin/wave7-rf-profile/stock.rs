@@ -16,6 +16,7 @@ use std::{
 
 pub const SCHEMA: &str = "wave7-ipq5332-stock-v2";
 pub const COMPANION_SCHEMA: &str = "wave7-qcn6432-stock-v3";
+pub const COMPANION_WIDE_SCHEMA: &str = "wave7-qcn6432-stock-v4";
 
 // Firmware names come exclusively from the supported stock image layout.
 // Never use a path supplied in a private observation as an input filename.
@@ -86,7 +87,7 @@ struct Request {
 struct CompanionRequest {
     schema: String,
     stock_sha256: String,
-    maximum_phy: Phy,
+    maximum_phy: String,
     controller_dbm: u8,
     installation_environment: String,
 }
@@ -202,19 +203,21 @@ pub fn encode_companion(
     root: &Path,
 ) -> Result<[u8; COMPANION_RECORD_BYTES]> {
     let request: CompanionRequest = serde_json::from_slice(original)?;
-    if request.schema != COMPANION_SCHEMA
-        || request.maximum_phy != Phy::He
-        || request.installation_environment != "indoor"
-    {
-        return Err("companion needs the fixed indoor HE20 profile".into());
+    if request.installation_environment != "indoor" {
+        return Err("companion requires an indoor installation".into());
     }
+    let (header, waveform) = match (request.schema.as_str(), request.maximum_phy.as_str()) {
+        (COMPANION_SCHEMA, "HE20") => (b"W7RF\x03\x02", "QCN6432 0x53 PL ETSI 5180 20MHz HE20"),
+        (COMPANION_WIDE_SCHEMA, "HE80") => (b"W7RF\x04\x03", "QCN6432 0x53 PL ETSI 5180 80MHz HE80"),
+        _ => return Err("companion review and waveform do not match".into()),
+    };
     let reference = reference(evidence, &request.stock_sha256)?;
     let mut lines = reference.lines();
-    if lines.next() != Some(COMPANION_SCHEMA) {
+    if lines.next() != Some(request.schema.as_str()) {
         return Err("wrong Wave7 observation version".into());
     }
     let key = factory(lines.next().ok_or("missing stock identity")?)?;
-    if lines.next() != Some("QCN6432 0x53 PL ETSI 5180 20MHz HE20") {
+    if lines.next() != Some(waveform) {
         return Err("stock observation does not cover the fixed 5 GHz waveform".into());
     }
     let [reference_dbm, vdev_dbm, antenna_mbi] = numbers(lines.next(), "POWER ")?;
@@ -254,7 +257,8 @@ pub fn encode_companion(
     )?;
     verify_end(lines)?;
     let mut bytes = [0; COMPANION_RECORD_BYTES];
-    bytes[..16].copy_from_slice(b"W7RF\x03\x02\x24\x01PL\x53\0W7\x01\x01");
+    bytes[..6].copy_from_slice(header);
+    bytes[6..16].copy_from_slice(b"\x24\x01PL\x53\0W7\x01\x01");
     bytes[16..28].copy_from_slice(&key);
     // The pinned stock driver programs the mac80211 link request in half-dBm.
     // The independent firmware report above corroborates that active limit.

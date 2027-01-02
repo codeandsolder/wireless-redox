@@ -57,7 +57,7 @@ impl PowerBand {
             Chip::Ipq5332 if channel.primary_mhz >= 2400 && channel.primary_mhz <= 2500 => {
                 Some(Self::Integrated)
             }
-            Chip::Qcn6432 if profile.is_companion_he20() => Some(Self::Companion),
+            Chip::Qcn6432 if profile.is_companion_he() => Some(Self::Companion),
             _ => None,
         }
     }
@@ -184,7 +184,7 @@ impl Transport {
     /// Reserve one stock PDEV setup command for an exact, inactive AP.
     /// The caller must pass the currently admitted, board-qualified VDEV
     /// profile and publish the chain commands and power ceiling before START.
-    /// Companion setup accepts only HE20 on the original 5180 MHz channel.
+    /// Companion setup accepts HE20 and HE80 only on primary 5180 MHz.
     /// The PDEV command has no command-specific firmware response.
     ///
     /// # Errors

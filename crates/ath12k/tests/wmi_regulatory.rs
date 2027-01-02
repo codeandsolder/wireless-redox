@@ -765,7 +765,7 @@ mod native_scan {
         radio_profile::BandProfile,
         regulatory_policy::{
             Environment, Policy, SixGhz,
-            native::{Candidate, Evidence},
+            native::{Candidate, Evidence, Projection},
             wave7::Profile,
         },
     };
@@ -912,6 +912,66 @@ mod native_scan {
             Err(rf::Error::Dfs)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn companion_he80_requires_every_projected_row_and_a_live_full_width_grant() -> Test {
+        let board = radio_fixture::check(Profile::parse_companion(
+            &companion::he80_record(), companion::KEY,
+        ))?;
+        let radio = board.channels().collect::<Vec<_>>();
+        let caps = radio_fixture::inventory_with_masks(0, true, companion::MASKS)?;
+        let mut profile = radio_fixture::check(BandProfile::new(&caps, Band::Ghz5, true))?
+            .ok_or("companion inventory")?;
+        profile.he.as_mut().ok_or("HE")?.phy[0] |= 4;
+        let board_rules = [board.rule()];
+        let pl = companion_host_rule(board.operating().primary())?;
+        let host = rf::HostScanPolicy {
+            channels: &radio,
+            kernel: rf::HostDomain::Managed(rf::Source::ordered(core::slice::from_ref(&pl))),
+            board: rf::Source::constraints(&board_rules),
+            environment: rf::Environment::Indoor,
+            dfs_region: rf::DfsRegion::Etsi,
+        };
+        let selection = Policy {
+            environment: board.environment(),
+            six_ghz: SixGhz::Disabled,
+        };
+        let bytes = companion_country_event(rule(5170, 5250, 80, 23, 0, 1 << 9, None));
+        let event = parse(&bytes)?;
+        let mut rows = Vec::new();
+        for row in &radio {
+            let candidates = Candidate::for_channel(&profile, host, selection, row.channel, |m| {
+                board.evidence(row.channel, m)
+            }).collect::<Vec<_>>();
+            let projected = Candidate::project(&candidates, event).ok_or("component")?;
+            rows.push(projected);
+        }
+        let channel = board.operating();
+        let request = |rows: &[Projection]| Projection::ap_request_from(rows, channel, rf::Phy::He, 1400);
+        let full = request(&rows).ok_or("missing HE80 request")?;
+        assert_eq!(full.channel.center_khz(), 5_210_000);
+        assert_eq!(full.channel.width(), rf::Width::Mhz80);
+        assert!(request(&rows[..3]).is_none());
+        assert!(request(&rows[1..]).is_none());
+        assert!(Projection::ap_request_from(&rows, channel, rf::Phy::Ofdm, 1400).is_none());
+        let mut duplicate = rows.clone();
+        duplicate[2] = duplicate[1];
+        assert!(request(&duplicate).is_none());
+        let firmware = selection.rules(event).collect::<Vec<_>>();
+        let policy = rf::Policy {
+            channels: &radio,
+            kernel: host.kernel,
+            firmware: rf::Source::ordered(&firmware),
+            board: host.board,
+            environment: host.environment,
+            dfs_region: host.dfs_region,
+            expires_ms: 1400,
+            nop_ms: 1_800_000,
+            pre_cac_ms: 2_000,
+            afc: None,
+        };
+        check_companion_grant(policy, full, pl.wmm)
     }
 
     #[test]

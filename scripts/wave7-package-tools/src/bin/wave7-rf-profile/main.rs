@@ -146,7 +146,7 @@ fn package(review: &Path, evidence: &Path, output: &Path, root: Option<&Path>) -
             root.ok_or("stock controller requires --firmware-root ROOT")?,
         )?
         .to_vec(),
-        stock::COMPANION_SCHEMA => stock::encode_companion(
+        stock::COMPANION_SCHEMA | stock::COMPANION_WIDE_SCHEMA => stock::encode_companion(
             &original,
             evidence,
             root.ok_or("stock controller requires --firmware-root ROOT")?,
