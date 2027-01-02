@@ -561,6 +561,19 @@ impl pump::Owner<Protocol, Published> for Device {
         packet: HostSkb,
         clock: Clock,
     ) -> core::result::Result<(), Rejected<HostSkb>> {
+        // A GTK command temporarily removes the group's TX projection.
+        // Keep the original skb at the head of the host FIFO. The credit
+        // below retries admission with the live activation and key.
+        if self.peer_pending.is_some_and(|pending| {
+            pending.installing_gtk
+                && pending.target.activation == Some(activation.route())
+                && packet.header().is_some_and(|header| header.destination[0] & 1 != 0)
+        }) {
+            return Err(Rejected {
+                reason: dispatch::Error::NO_SPACE,
+                packet,
+            });
+        }
         let Some(data) = self.data.as_deref_mut() else {
             return Err(Rejected {
                 reason: dispatch::Error::STALE,
@@ -845,13 +858,14 @@ impl Control<Published, RequestBuffer> for Device {
                 response
             }
             Completion::Peer(target, response) => {
-                if !self
+                let pending = self
                     .peer_pending
-                    .is_some_and(|pending| pending.target == target)
-                {
-                    return Err(dispatch::Error::STALE);
-                }
+                    .filter(|pending| pending.target == target)
+                    .ok_or(dispatch::Error::STALE)?;
                 self.peer_pending = None;
+                if pending.installing_gtk {
+                    self.credit();
+                }
                 let reply = response?;
                 if matches!(reply, peers::Reply::Key { .. })
                     && Some(registry.running(target.id())?) != target.activation
