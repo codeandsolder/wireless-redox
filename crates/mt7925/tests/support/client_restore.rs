@@ -297,6 +297,12 @@ fn drained_single_client_rotates_across_four_association_cycles() -> Result<(), 
         }
         let other = registry.reserve_interface()?;
         assert!(registry.reserve_broadcast(other).is_err());
+        let (last, removed) = retire(&mut registry, &original, true, false)?;
+        assert!(registry.inherits_client_pool(last));
+        registry.release_removed_after_fence(removed, last)?;
+        let available = registry.reserve_broadcast(other)?;
+        assert_eq!(available.wlan, last.wlan);
+        assert!(!registry.inherits_client_pool(available));
     }
     Ok(())
 }
