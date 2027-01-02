@@ -363,7 +363,8 @@ impl<T: Send + 'static, C: Delivery<T>, D: mt7925_association::Delivery>
     pub(crate) fn check_ba(&self, reply: &super::mt7925_runtime_control::ba::ActionTx) -> Result {
         use super::mt7925_runtime_control::ba::Guard;
         let current = match reply.guard() {
-            Guard::None => true,
+            // Originator sessions are revalidated in the shared Core.
+            Guard::None | Guard::Request(_) | Guard::Delete(_) => true,
             Guard::Active(ticket) => self.producer.check_ba(ticket, false),
             Guard::Retired(ticket) => self.producer.check_ba(ticket, true),
         };

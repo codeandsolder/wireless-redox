@@ -906,6 +906,14 @@ impl Pending {
         Some((publication.route(), publication.status_cookie()))
     }
 
+    pub(crate) fn ba_activity(&self) -> Option<wireless_mac80211::tx_ba::TxDisposition> {
+        let Owner::Data(publication) = self.0.account.owner else {
+            return None;
+        };
+        matches!(self.0.account.retirement, Retirement::Physical { .. })
+            .then(|| publication.mac().aggregation())
+    }
+
     pub(crate) fn management(&self) -> Option<ManagementReceipt> {
         self.0.account.management()
     }
