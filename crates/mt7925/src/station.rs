@@ -342,7 +342,7 @@ pub struct Registry {
     epoch: Epoch,
     serial: u64,
     // Peer WCIDs whose old wire reports may still arrive. The status
-    // service keeps their closed pools until this entire epoch retires.
+    // service keeps their pools until a full station fence or epoch teardown.
     retired_wcids: u16,
     // Closed status pools stay with their WCIDs. Only a later association
     // on the same single-link interface may inherit a drained client's pool.
@@ -1764,6 +1764,12 @@ impl Registry {
     /// Stale or non-retired station, or remaining dependent records.
     pub fn release_after_fence(&mut self, station: Station) -> Result<(), Error> {
         self.check_release(station)?;
+        if station.wlan < PEER_END {
+            // A full fence also removes the status pool. A subsequent owner
+            // must register a fresh one, even for the same client interface.
+            self.retired_wcids &= !(1 << station.wlan);
+            self.drained_clients[usize::from(station.wlan)] = None;
+        }
         self.records[usize::from(station.wlan)] = None;
         Ok(())
     }
