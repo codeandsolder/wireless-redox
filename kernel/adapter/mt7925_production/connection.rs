@@ -1166,7 +1166,8 @@ where
         now: u64,
     ) -> DResult<Superseded<RequestBuffer>> {
         let target = request.as_ref().ok_or(dispatch::Error::INVALID)?.target();
-        self.data.connection_command_ready(target.id())?;
+        self.data
+            .connection_command_ready(target.id(), Mode::Authenticate)?;
         let owner = self.data.station_mut(target.id())?;
         let (_, index) = self
             .scan
@@ -1204,7 +1205,8 @@ where
     ) -> DResult<()> {
         let incoming = request.as_ref().ok_or(dispatch::Error::INVALID)?;
         let target = incoming.target();
-        self.data.connection_command_ready(target.id())?;
+        self.data
+            .connection_command_ready(target.id(), Mode::Associate)?;
         self.association_preflight(incoming, now)?;
         let owner = self.data.station_mut(target.id())?;
         let connection = owner
@@ -1540,7 +1542,7 @@ where
                     {
                         return Err(dispatch::Error::STALE);
                     }
-                    device.data.connection_command_ready(self.interface)?;
+                    device.data.connection_command_ready(self.interface, mode)?;
                     let owner = device.data.station_mut(self.interface)?;
                     if owner.connection.is_some() != owner.native.current().is_some() {
                         return Err(dispatch::Error::PROTOCOL);
