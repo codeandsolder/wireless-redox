@@ -2126,6 +2126,62 @@ fn unassociated_peer_on(registry: &mut Registry, interface: Station) -> Result<S
 }
 
 #[test]
+fn station_operating_mode_follows_peer_receive_map_and_selected_channel() -> Result<(), Error> {
+    for (width, center, rx, tx, opmode) in [
+        (Bandwidth::Mhz20, 36, 0xfa, 0xfe, 0x20),
+        (Bandwidth::Mhz40, 38, 0xfe, 0xfa, 0x11),
+        (Bandwidth::Mhz80, 42, 0xfa, 0xfe, 0x22),
+        (Bandwidth::Mhz80, 42, 0xfe, 0xfa, 0x12),
+    ] {
+        let mut registry = Registry::new(EPOCH);
+        let interface = unassociated_interface(&mut registry)?;
+        let peer = registry.reserve_peer(
+            interface,
+            NonZeroU64::MIN,
+            0,
+            NonZeroU64::MIN.saturating_add(100),
+        )?;
+        let ticket = registry.begin(peer, Operation::Install)?;
+        let target = registry.target(ticket)?;
+        let mut ies = vec![1, 3, 0x8c, 0x98, 0xb0, 45, 26, 2, 0, 0, 0xff, 0xff];
+        ies.extend([0; 21]);
+        ies.extend([191, 12, 0, 0, 0, 0, rx, 0xff, 0, 0, tx, 0xff, 0, 0]);
+        let mut initial = peer_configuration(&ies)?;
+        initial.channel.width = width;
+        initial.channel.center.number = center;
+        let mut bss = [0; 192];
+        let mut sta = [0; 512];
+        let mut edca = [0; 52];
+        let requests = [
+            initial.bss(&registry, target, LOCAL, &mut bss)?,
+            initial.station(&registry, target, &mut sta)?,
+            initial.contention(&registry, target, &mut edca)?,
+        ];
+        // STATE v2 has a 12-byte body, with the operating mode after flags.
+        let state = [7, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, opmode, 0, 0, 0];
+        assert!(
+            requests[1]
+                .bytes()
+                .windows(state.len())
+                .any(|row| row == state)
+        );
+        Plan::new(&registry, ticket, &requests)?.complete(&mut registry, Outcome::Accepted)?;
+        let program = registry.record(peer)?.peer_program().ok_or(Error::Target)?;
+        assert_eq!(program.vht_opmode, Some(opmode));
+        registry.activate(peer)?;
+        let auth = registry.begin_advance(peer, StationState::Authenticated)?;
+        let mut update = Sta::new(registry.target(auth)?, SELECTORS, &mut sta)?;
+        update.state(StationState::Authenticated, None)?;
+        assert!(Plan::new(&registry, auth, &[update.finish()?]).is_err());
+        let mut update = Sta::new(registry.target(auth)?, SELECTORS, &mut sta)?;
+        update.state(StationState::Authenticated, program.vht_opmode)?;
+        Plan::new(&registry, auth, &[update.finish()?])?
+            .complete(&mut registry, Outcome::Accepted)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn prepared_client_can_transmit_the_first_authentication_frame() -> Result<(), Error> {
     let mut registry = Registry::new(EPOCH);
     let (interface, _) = unassociated_peer(&mut registry)?;

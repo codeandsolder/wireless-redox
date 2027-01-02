@@ -2,7 +2,7 @@
 //! Convert the selected AP's capability IEs and the boot-derived local
 //! station profile into Connac3 peer records. The AP's directional MCS
 //! maps are intersected with the opposite local direction.
-use super::{Eht, Error, He, MpduSize, PeerPhy, Sta, Vht};
+use super::{Bandwidth, ChannelContext, Eht, Error, He, MpduSize, PeerPhy, Sta, Vht};
 use crate::profile::{BandProfile, Width};
 mod offer;
 use offer::LocalPhy;
@@ -490,6 +490,27 @@ impl InitialPhy {
                     || self.he.is_some_and(|he| he.mcs160.is_some())
             }
         }
+    }
+
+    // STA_REC_STATE v2 uses the actual peer RX stream count, unlike the
+    // zero-based NSS field in an over-the-air operating mode notification.
+    pub(super) fn vht_opmode(&self, channel: ChannelContext) -> Result<Option<u8>, Error> {
+        let Some(vht) = self.vht else {
+            return Ok(None);
+        };
+        let width = match channel.width {
+            Bandwidth::Mhz20 => 0,
+            Bandwidth::Mhz40 => 1,
+            Bandwidth::Mhz80 => 2,
+            Bandwidth::Mhz160 | Bandwidth::Mhz80P80 => 3,
+            _ => return Err(Error::Geometry),
+        };
+        // The receive map is already intersected with our transmit map.
+        let streams = (1..=channel.streams[0].min(8))
+            .rev()
+            .find(|&n| (vht.receive >> (2 * (n - 1))) & 3 != 3)
+            .ok_or(Error::Geometry)?;
+        Ok(Some((streams << 4) | width))
     }
 
     /// The actual qualified peer modes and basic-rate set.
