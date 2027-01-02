@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Project original normalized measurements into the nl80211 station ABI.
-//! No bitrate calculation or default guard interval/PPDU allocation.
+//! Derive a numeric HE bitrate only from a complete observed allocation.
 
 use super::{Capability, LinkRate};
 use crate::nl80211::uapi as u;
@@ -206,13 +206,39 @@ fn observed_rate(rate: Rate) -> Option<ObservedRate> {
             short_gi(gi?)?,
             ABSENT,
         ],
-        (Phy::He | Phy::Eht, Index::Mcs(mcs)) => he_eht_fields(rate, mcs, nss?, gi)?,
+        (Phy::He | Phy::Eht, Index::Mcs(mcs)) => {
+            let streams = nss?;
+            let fields = he_eht_fields(rate, mcs, streams, gi)?;
+            if rate.phy == Phy::He {
+                bitrate = he_bitrate(rate, mcs, streams, gi);
+            }
+            fields
+        }
         _ => return None,
     };
     Some(ObservedRate {
         bitrate,
         fields: [width_field, allocation, mcs, streams, guard, dcm],
     })
+}
+
+fn he_bitrate(rate: Rate, mcs: u8, nss: u8, gi: Option<u32>) -> Option<u32> {
+    let kbps = wireless_ieee80211::phy::Rate::He {
+        mcs,
+        nss,
+        allocation: rate.allocation?,
+        gi: match gi? {
+            800 => Guard::Ns800,
+            1600 => Guard::Ns1600,
+            3200 => Guard::Ns3200,
+            _ => return None,
+        },
+        dcm: rate.dcm?,
+    }
+    .kbps()
+    .ok()?;
+    // Both nl80211 bitrate attributes count whole 100 kbit/s units.
+    Some(kbps.numerator() / kbps.denominator() / 100)
 }
 
 fn he_eht_fields(rate: Rate, mcs: u8, nss: u8, gi: Option<u32>) -> Option<[Field; 4]> {

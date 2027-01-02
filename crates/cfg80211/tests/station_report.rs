@@ -876,6 +876,72 @@ fn observed_ht_vht_and_invalid_fields() -> Test {
 }
 
 #[test]
+fn complete_he_receive_rates_report_both_bitrate_attributes() -> Test {
+    use wireless_cfg80211::dispatch::replies::with_observed_rate;
+    use wireless_ieee80211::phy::{Allocation, Bandwidth};
+    use wireless_mac80211::rate_quality::{Index, Rate};
+
+    let [interface, _] = interfaces()?;
+    let full = Rate {
+        width_mhz: NonZeroU32::new(20),
+        allocation: Some(Allocation::Full(Bandwidth::M20)),
+        gi_ns: NonZeroU32::new(800),
+        index: Index::Mcs(11),
+        ..observed_he_rate()
+    };
+    for (rate, expected) in [
+        (full, Some(2867_u16)),
+        (
+            Rate {
+                nss: Some(NonZeroU32::MIN),
+                index: Index::Mcs(8),
+                ..full
+            },
+            Some(1032),
+        ),
+        (
+            Rate {
+                gi_ns: None,
+                ..full
+            },
+            None,
+        ),
+        (Rate { dcm: None, ..full }, None),
+        (
+            Rate {
+                allocation: None,
+                ..full
+            },
+            None,
+        ),
+    ] {
+        with_observed_rate(Some(rate), |rx_rate| -> Test {
+            let mut wire = [0; 512];
+            let info = StationInfo {
+                rx_rate,
+                ..StationInfo::default()
+            };
+            let len = check(report(interface, info).encode(
+                false,
+                false,
+                Encoding::new(&mut wire, 0, true),
+            ))?;
+            let attrs = station_attrs(&wire[..len], interface, 0, true, false)?;
+            let fields = children(one(&attrs, 14)?)?;
+            if let Some(value) = expected {
+                exact(&fields, 1, &value.to_ne_bytes())?;
+                exact(&fields, 5, &u32::from(value).to_ne_bytes())?;
+            } else {
+                absent(&fields, 1);
+                absent(&fields, 5);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn observed_legacy_rate_reports_exact_bitrate() -> Test {
     use wireless_cfg80211::dispatch::replies::with_observed_rate;
     use wireless_mac80211::rate_quality::{Index, Phy, Rate};
