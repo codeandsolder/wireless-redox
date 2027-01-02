@@ -558,6 +558,27 @@ impl ScanState {
         self.cache.generation()
     }
 
+    /// Retain useful signal reporting on an idle link without assigning
+    /// beacon transmission rates to unicast traffic.
+    pub(crate) fn beacon_signal(
+        &self,
+        id: bss::Id,
+        peer: [u8; 6],
+        frequency_khz: u32,
+        now_ms: u64,
+    ) -> Option<i8> {
+        let view = self.cache.view(id, now_ms)?;
+        let beacon = view.beacon?;
+        if !view.held
+            || beacon.bssid != peer
+            || beacon.metadata.frequency_khz != frequency_khz
+            || now_ms.wrapping_sub(beacon.metadata.seen_ms) > 1000
+        {
+            return None;
+        }
+        i8::try_from(beacon.metadata.signal_mbm?.div_euclid(100)).ok()
+    }
+
     pub(crate) fn next_bss(
         &self,
         interface: InterfaceView,

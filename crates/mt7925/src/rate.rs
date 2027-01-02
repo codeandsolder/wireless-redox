@@ -102,7 +102,11 @@ fn legacy_rate(mode: Mode, index: u8, band: Band) -> Result<(Phy, Option<Format>
     ))
 }
 
-pub(crate) fn normalized(rate: Rate, band: Band) -> Result<rate_quality::Rate, Error> {
+/// Normalize the rate fields shared by RX and TX descriptors.
+///
+/// # Errors
+/// The band or descriptor fields are inconsistent or unsupported.
+pub fn normalized(rate: Rate, band: Band) -> Result<rate_quality::Rate, Error> {
     use rate_quality::Mode as Scheduling;
     if !matches!(band, Band::Ghz2 | Band::Ghz5 | Band::Ghz6)
         || (band == Band::Ghz6 && matches!(rate.mode, Mode::Ht | Mode::HtGreenfield | Mode::Vht))

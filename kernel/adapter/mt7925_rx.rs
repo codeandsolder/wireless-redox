@@ -255,6 +255,7 @@ struct EarlyData {
     original: Original,
     pending: rx_admission::PendingControl,
     limits: Limits,
+    seen_us: u64,
 }
 
 impl EarlyPacket {
@@ -286,6 +287,7 @@ impl EarlyPacket {
             original,
             pending,
             limits,
+            seen_us: arrival_us(),
         })))
     }
 
@@ -330,6 +332,7 @@ impl EarlyPacket {
             original,
             pending,
             limits,
+            seen_us,
         } = KBox::into_inner(self.0);
         let binding = Self::resume_binding(&original, pending, owner)?;
         Self::check_single(limits, binding)?;
@@ -338,6 +341,7 @@ impl EarlyPacket {
                 original,
                 binding,
                 fragment: None,
+                seen_us,
             },
             GFP_KERNEL,
         )?);
@@ -372,9 +376,35 @@ struct QueuedData {
     original: Original,
     binding: Binding,
     fragment: Option<rx_fragments::Fragment>,
+    seen_us: u64,
+}
+
+fn arrival_us() -> u64 {
+    use kernel::time::{ClockSource, Monotonic, NSEC_PER_USEC};
+    (Monotonic::ktime_get() / NSEC_PER_USEC) as u64
+}
+
+/// Original data vector and host arrival instant, before any BA buffering.
+#[derive(Clone, Copy)]
+pub(crate) struct Reception {
+    pub(crate) seen_us: u64,
+    pub(crate) channel: wireless_ieee80211::channel::Channel,
+    pub(crate) phy: mac_rx::Phy,
 }
 
 impl Queued {
+    fn reception(&self) -> Option<Reception> {
+        let metadata = self.0.original.metadata();
+        if matches!(metadata.address_type, 2 | 3) {
+            return None;
+        }
+        Some(Reception {
+            seen_us: self.0.seen_us,
+            channel: metadata.channel,
+            phy: metadata.phy?,
+        })
+    }
+
     #[inline(never)]
     fn capture<K>(
         frame: rx_normalize::Frame<'_, '_, CpuPacket>,
@@ -416,6 +446,7 @@ impl Queued {
             original,
             binding,
             fragment,
+            seen_us: arrival_us(),
         })))
     }
 
@@ -642,7 +673,7 @@ pub(crate) trait Stage {
         exclusive: bool,
     ) -> Result;
     fn take_original(&mut self, packet: CpuPacket) -> Result;
-    fn finish(self, admitted: Admitted) -> Result<Self::Output>;
+    fn finish(self, admitted: Admitted, reception: Option<Reception>) -> Result<Self::Output>;
 }
 
 #[inline(never)]
@@ -732,8 +763,9 @@ impl Complete {
             }
             Ok(admitted)
         })?;
+        let reception = packets.iter().rev().find_map(Queued::reception);
         self.packets.consume(|packet| stage.take_original(packet))?;
-        Ok(stage.finish(admitted)?)
+        Ok(stage.finish(admitted, reception)?)
     }
 }
 
@@ -780,12 +812,15 @@ impl CompleteFragments {
             }
             Ok(result.admitted)
         })?;
+        let reception = packets
+            .filter_map(Queued::reception)
+            .max_by_key(|rx| rx.seen_us);
         for stored in self.packets.0.into_iter().flatten() {
             stored
                 .owner
                 .consume(&mut |packet| stage.take_original(packet))?;
         }
-        Ok(stage.finish(admitted)?)
+        Ok(stage.finish(admitted, reception)?)
     }
 }
 
@@ -972,6 +1007,7 @@ pub(crate) struct EthernetFrame {
 
 pub(crate) struct EthernetBatch {
     pub(crate) admitted: Admitted,
+    pub(crate) reception: Option<Reception>,
     pub(crate) frames: KVVec<EthernetFrame>,
 }
 
@@ -1044,12 +1080,13 @@ impl Stage for EthernetStage {
         Ok(())
     }
 
-    fn finish(self, admitted: Admitted) -> Result<Self::Output> {
+    fn finish(self, admitted: Admitted, reception: Option<Reception>) -> Result<Self::Output> {
         if self.linear.is_some() {
             return Err(EINVAL);
         }
         Ok(EthernetBatch {
             admitted,
+            reception,
             frames: self.frames,
         })
     }
